@@ -779,6 +779,22 @@ export async function runBackfillBatch(env) {
         }
       }
       if (!fwd) {
+        if (/can.t be forwarded|protected/i.test(e.message)) {
+          // e.g. channel service message (#1) or protected content.
+          job.missed++; job.consecutiveMiss++; job.blocked = (job.blocked || 0) + 1;
+          if (job.blocked >= 5 && job.found === 0 && !(await loadIndex(env)).length) {
+            job.status = 'error'; job.error = e.message;
+            await saveJob(env, 'bk', job);
+            await send(env, job.chatId,
+              '❌ بکاپ متوقف شد: کانال اصلی «محدودیت ذخیره محتوا» داره و تلگرام اجازه فوروارد پست‌ها رو به ربات نمی‌ده.\n\n' +
+              '🔧 راه‌حل: توی کانال اصلی ← تنظیمات کانال ← «محدودیت ذخیره محتوا» (Restrict saving content) رو خاموش کن، بعد دوباره «💾 بکاپ گرفتن» رو بزن.\n' +
+              'پست‌های جدید از این به بعد در هر حال خودکار ذخیره می‌شن 💾',
+              { inline_keyboard: [[btn('💾 بکاپ گرفتن', 'bk_go', 'success')]] }).catch(() => {});
+            return job;
+          }
+          await sleep(bkSleepMs(env));
+          continue;
+        }
         if (/not found|invalid|MESSAGE_ID/i.test(e.message)) {
           job.missed++; job.consecutiveMiss++;
           await sleep(bkSleepMs(env));
