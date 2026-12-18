@@ -1,0 +1,18 @@
+name = "janfada-post-bot"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+# Session storage (free tier)
+[[kv_namespaces]]
+binding = "POSTBOT_KV"
+id = "5aace7a96a604ad5b22d662820d74e42"
+
+[vars]
+ADMIN_IDS = "644227124,9286601013"
+CHANNEL_ID = "@Janfadaxxx"
+GH_REPO = "rdanger7-prog/janfada-post-bot"
+BOT_USERNAME = "Janfadapostxxxbot"
+
+# Secrets (set in Cloudflare dashboard, never in code/chat):
+#   BOT_TOKEN, WEBHOOK_SECRET, GH_TOKEN, RUNNER_KEY

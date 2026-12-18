@@ -1,0 +1,22 @@
+name: Janfada Post Bot Runner
+run-name: cover-${{ github.event.client_payload.user_id }}
+
+on:
+  repository_dispatch:
+    types: [janfada_post_job]
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Python dependencies
+        run: python3 -m pip install -q pillow requests
+
+      - name: Process cover and send preview
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
+        run: python3 process_cover.py
