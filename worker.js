@@ -196,6 +196,17 @@ async function tg(env, method, payload) {
 const send = (env, chatId, text, keyboard) =>
   tg(env, 'sendMessage', { chat_id: chatId, text, parse_mode: 'HTML', ...(keyboard ? { reply_markup: keyboard } : {}) });
 
+// Multipart upload (sendDocument with a generated file, e.g. backup JSON).
+async function tgUpload(env, method, form) {
+  if (!env.BOT_TOKEN) throw new Error('BOT_TOKEN تنظیم نشده است');
+  const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
+    method: 'POST', body: form,
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!j.ok) throw new Error(`Telegram ${method}: ${j.description || r.status}`);
+  return j.result;
+}
+
 // ---------------------------------------------------------------- session
 const sessKey = (userId) => `sess:${userId}`;
 async function loadSession(env, userId) {
@@ -297,7 +308,7 @@ const HELP =
   '⏭ هر مرحله دکمه «رد کن» داره؛ کاور رو رد کنی پست متنی می‌شه.\n' +
   '👀 آخرش پیش‌نمایش پست رو می‌بینی و با دکمه 📢 انتشار، مستقیم توی کانال منتشر می‌شه.\n' +
   '❌ هر لحظه با دکمه لغو می‌تونی ساخت پست رو متوقف کنی.\n\n' +
-  '💾 «بکاپ کانال»: پست‌های کانال اصلی ذخیره می‌شن (جدیدها خودکار، قبلی‌ها با اسکن).\n' +
+  '💾 «بکاپ گرفتن»: فایل بکاپ همه پست‌های ذخیره‌شده کانال اصلی رو همون لحظه برات می‌فرسته.\n' +
   '♻️ «بازیابی کانال»: اگه کانال اصلی مسدود شد، همه پست‌ها به همون ترتیب میرن توی کانال جدید.';
 
 async function showPanel(env, chatId) {
@@ -707,12 +718,10 @@ async function progressEdit(env, job, text, keyboard) {
   if (m) job.progressMsgId = m.message_id;
 }
 
-const bkKeyboard = (job) => ({
+const bkKeyboard = () => ({
   inline_keyboard: [
-    job?.status === 'running'
-      ? [btn('⏸ توقف اسکن', 'bk_pause', 'danger')]
-      : [btn('▶️ ادامه اسکن', 'bk_resume', 'success')],
-    [btn('💾 منوی بکاپ', 'bk_menu'), btn('🏠 پنل', 'panel')],
+    [btn('💾 بکاپ گرفتن', 'bk_go', 'success')],
+    [btn('💾 وضعیت بکاپ', 'bk_menu'), btn('🏠 پنل', 'panel')],
   ],
 });
 const rsKeyboard = (job) => ({
@@ -726,9 +735,9 @@ const rsKeyboard = (job) => ({
 
 function bkProgressText(job, stored) {
   const end = job.endId ? ` تا پست ${job.endId}` : ' (خودکار)';
-  return `💾 <b>اسکن بکاپ کانال</b>${job.status === 'paused' ? ' ⏸ متوقف' : ''}\n\n` +
+  return `💾 <b>بکاپ کانال (پس‌زمینه)</b>${job.status === 'paused' ? ' ⏸ متوقف' : ''}\n\n` +
     `🔍 بررسی‌شده تا پست: <code>${job.nextId - 1}</code>${end}\n` +
-    `✅ پست ذخیره‌شده در این اسکن: <b>${job.found}</b>\n` +
+    `✅ پست جدید ذخیره‌شده: <b>${job.found}</b>\n` +
     `🕳 جای خالی/حذف‌شده: ${job.missed}\n` +
     `🗄 مجموع بکاپ: <b>${stored}</b> پست`;
 }
@@ -768,9 +777,9 @@ export async function runBackfillBatch(env) {
               await recordDaily(env, { status: 'paused', error: 'flood-wait', lastRunAt: Date.now() });
               await send(env, job.chatId,
                 `⚠️ بکاپ روزانه روی پست ${id} به محدودیت سرعت تلگرام خورد و متوقف شد؛ فردا خودکار ادامه می‌ده 💾`).catch(() => {});
-            } else {
+            } else if (!job.silent) {
               await progressEdit(env, job,
-                `⏸ تلگرام گفت صبر کن (محدودیت سرعت)؛ اسکن روی پست ${id} متوقف شد.\nچند دقیقه دیگه «ادامه اسکن» رو بزن.`,
+                `⏸ تلگرام گفت صبر کن (محدودیت سرعت)؛ بکاپ پس‌زمینه روی پست ${id} متوقف شد.\nچند دقیقه دیگه «💾 بکاپ گرفتن» رو بزن تا ادامه پیدا کنه.`,
                 bkKeyboard(job));
             }
             return job;
@@ -803,10 +812,10 @@ export async function runBackfillBatch(env) {
         job.status = 'error'; job.error = e.message;
         await saveJob(env, 'bk', job);
         if (job.daily) await recordDaily(env, { status: 'error', error: e.message, lastRunAt: Date.now() });
-        await send(env, job.chatId,
-          `❌ اسکن بکاپ متوقف شد.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>\n` +
-          'مطمئن شو ربات ادمین کانال اصلیه، بعد از منوی بکاپ دوباره شروع کن.',
-          { inline_keyboard: [[btn('💾 منوی بکاپ', 'bk_menu', 'primary')]] }).catch(() => {});
+        if (!job.silent) await send(env, job.chatId,
+          `❌ بکاپ پس‌زمینه متوقف شد.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>\n` +
+          'مطمئن شو ربات ادمین کانال اصلیه، بعد «💾 بکاپ گرفتن» رو بزن.',
+          { inline_keyboard: [[btn('💾 بکاپ گرفتن', 'bk_go', 'success')]] }).catch(() => {});
         return job;
       }
     }
@@ -824,7 +833,7 @@ export async function runBackfillBatch(env) {
   const done = (job.endId && job.nextId > job.endId) ||
     (!job.endId && (job.consecutiveMiss >= (job.missLimit || BK_AUTO_MISS) || job.nextId > BK_MAX_ID));
   if (done) {
-    job.status = 'done';
+    job.status = 'done'; job.finishedAt = Date.now();
     const all = await mergedIndex(env);
     await saveJob(env, 'bk', job);
     if (job.daily) {
@@ -839,16 +848,22 @@ export async function runBackfillBatch(env) {
       }
       return job;
     }
+    if (job.silent) {
+      await send(env, job.chatId,
+        `✅ بکاپ پس‌زمینه کامل شد: <b>${all.length}</b> پست ذخیره شده 💾\n` +
+        'دوباره «💾 بکاپ گرفتن» رو بزن تا فایل به‌روز رو بگیری.',
+        { inline_keyboard: [[btn('💾 بکاپ گرفتن', 'bk_go', 'success')]] }).catch(() => {});
+      return job;
+    }
     await progressEdit(env, job,
       `✅ <b>بکاپ کانال کامل شد</b> 🎉\n\n🗄 مجموع پست‌های ذخیره‌شده: <b>${all.length}</b>` +
       (all.length ? `\n🔢 از پست ${all[0]} تا ${all.at(-1)}` : '') +
-      `\n✅ در این اسکن: ${job.found} پست جدید\n🕳 جای خالی: ${job.missed}\n\n` +
+      `\n✅ پست جدید: ${job.found}\n🕳 جای خالی: ${job.missed}\n\n` +
       'از این به بعد هر پست جدید کانال اصلی خودکار ذخیره می‌شه 💾',
-      { inline_keyboard: [[btn('♻️ بازیابی کانال', 'rs_menu', 'primary')], [btn('🏠 پنل', 'panel')]] });
-    await send(env, job.chatId, `✅ بکاپ کامل شد: ${all.length} پست ذخیره شده 💾`).catch(() => {});
+      { inline_keyboard: [[btn('💾 بکاپ گرفتن', 'bk_go', 'success')], [btn('♻️ بازیابی کانال', 'rs_menu', 'primary')], [btn('🏠 پنل', 'panel')]] });
   } else {
     await saveJob(env, 'bk', job);
-    if (!job.daily) await progressEdit(env, job, bkProgressText(job, stored.length), bkKeyboard(job));
+    if (!job.daily && !job.silent) await progressEdit(env, job, bkProgressText(job, stored.length), bkKeyboard(job));
   }
   return job;
 }
@@ -977,35 +992,164 @@ async function handleInternalJob(request, env, origin, ctx) {
   return Response.json({ ok: true, status: after?.status });
 }
 
+
+// ---- backup file export / import (Carter: tap -> file in seconds)
+export function backupFilename(now = Date.now()) {
+  const d = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Tehran', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date(now));
+  return `janfada-backup-${d}.json`;
+}
+
+export function buildBackupExport(posts, meta = {}) {
+  const sorted = [...posts].filter((p) => p && p.id).sort((a, b) => a.id - b.id);
+  return {
+    app: 'janfada-post-bot',
+    kind: 'janfada-channel-backup',
+    version: 1,
+    exportedAt: new Date(meta.now || Date.now()).toISOString(),
+    channelId: meta.channelId || '',
+    count: sorted.length,
+    firstPostId: sorted[0]?.id || null,
+    lastPostId: sorted.at(-1)?.id || null,
+    scan: meta.scan || null,
+    posts: sorted,
+  };
+}
+
+// Make sure the silent background scan is running; never blocks the file.
+// Returns a short status string for the file caption.
+async function ensureBackgroundScan(env, origin, ctx, chatId) {
+  const job = await loadJob(env, 'bk');
+  if (job?.status === 'running') return 'running';
+  if (job?.status === 'paused') {
+    job.status = 'running'; job.silent = true; job.chatId = chatId;
+    job.nonce = crypto.randomUUID();
+    await saveJob(env, 'bk', job);
+    kickJob(env, origin, 'bk', job.nonce, ctx);
+    return 'running';
+  }
+  // Recently completed full scan: don't restart probing from scratch.
+  if (job?.status === 'done' && job.finishedAt && Date.now() - job.finishedAt < 3600e3) {
+    return 'done';
+  }
+  const ids = await mergedIndex(env);
+  const fresh = {
+    status: 'running', silent: true, nonce: crypto.randomUUID(), chatId,
+    // Full sweep only when nothing stored yet; otherwise incremental.
+    nextId: ids.length ? (ids.at(-1) + 1) : 1,
+    endId: null, missLimit: ids.length ? DAILY_MISS : BK_AUTO_MISS,
+    found: 0, missed: 0, consecutiveMiss: 0, progressMsgId: 0, startedAt: Date.now(),
+  };
+  await saveJob(env, 'bk', fresh);
+  kickJob(env, origin, 'bk', fresh.nonce, ctx);
+  return 'running';
+}
+
+// Tap «💾 بکاپ گرفتن» -> backup JSON file within seconds.
+export async function sendBackupFile(env, origin, ctx, chatId) {
+  const scanStatus = await ensureBackgroundScan(env, origin, ctx, chatId).catch(() => 'unknown');
+  const ids = await mergedIndex(env);
+  const posts = [];
+  for (let i = 0; i < ids.length; i += 50) {
+    const raws = await Promise.all(ids.slice(i, i + 50).map((id) => env.POSTBOT_KV.get(`bk:post:${id}`)));
+    for (const raw of raws) { try { if (raw) posts.push(JSON.parse(raw)); } catch { /* skip */ } }
+  }
+  const job = await loadJob(env, 'bk');
+  const data = buildBackupExport(posts, {
+    channelId: mainChatId(env),
+    scan: job ? { status: job.status, nextId: job.nextId, found: job.found || 0 } : null,
+  });
+  const filename = backupFilename();
+  const form = new FormData();
+  form.append('chat_id', String(chatId));
+  form.append('document', new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), filename);
+  const incomplete = scanStatus === 'running' || job?.status === 'running';
+  form.append('caption',
+    `💾 <b>فایل بکاپ کانال جانفدا</b>\n\n` +
+    `🗄 تعداد پست: <b>${data.count}</b>` +
+    (data.count ? `\n🔢 از پست ${data.firstPostId} تا ${data.lastPostId}` : '') +
+    `\n📅 تاریخ بکاپ: ${tehranTime(Date.now())}` +
+    (incomplete
+      ? '\n\n⏳ بکاپ‌گیری پس‌زمینه هنوز در جریانه؛ این فایل پست‌های ذخیره‌شده تا الانه. ' +
+        'وقتی کامل شد بهت پیام می‌دم، دوباره «💾 بکاپ گرفتن» رو بزن تا فایل به‌روز بیاد.'
+      : '\n\n✅ بکاپ کامله. این فایل رو نگه دار؛ برای بازیابی کافیه همین فایل رو برای ربات بفرستی.'));
+  form.append('parse_mode', 'HTML');
+  form.append('reply_markup', JSON.stringify({
+    inline_keyboard: [[btn('💾 بکاپ گرفتن', 'bk_go', 'success')], [btn('♻️ بازیابی کانال', 'rs_menu', 'primary'), btn('🏠 پنل', 'panel')]],
+  }));
+  await tgUpload(env, 'sendDocument', form);
+  return data;
+}
+
+// Admin sends a backup JSON back -> merge snapshots into KV (restore source).
+export async function importBackupData(env, data) {
+  const posts = Array.isArray(data?.posts) ? data.posts : null;
+  if (!posts) throw new Error('فایل بکاپ معتبر نیست (posts پیدا نشد)');
+  let imported = 0;
+  const ids = await loadIndex(env);
+  const known = new Set(ids);
+  for (const p of posts) {
+    const id = Number(p?.id);
+    if (!id || id > BK_MAX_ID) continue;
+    const snap = {
+      v: 1, id, date: Number(p.date) || 0,
+      text: String(p.text || ''), entities: Array.isArray(p.entities) ? p.entities : [],
+      caption: String(p.caption || ''),
+      captionEntities: Array.isArray(p.captionEntities) ? p.captionEntities : [],
+      media: p.media?.fileId ? { type: String(p.media.type || 'photo'), fileId: String(p.media.fileId) } : null,
+      spoiler: !!p.spoiler,
+      buttons: sanitizeButtons({ inline_keyboard: p.buttons || [] }),
+      mediaGroupId: String(p.mediaGroupId || ''),
+    };
+    if (!snap.media && !snap.text && !snap.caption) continue;
+    await env.POSTBOT_KV.put(`bk:post:${id}`, JSON.stringify(snap));
+    known.add(id); imported++;
+  }
+  const all = await saveIndex(env, [...known]);
+  return { imported, total: all.length };
+}
+
+async function handleBackupImport(env, msg) {
+  const doc = msg.document;
+  const chatId = msg.chat.id;
+  try {
+    const file = await tg(env, 'getFile', { file_id: doc.file_id });
+    const r = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${file.file_path}`);
+    if (!r.ok) throw new Error(`دانلود فایل از تلگرام نشد (HTTP ${r.status})`);
+    const data = await r.json();
+    const { imported, total } = await importBackupData(env, data);
+    await send(env, chatId,
+      `✅ فایل بکاپ وارد شد 💾\n\n📥 پست واردشده: <b>${imported}</b>\n🗄 مجموع بکاپ ربات: <b>${total}</b> پست\n\n` +
+      'حالا با «♻️ بازیابی کانال» می‌تونی همه رو به کانال جدید منتقل کنی.',
+      { inline_keyboard: [[btn('♻️ بازیابی کانال', 'rs_menu', 'primary')], [btn('🏠 پنل', 'panel')]] });
+  } catch (e) {
+    await send(env, chatId, `❌ وارد کردن فایل بکاپ نشد.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>`,
+      { inline_keyboard: [[btn('💾 بکاپ گرفتن', 'bk_go', 'success')], [btn('🏠 پنل', 'panel')]] });
+  }
+}
+
 // ---- admin UI: backup / restore menus
 async function showBackupMenu(env, chatId, origin) {
   await ensureWebhook(env, origin);
   const ids = await loadIndex(env);
   const job = await loadJob(env, 'bk');
   const daily = await loadDaily(env);
-  const status = !job ? 'هنوز اسکنی انجام نشده'
-    : job.status === 'running' ? `در حال اسکن… تا پست ${job.nextId - 1}`
-    : job.status === 'paused' ? `متوقف روی پست ${job.nextId}`
-    : job.status === 'done' ? 'اسکن کامل ✅' : `خطا: ${job.error || ''}`;
-  const rows = [];
-  if (job?.status === 'running') rows.push([btn('⏸ توقف اسکن', 'bk_pause', 'danger')]);
-  if (job?.status === 'paused') rows.push([btn('▶️ ادامه اسکن', 'bk_resume', 'success')]);
-  if (job?.status !== 'running') rows.push([btn('💾 بکاپ گرفتن', 'bk_go', 'success')]);
-  rows.push([btn('♻️ بازیابی کانال', 'rs_menu', 'primary'), btn('🏠 پنل', 'panel')]);
+  const running = job?.status === 'running';
   await send(env, chatId,
     `💾 <b>بکاپ کانال اصلی جانفدا</b>\n\n` +
     `🗄 پست ذخیره‌شده: <b>${ids.length}</b>` +
     (ids.length ? ` (از ${ids[0]} تا ${ids.at(-1)})` : '') +
-    `\n📌 وضعیت اسکن: ${escapeHtml(status)}` +
+    `\n📌 وضعیت: ${running ? 'بکاپ پس‌زمینه در حال انجامه ⏳' : 'آماده ✅'}` +
     `\n🌙 بکاپ روزانه خودکار: هر روز ساعت ۰۳:۳۰ تهران` +
-    `\n🕐 آخرین اجرای روزانه: ${daily?.lastRunAt ? escapeHtml(tehranTime(daily.lastRunAt)) : 'هنوز اجرا نشده'}` +
-    (daily ? ` (${{ ok: 'موفق ✅', running: 'در حال اجرا…', paused: 'متوقف ⏸', skipped: 'رد شد (اسکن/بازیابی دستی در جریان بود)', error: 'خطا ❌' }[daily.status] || daily.status})` : '') +
-    (daily?.lastSuccessAt ? `\n✅ آخرین بکاپ روزانه موفق: ${escapeHtml(tehranTime(daily.lastSuccessAt))} — ${daily.lastFound || 0} پست جدید، مجموع ${daily.total ?? ids.length} پست، آخرین پست ${daily.lastId || '—'}` : '') +
-    `\n\n` +
-    'هر پست جدید کانال اصلی از این به بعد خودکار ذخیره می‌شه. ' +
-    'فقط «💾 بکاپ گرفتن» رو بزن؛ خودش همه پست‌ها رو پیدا و ذخیره می‌کنه. اگه یه روز کانال اصلی مسدود شد، ' +
+    (daily?.lastSuccessAt ? `\n✅ آخرین بکاپ روزانه موفق: ${escapeHtml(tehranTime(daily.lastSuccessAt))} — مجموع ${daily.total ?? ids.length} پست` : '') +
+    `\n\nفقط «💾 بکاپ گرفتن» رو بزن؛ فایل بکاپ همون لحظه برات ارسال می‌شه 📄\n` +
+    'پست‌های جدید کانال اصلی هم خودکار ذخیره می‌شن. اگه یه روز کانال اصلی مسدود شد، ' +
     'با «بازیابی کانال» همه پست‌ها به همون ترتیب میرن توی کانال جدید ♻️',
-    { inline_keyboard: rows });
+    { inline_keyboard: [
+      [btn('💾 بکاپ گرفتن', 'bk_go', 'success')],
+      [btn('♻️ بازیابی کانال', 'rs_menu', 'primary'), btn('🏠 پنل', 'panel')],
+    ] });
 }
 
 async function showRestoreMenu(env, chatId, origin) {
@@ -1016,7 +1160,7 @@ async function showRestoreMenu(env, chatId, origin) {
   if (job?.status === 'running') rows.push([btn('⏸ توقف بازیابی', 'rs_pause', 'danger')]);
   if (job?.status === 'paused') rows.push([btn('▶️ ادامه بازیابی', 'rs_resume', 'success')]);
   rows.push([btn('♻️ شروع بازیابی به کانال جدید', 'rs_ask', 'primary')]);
-  rows.push([btn('💾 منوی بکاپ', 'bk_menu'), btn('🏠 پنل', 'panel')]);
+  rows.push([btn('💾 وضعیت بکاپ', 'bk_menu'), btn('🏠 پنل', 'panel')]);
   await send(env, chatId,
     `♻️ <b>بازیابی کانال جانفدا</b>\n\n` +
     `🗄 پست آماده انتقال: <b>${ids.length}</b>\n` +
@@ -1028,27 +1172,16 @@ async function showRestoreMenu(env, chatId, origin) {
     { inline_keyboard: rows });
 }
 
-async function startBackfill(env, origin, ctx, chatId, endId) {
-  const job = {
-    status: 'running', nonce: crypto.randomUUID(), chatId,
-    nextId: 1, endId: endId || null, found: 0, missed: 0, consecutiveMiss: 0,
-    progressMsgId: 0, startedAt: Date.now(),
-  };
-  await saveJob(env, 'bk', job);
-  const ids = await loadIndex(env);
-  await progressEdit(env, job,
-    `💾 <b>اسکن بکاپ شروع شد</b>\n\n${endId ? `از پست ۱ تا ${endId}` : 'حالت خودکار: تا وقتی به انتهای کانال برسه'}` +
-    `\n🗄 بکاپ فعلی: ${ids.length} پست\n⏳ پست‌ها یکی‌یکی بررسی و ذخیره می‌شن؛ پیام‌های موقت توی همین چت میان و پاک می‌شن.`,
-    bkKeyboard(job));
-  await saveJob(env, 'bk', job);
-  kickJob(env, origin, 'bk', job.nonce, ctx);
+async function startBackfill(env, origin, ctx, chatId) {
+  await ensureBackgroundScan(env, origin, ctx, chatId);
+  return sendBackupFile(env, origin, ctx, chatId);
 }
 
 async function startRestore(env, origin, ctx, chatId, target, resume) {
   const ids = await mergedIndex(env);
   if (!ids.length) {
-    return send(env, chatId, '⚠️ هنوز هیچ پستی بکاپ نشده؛ اول از منوی بکاپ اسکن رو انجام بده.',
-      { inline_keyboard: [[btn('💾 منوی بکاپ', 'bk_menu', 'primary')]] });
+    return send(env, chatId, '⚠️ هنوز هیچ پستی بکاپ نشده؛ اول «💾 بکاپ گرفتن» رو بزن.',
+      { inline_keyboard: [[btn('💾 بکاپ گرفتن', 'bk_go', 'success')]] });
   }
   let todo = ids;
   let prevDone = 0;
@@ -1100,33 +1233,13 @@ async function handleBackupCallback(env, origin, ctx, cq) {
     await send(env, chatId, `🧹 فهرست بکاپ بازسازی شد: <b>${ids.length}</b> پست.`);
     return showBackupMenu(env, chatId, origin);
   }
-  if (data === 'bk_go' || data === 'bk_scan_auto') {
+  if (data === 'bk_go' || data === 'bk_scan_auto' || data === 'bk_scan_ask' || data === 'bk_pause' || data === 'bk_resume') {
+    // No scan UI anymore (Carter): one tap -> backup file in seconds.
+    // Legacy scan buttons in old messages land here too.
     await clearSession(env, userId);
-    const job = await loadJob(env, 'bk');
-    if (job?.status === 'running' && !job.daily) {
-      return send(env, chatId, '💾 بکاپ همین الان در حال انجامه…\n' +
-        bkProgressText(job, (await loadIndex(env)).length), bkKeyboard(job));
-    }
-    if (job?.status === 'paused' && !job.daily) {
-      job.status = 'running'; job.nonce = crypto.randomUUID(); job.chatId = chatId;
-      await saveJob(env, 'bk', job);
-      await send(env, chatId, '▶️ بکاپ از همون‌جا ادامه پیدا کرد…');
-      kickJob(env, origin, 'bk', job.nonce, ctx);
-      return;
-    }
-    return startBackfill(env, origin, ctx, chatId, null);
+    return sendBackupFile(env, origin, ctx, chatId);
   }
-  if (data === 'bk_scan_ask') {
-    const sess = { step: 'bk_end', chatId, data: freshData() };
-    await saveSession(env, userId, sess);
-    return send(env, chatId,
-      '🔄 <b>اسکن پست‌های قبلی کانال اصلی</b>\n\n' +
-      'لینک آخرین پست کانال اصلی رو بفرست، مثلاً:\n<code>https://t.me/c/5947719477/120</code>\n' +
-      'یا فقط شماره آخرین پست رو بفرست، یا خود آخرین پست رو فوروارد کن.\n\n' +
-      'اگه شماره رو نمی‌دونی «اسکن خودکار» رو بزن؛ ربات خودش تا انتهای کانال می‌ره.',
-      { inline_keyboard: [[btn('🤖 اسکن خودکار', 'bk_scan_auto', 'success')], [btn('🔙 منوی بکاپ', 'bk_menu')]] });
-  }
-  if (data === 'bk_pause' || data === 'rs_pause') {
+  if (data === 'rs_pause') {
     const kind = data.slice(0, 2);
     const job = await loadJob(env, kind);
     if (job?.status === 'running') {
@@ -1139,11 +1252,11 @@ async function handleBackupCallback(env, origin, ctx, cq) {
     }
     return send(env, chatId, '⏸ متوقف شد؛ هر وقت خواستی «ادامه» رو بزن، از همون‌جا ادامه می‌ده.');
   }
-  if (data === 'bk_resume' || data === 'rs_resume') {
+  if (data === 'rs_resume') {
     const kind = data.slice(0, 2);
     const job = await loadJob(env, kind);
     if (!job || job.status === 'done') {
-      return kind === 'bk' ? showBackupMenu(env, chatId, origin) : showRestoreMenu(env, chatId, origin);
+      return showRestoreMenu(env, chatId, origin);
     }
     job.status = 'running';
     job.nonce = crypto.randomUUID();
@@ -1181,20 +1294,8 @@ async function handleBackupMessage(env, origin, ctx, msg, sess) {
   const chatId = msg.chat.id;
   const text = (msg.text || '').trim();
   if (sess.step === 'bk_end') {
-    let endId = null;
-    if (/خودکار|auto/i.test(text)) endId = null;
-    else if (msg.forward_from_message_id) endId = msg.forward_from_message_id;
-    else {
-      const parsed = parsePostLink(text);
-      if (!parsed?.msgId) {
-        return send(env, chatId,
-          '⚠️ نفهمیدم؛ لینک آخرین پست کانال اصلی یا شماره‌ش رو بفرست، یا «اسکن خودکار» رو بزن.',
-          { inline_keyboard: [[btn('🤖 اسکن خودکار', 'bk_scan_auto', 'success')], [btn('🔙 منوی بکاپ', 'bk_menu')]] });
-      }
-      endId = parsed.msgId;
-    }
     await clearSession(env, userId);
-    return startBackfill(env, origin, ctx, chatId, endId);
+    return sendBackupFile(env, origin, ctx, chatId);
   }
   if (sess.step === 'rs_target') {
     let target = null;
@@ -1451,12 +1552,17 @@ async function handleMessage(env, origin, msg, ctx) {
     return showPanel(env, chatId);
   }
   if (text === '/help') return send(env, chatId, HELP, panelKeyboard());
-  if (text === '/backup') return showBackupMenu(env, chatId, origin);
+  if (text === '/backup') return sendBackupFile(env, origin, ctx, chatId);
   if (text === '/restore') return showRestoreMenu(env, chatId, origin);
   if (text === '/cancel') {
     await clearSession(env, userId);
     await send(env, chatId, '❌ ساخت پست لغو شد.');
     return showPanel(env, chatId);
+  }
+
+  if (msg.document && (/janfada-backup.*\.json$/i.test(msg.document.file_name || '') ||
+      msg.document.mime_type === 'application/json')) {
+    return handleBackupImport(env, msg);
   }
 
   const sess = await loadSession(env, userId);

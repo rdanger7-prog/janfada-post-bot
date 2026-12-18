@@ -6,6 +6,7 @@ import {
   newReleaseKeyboard, panelKeyboard, handleUpdate, ALLOWED_UPDATES, channelIdMessage,
   snapshotFromMessage, parsePostLink, parseTargetChannel, restorePayload,
   runBackfillBatch, runRestoreBatch, runDailyBackup, driveJobs,
+  buildBackupExport, backupFilename, importBackupData,
 } from '../worker.js';
 
 const base = {
@@ -669,20 +670,28 @@ test('daily backup: silent when nothing new, DM report when posts captured', asy
   } finally { t.restore(); }
 });
 
-test('backup UX: one bk_go button starts auto scan; minute driver advances job', async () => {
+test('backup UX: bk_go sends backup FILE in seconds, no scan UI', async () => {
   const env = mockEnv(); env.BK_SLEEP_MS = 0;
+  env._store.set('bk:index', JSON.stringify([10]));
+  env._store.set('bk:post:10', JSON.stringify({
+    id: 10, date: 1, caption: '🎬 فیلم', captionEntities: [],
+    media: { type: 'photo', fileId: 'P10' }, spoiler: true,
+    buttons: [[{ text: '⬇️ دانلود', url: 'https://example.com/f', style: 'primary' }]],
+  }));
   const calls = [];
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith('/sendDocument')) {
+      const form = init.body;
+      calls.push({ url: u, filename: form.get('document')?.name, caption: form.get('caption'),
+        text: await form.get('document').text() });
+      return { status: 200, json: async () => ({ ok: true, result: { message_id: 42 } }) };
+    }
     const body = JSON.parse(init.body || '{}');
-    calls.push({ url: String(url), body });
-    if (String(url).endsWith('/forwardMessage')) {
-      if (body.message_id > 2) {
-        return { status: 400, json: async () => ({ ok: false, error_code: 400, description: 'Bad Request: message to forward not found' }) };
-      }
-      return { status: 200, json: async () => ({ ok: true, result: {
-        message_id: 900 + body.message_id, caption: `p${body.message_id}`, photo: [{ file_id: 'P' }],
-      } }) };
+    calls.push({ url: u, body });
+    if (u.endsWith('/forwardMessage')) {
+      return { status: 400, json: async () => ({ ok: false, error_code: 400, description: 'Bad Request: message to forward not found' }) };
     }
     return { status: 200, json: async () => ({ ok: true, result: { message_id: 1 } }) };
   };
@@ -691,16 +700,39 @@ test('backup UX: one bk_go button starts auto scan; minute driver advances job',
       id: 'c1', from: { id: 1972699756 }, data: 'bk_go',
       message: { message_id: 5, chat: { id: CHAT } },
     } }, env, ORIGIN, null);
-    // first batch ran inline (no self-fetch chain): posts 1-2 stored
-    await new Promise((r) => setTimeout(r, 50));
-    assert.deepEqual(JSON.parse(env._store.get('bk:index')), [1, 2]);
+    const doc = calls.find((c) => c.url.endsWith('/sendDocument'));
+    assert.ok(doc, 'backup document sent immediately');
+    assert.match(doc.filename, /^janfada-backup-\d{4}-\d{2}-\d{2}\.json$/);
+    assert.match(doc.caption, /تعداد پست: <b>1<\/b>/);
+    assert.match(doc.caption, /از پست 10 تا 10/);
+    const data = JSON.parse(doc.text);
+    assert.equal(data.kind, 'janfada-channel-backup');
+    assert.equal(data.count, 1);
+    assert.equal(data.posts[0].media.fileId, 'P10');
+    assert.equal(data.posts[0].buttons[0][0].url, 'https://example.com/f');
+    // background scan ensured silently (incremental from 11), no scan messages
     const job = JSON.parse(env._store.get('bk:job'));
-    assert.ok(job.nextId > 2);
-    assert.ok(!calls.some((c) => c.url.includes('/internal/job')));
-    // minute-cron driver finishes it (miss threshold)
-    for (let i = 0; i < 5 && JSON.parse(env._store.get('bk:job')).status === 'running'; i++) {
-      await driveJobs(env);
-    }
-    assert.equal(JSON.parse(env._store.get('bk:job')).status, 'done');
+    assert.equal(job.silent, true);
+    assert.ok(!calls.some((c) => /اسکن/.test(c.body?.text || '')));
+    // panel has no scan button
+    assert.ok(!JSON.stringify(panelKeyboard()).includes('اسکن'));
   } finally { globalThis.fetch = realFetch; }
+});
+
+test('backup export/import roundtrip merges snapshots', async () => {
+  assert.match(backupFilename(Date.UTC(2026, 11, 18, 20, 0)), /^janfada-backup-2026-12-18\.json$/);
+  const data = buildBackupExport(
+    [{ id: 7, caption: 'b' }, { id: 3, caption: 'a' }],
+    { channelId: '-1005947719477', now: Date.UTC(2026, 11, 18) });
+  assert.equal(data.count, 2);
+  assert.equal(data.firstPostId, 3);
+  assert.equal(data.lastPostId, 7);
+  assert.deepEqual(data.posts.map((p) => p.id), [3, 7]);
+  const env = mockEnv();
+  env._store.set('bk:index', JSON.stringify([3]));
+  const r = await importBackupData(env, data);
+  assert.equal(r.imported, 2);
+  assert.equal(r.total, 2);
+  assert.deepEqual(JSON.parse(env._store.get('bk:index')), [3, 7]);
+  await assert.rejects(() => importBackupData(env, { nope: 1 }));
 });
