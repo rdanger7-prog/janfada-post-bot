@@ -12,6 +12,7 @@
 //   WEBHOOK_SECRET  Random string; Telegram sends it back in a header
 //   GH_TOKEN        GitHub fine-grained token (Actions: R/W, Contents: R/W)
 //   RUNNER_KEY      Random string shared with GitHub Actions (runner -> worker callback)
+//   AUTO_KEY        Shared secret for Janfada automation internal endpoints
 // KV binding:
 //   POSTBOT_KV      Session storage (TTL 24h)
 
@@ -513,6 +514,9 @@ async function goStars(env, userId, sess) {
     skipKeyboard('skip_stars'));
 }
 async function goQuality(env, userId, sess) {
+  // Automation draft: links already prefilled by downloader+main bot,
+  // so quality/screenshot/teaser/download link stages are skipped.
+  if (sess.draftJobId) return goNote(env, userId, sess);
   sess.step = 'quality';
   await saveSession(env, userId, sess);
   return ask(env, sess, '🎞 فیلم تک‌کیفیته یا چندکیفیت؟', {
@@ -1129,6 +1133,106 @@ export async function runRestoreBatch(env) {
   return job;
 }
 
+
+// ---- Janfada automation Phase 1: prefilled drafts from downloader ----
+// Downloader archives outputs, main bot creates the 4 delivery links, then
+// POSTs them here. Draft lives in its own KV key so it never clobbers a
+// manual session; Carter taps the DM button to continue cover/metadata.
+export const draftKey = (jobId) => `draft:${jobId}`;
+const DRAFT_TTL = 7 * 24 * 3600;
+
+async function loadDraft(env, jobId) {
+  const raw = await env.POSTBOT_KV.get(draftKey(jobId));
+  return raw ? JSON.parse(raw) : null;
+}
+async function saveDraft(env, draft) {
+  await env.POSTBOT_KV.put(draftKey(draft.jobId), JSON.stringify(draft), { expirationTtl: DRAFT_TTL });
+}
+
+async function notifyDraft(env, draft) {
+  const lines = [
+    '🤖 <b>پیش‌نویس پست جدید آماده‌ست</b>',
+    draft.title ? `🎬 <code>${escapeHtml(draft.title)}</code>` : '',
+    '',
+    '✅ اسکرین‌شات، تیزر، ویدیو و لینک مستقیم توی آرشیو ثبت و لینک‌هاشون ساخته شد.',
+    'برای ادامه (کاور و اطلاعات فیلم) دکمه زیر رو بزن 👇',
+  ].filter(Boolean).join('\n');
+  let sent = 0;
+  for (const admin of admins(env)) {
+    try {
+      await send(env, admin, lines, { inline_keyboard: [
+        [btn('✏️ ادامه ساخت پست', `draft_resume:${draft.jobId}`, 'primary')],
+      ] });
+      sent++;
+    } catch (e) { console.error(`draft notify ${admin}: ${e.message}`); }
+  }
+  return sent;
+}
+
+export async function handleInternalDraft(request, env) {
+  if (!env.AUTO_KEY || request.headers.get('x-auto-key') !== env.AUTO_KEY) {
+    return Response.json({ ok: false, error: 'forbidden' }, { status: 403 });
+  }
+  const body = await request.json().catch(() => ({}));
+  const jobId = String(body.job_id || '');
+  if (!/^[A-Za-z0-9_-]{1,40}$/.test(jobId)) {
+    return Response.json({ ok: false, error: 'bad_job_id' }, { status: 400 });
+  }
+  const links = body.links || {};
+  for (const k of ['screenshot', 'teaser', 'video', 'direct']) {
+    if (!isHttpsUrl(links[k] || '')) {
+      return Response.json({ ok: false, error: `bad_link_${k}` }, { status: 400 });
+    }
+  }
+  const existing = await loadDraft(env, jobId);
+  if (existing) {
+    if (!existing.notified && existing.status !== 'published') {
+      const sent = await notifyDraft(env, existing);
+      if (sent) { existing.notified = true; await saveDraft(env, existing); }
+      else return Response.json({ ok: false, error: 'notify_failed', deduped: true }, { status: 502 });
+    }
+    return Response.json({ ok: true, deduped: true, status: existing.status });
+  }
+  const draft = {
+    jobId,
+    links: {
+      screenshot: String(links.screenshot).trim(), teaser: String(links.teaser).trim(),
+      video: String(links.video).trim(), direct: String(links.direct).trim(),
+    },
+    title: String(body.title || '').trim().slice(0, 120),
+    label: String(body.label || '').trim().slice(0, 20),
+    status: 'pending', notified: false, claimedBy: null, createdAt: Date.now(),
+  };
+  await saveDraft(env, draft);
+  const sent = await notifyDraft(env, draft);
+  if (!sent) return Response.json({ ok: false, error: 'notify_failed' }, { status: 502 });
+  draft.notified = true;
+  await saveDraft(env, draft);
+  return Response.json({ ok: true, deduped: false, status: draft.status });
+}
+
+async function activateDraft(env, userId, chatId, draft) {
+  const sess = {
+    step: 'cover', chatId, draftJobId: draft.jobId,
+    data: {
+      ...freshData(),
+      title: draft.title || '',
+      screenshots: draft.links.screenshot,
+      teaser: draft.links.teaser,
+      qualityMode: 'single',
+      downloads: [{ label: draft.label || '', fileUrl: draft.links.video, directUrl: draft.links.direct }],
+    },
+  };
+  await saveSession(env, userId, sess);
+  draft.status = 'active';
+  draft.claimedBy = String(userId);
+  await saveDraft(env, draft);
+  return ask(env, sess,
+    '🤖 <b>پیش‌نویس خودکار</b> — لینک‌های اسکرین‌شات، تیزر، دانلود فایل و دانلود مستقیم آماده‌ان و مرحله‌هاشون رد می‌شه ✅\n\n' +
+    '🖼 <b>مرحله ۱:</b> عکس کاور فیلم رو بفرست.\nاگه کاور نمی‌خوای «رد کن» رو بزن تا پست متنی بشه.',
+    skipKeyboard('skip_cover'));
+}
+
 async function handleInternalJob(request, env, origin, ctx) {
   if (!env.RUNNER_KEY || request.headers.get('x-runner-key') !== env.RUNNER_KEY) {
     return new Response('forbidden', { status: 403 });
@@ -1519,6 +1623,39 @@ async function handleCallback(env, origin, cq, ctx) {
       panelKeyboard());
   }
 
+  const draftMatch = data.match(/^draft_(resume|force):([A-Za-z0-9_-]{1,40})$/);
+  if (draftMatch) {
+    const draft = await loadDraft(env, draftMatch[2]);
+    if (!draft) {
+      return send(env, chatId,
+        '⚠️ این پیش‌نویس پیدا نشد؛ شاید منقضی شده یا چند ثانیه دیگه می‌رسه. یه بار دیگه دکمه رو بزن.',
+        panelKeyboard());
+    }
+    if (draft.status === 'published') {
+      return send(env, chatId, '✅ این فیلم قبلاً منتشر شده؛ پیش‌نویسش دوباره باز نمی‌شه.', panelKeyboard());
+    }
+    const cur = await loadSession(env, userId);
+    if (cur && cur.draftJobId === draft.jobId) {
+      return send(env, chatId, '✏️ همین پیش‌نویس الان در حال ساخته؛ از همون مرحله‌ای که بودی ادامه بده.');
+    }
+    if (cur && draftMatch[1] !== 'force') {
+      return send(env, chatId,
+        '⚠️ الان یه ساخت پست دیگه در جریانه. اگه پیش‌نویس خودکار رو باز کنی، اون ساخت نیمه‌کاره پاک می‌شه. مطمئنی؟',
+        { inline_keyboard: [
+          [btn('✅ آره، پیش‌نویس رو باز کن', `draft_force:${draft.jobId}`, 'danger')],
+          [btn('🏠 پنل', 'panel')],
+        ] });
+    }
+    return activateDraft(env, userId, chatId, draft);
+  }
+
+  if (data === 'restart') {
+    const cur = await loadSession(env, userId);
+    if (cur && cur.draftJobId) {
+      const draft = await loadDraft(env, cur.draftJobId);
+      if (draft && draft.status !== 'published') return activateDraft(env, userId, chatId, draft);
+    }
+  }
   if (data === 'new' || data === 'restart') {
     const sess = { step: 'cover', chatId, data: freshData() };
     await saveSession(env, userId, sess);
@@ -1691,6 +1828,10 @@ async function handleCallback(env, origin, cq, ctx) {
           { ...msg, reply_markup: buttons, has_media_spoiler: spoiler }, msg.message_id,
         )).catch((e) => console.error(`backup snapshot: ${e.message}`));
         await clearSession(env, userId);
+        if (sess.draftJobId) {
+          const draft = await loadDraft(env, sess.draftJobId).catch(() => null);
+          if (draft) { draft.status = 'published'; await saveDraft(env, draft).catch(() => {}); }
+        }
         const link = String(env.CHANNEL_ID).startsWith('@')
           ? `\n🔗 https://t.me/${String(env.CHANNEL_ID).slice(1)}/${msg.message_id}` : '';
         await send(env, chatId, `✅ پست توی کانال منتشر شد 🎉${link}`, panelKeyboard());
@@ -2079,6 +2220,15 @@ export default {
     try {
       if (url.pathname === '/health') return new Response('ok');
       if (url.pathname === '/setup') return await handleSetup(request, env, origin);
+      if (url.pathname === '/internal/draft' && request.method === 'POST') {
+        return await handleInternalDraft(request, env);
+      }
+      if (url.pathname === '/internal/health') {
+        if (!env.AUTO_KEY || request.headers.get('x-auto-key') !== env.AUTO_KEY) {
+          return Response.json({ ok: false, error: 'forbidden' }, { status: 403 });
+        }
+        return Response.json({ ok: true, admins: admins(env).length });
+      }
       if (url.pathname === '/internal/job' && request.method === 'POST') {
         return await handleInternalJob(request, env, origin, ctx);
       }

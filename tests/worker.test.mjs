@@ -7,6 +7,7 @@ import {
   snapshotFromMessage, parsePostLink, parseTargetChannel, restorePayload,
   runBackfillBatch, runRestoreBatch, runDailyBackup, driveJobs,
   buildBackupExport, backupFilename, importBackupData, COMMANDS, COMMANDS_VERSION, ensureCommands, isPublicFetchUrl,
+  handleInternalDraft, draftKey,
 } from '../worker.js';
 
 const base = {
@@ -813,4 +814,84 @@ test('runner fetch url validation: public http/https only', () => {
   assert.equal(isPublicFetchUrl('file:///etc/passwd'), false);
   assert.equal(isPublicFetchUrl('https://example.com:8080/'), false);
   assert.equal(isPublicFetchUrl('not a url'), false);
+});
+
+// ---- automation Phase 1: prefilled draft ----
+test('draft: internal endpoint auth/validation/dedupe + resume skips link stages', async () => {
+  const env = mockEnv();
+  env.AUTO_KEY = 'autokey';
+  const calls = [];
+  const restore = mockFetch(calls);
+  const links = {
+    screenshot: 'https://t.me/Janfadaxxxbot?start=f1_x',
+    teaser: 'https://t.me/Janfadaxxxbot?start=f2_x',
+    video: 'https://t.me/Janfadaxxxbot?start=f3_x',
+    direct: 'https://t.me/Janfadaxxxbot?start=d1_x',
+  };
+  const post = (body, key = 'autokey') => handleInternalDraft(new Request('https://x/internal/draft', {
+    method: 'POST', headers: { 'x-auto-key': key, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }), env);
+  try {
+    assert.equal((await post({ job_id: 'job1', links }, 'wrong')).status, 403);
+    assert.equal((await post({ job_id: 'bad id!', links })).status, 400);
+    assert.equal((await post({ job_id: 'job1', links: { ...links, direct: 'http://x' } })).status, 400);
+    const r1 = await post({ job_id: 'job1', links, title: 'Film Title' });
+    assert.equal(r1.status, 200);
+    assert.equal((await r1.json()).deduped, false);
+    const dmCount = calls.filter((c) => c.url.includes('sendMessage')).length;
+    const r2 = await post({ job_id: 'job1', links, title: 'Film Title' });
+    assert.equal((await r2.json()).deduped, true);
+    assert.equal(calls.filter((c) => c.url.includes('sendMessage')).length, dmCount, 'no second DM');
+    // Resume: cover prompt, links prefilled in session
+    await handleUpdate(cb('draft_resume:job1'), env, ORIGIN);
+    let sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.step, 'cover');
+    assert.equal(sess.draftJobId, 'job1');
+    assert.equal(sess.data.screenshots, links.screenshot);
+    assert.equal(sess.data.downloads[0].fileUrl, links.video);
+    assert.equal(sess.data.downloads[0].directUrl, links.direct);
+    // Walk metadata stages; after stars it must jump to note (no quality/link stages)
+    await handleUpdate(cb('skip_cover'), env, ORIGIN);
+    await handleUpdate(cb('new_done'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'Brazzers' }), env, ORIGIN);
+    await handleUpdate(cb('skip_series'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'Film Title' }), env, ORIGIN);
+    await handleUpdate(cb('skip_date'), env, ORIGIN);
+    await handleUpdate(cb('skip_stars'), env, ORIGIN);
+    sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.step, 'note', 'link stages skipped');
+    await handleUpdate(cb('skip_note'), env, ORIGIN);
+    sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.step, 'preview');
+    // Publish (text-only) marks draft published; resume then refused
+    await handleUpdate(cb('publish'), env, ORIGIN);
+    const draft = JSON.parse(env._store.get(draftKey('job1')));
+    assert.equal(draft.status, 'published');
+    await handleUpdate(cb('draft_resume:job1'), env, ORIGIN);
+    assert.equal(env._store.get(`sess:${U}`), undefined, 'published draft not reactivated');
+  } finally { restore(); }
+});
+
+test('draft: resume does not clobber an active manual session without force', async () => {
+  const env = mockEnv();
+  env.AUTO_KEY = 'autokey';
+  const calls = [];
+  const restore = mockFetch(calls);
+  try {
+    await handleInternalDraft(new Request('https://x/internal/draft', {
+      method: 'POST', headers: { 'x-auto-key': 'autokey', 'content-type': 'application/json' },
+      body: JSON.stringify({ job_id: 'job2', links: {
+        screenshot: 'https://t.me/b?start=f1', teaser: 'https://t.me/b?start=f2',
+        video: 'https://t.me/b?start=f3', direct: 'https://t.me/b?start=d1',
+      } }),
+    }), env);
+    await handleUpdate(cb('new'), env, ORIGIN); // manual session
+    await handleUpdate(cb('draft_resume:job2'), env, ORIGIN);
+    let sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.draftJobId, undefined, 'manual session kept');
+    await handleUpdate(cb('draft_force:job2'), env, ORIGIN);
+    sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.draftJobId, 'job2');
+  } finally { restore(); }
 });
