@@ -428,6 +428,60 @@ def test_worker_fetch_first():
     finally:
         cm.requests.post, cm.WORKER_BASE = orig_post, orig_base
 
+
+
+def test_quality_fix():
+    from cover_maker import (upgrade_image_urls, filter_album_images,
+                             compose_cover, extract_images)
+    # 1) URL upgrade patterns, original last
+    cases = {
+        "https://cdn.x/alb/photo-300x200.jpg": "https://cdn.x/alb/photo.jpg",
+        "https://cdn.x/alb/photo_thumb.jpg": "https://cdn.x/alb/photo.jpg",
+        "https://cdn.x/thumbs/alb/photo.jpg": "https://cdn.x/alb/photo.jpg",
+        "https://cdn.x/150x150/photo.jpg": "https://cdn.x/photo.jpg",
+        "https://cdn.x/photo.jpg?w=300&h=200": "https://cdn.x/photo.jpg",
+        "https://cdn.x/photo_small.webp": "https://cdn.x/photo.webp",
+    }
+    for src, want in cases.items():
+        got = upgrade_image_urls(src)
+        assert want in got and got[-1] == src, (src, got)
+    assert upgrade_image_urls("https://cdn.x/photo.jpg") == ["https://cdn.x/photo.jpg"]
+    # srcset largest only
+    imgs = extract_images('<img srcset="https://x/a-300.jpg 300w, https://x/a-1600.jpg 1600w">',
+                          "https://x/")
+    assert imgs == ["https://x/a-1600.jpg"], imgs
+    # 2) jina album: 42 photos, only 2 URL-tagged -> dominant host set kept,
+    # minority ad host excluded (live: raw 42 -> usable 2)
+    film = {"studio": "Only Tarts", "stars": ["Lika Lovelle"],
+            "title": "Santa's Little Slut"}
+    raw = [f"https://cdn.sweet/alb42/{1000+i}.jpg" for i in range(40)]
+    raw[0] = "https://cdn.sweet/alb42/lika-lovelle-1.jpg"
+    raw[1] = "https://cdn.sweet/alb42/lika-lovelle-2.jpg"
+    raw += ["https://ads.other/banner1.jpg", "https://promo.other/x.jpg"]
+    usable = filter_album_images(raw, film)
+    assert len(usable) == 40 and usable[0].endswith("lika-lovelle-1.jpg"), len(usable)
+    assert not any("ads.other" in u or "promo.other" in u for u in usable)
+    # small scattered unverified set still rejected
+    assert filter_album_images(
+        ["https://a.x/1.jpg", "https://b.y/2.jpg",
+         "https://c.z/3.jpg", "https://d.w/4.jpg"], film) == []
+    # 3) compose fills frame, no black half: portrait, landscape, and
+    # source with baked-in black bottom half (letterbox trimmed)
+    for size, color in [((600, 1200), (200, 80, 40)), ((1600, 900), (40, 120, 200)),
+                        ((400, 400), (90, 200, 90))]:
+        out = compose_cover(Image.new("RGB", size, color),
+                            "Only Tarts", "Santa's Little Slut", watermark=None)
+        assert out.size == (1280, 720)
+        # pixel above title bar (y=560) is photo color, not black
+        px = out.getpixel((640, 560))
+        assert sum(px) > 120, (size, px)
+        assert out.getpixel((60, 60)) == color, (size, out.getpixel((60, 60)))
+    letter = Image.new("RGB", (800, 1000), (0, 0, 0))
+    letter.paste(Image.new("RGB", (800, 500), (220, 160, 60)), (0, 0))
+    out = compose_cover(letter, "Only Tarts", "Santa's Little Slut", watermark=None)
+    assert out.getpixel((640, 400)) == (220, 160, 60), out.getpixel((640, 400))
+    assert sum(out.getpixel((640, 560))) > 120  # no black half remains
+
 if __name__ == "__main__":
-    test_parse(); test_extract(); test_compose(); test_pick_and_diag(); test_strict_and_parse2(); test_sweet_lika(); test_diag_detail(); test_lens(); test_reverse_engines(); test_caption_and_chunks(); test_principled_fix(); test_gallery_links_and_jina(); test_worker_fetch_first()
+    test_parse(); test_extract(); test_compose(); test_pick_and_diag(); test_strict_and_parse2(); test_sweet_lika(); test_diag_detail(); test_lens(); test_reverse_engines(); test_caption_and_chunks(); test_principled_fix(); test_gallery_links_and_jina(); test_worker_fetch_first(); test_quality_fix()
     print("cover_maker tests OK")

@@ -253,7 +253,19 @@ def extract_images(html, base_url):
     cands = [m.group(1) for m in re.finditer(
         r'<img[^>]+(?:data-src|data-lazy-src|data-original|src)=["\']([^"\']+)["\']', html, re.I)]
     for m in re.finditer(r'srcset=["\']([^"\']+)["\']', html, re.I):
-        cands += [p.strip().split(" ")[0] for p in m.group(1).split(",") if p.strip()]
+        entries = []
+        for part in m.group(1).split(","):
+            bits = part.strip().split()
+            if not bits:
+                continue
+            w = 0
+            if len(bits) > 1:
+                wm = re.match(r"(\d+)w", bits[1])
+                xm = re.match(r"([\d.]+)x", bits[1])
+                w = int(wm.group(1)) if wm else int(float(xm.group(1)) * 1000) if xm else 0
+            entries.append((w, bits[0]))
+        if entries:  # largest srcset variant only, never the thumb
+            cands.append(max(entries)[1])
     cands += [m.group(1) for m in re.finditer(
         r'<a[^>]+href=["\']([^"\']+\.(?:jpe?g|webp|png)(?:\?[^"\']*)?)["\']', html, re.I)]
     # r.jina.ai reader markdown: ![alt](url) and bare image URLs
@@ -435,10 +447,19 @@ def album_matches(url, html, film):
 
 
 def filter_album_images(imgs, film):
-    """Verified album photos only: (a) >=2 URLs tagged with model/studio/
-    title token, or (b) a dominant same-directory cluster (>=60%, >=2)
-    = album-specific CDN path. Otherwise [] — unverified photos are
-    rejected; a wrong cover is worse than none (Carter, explicit)."""
+    """Verified-album photos. The album PAGE already passed the strict
+    match (model + studio/title in URL/title), so its photos ARE album
+    photos — the old filter kept only the 2 URL-tagged ones out of 42
+    jina-markdown photos (live 2026-12-19, covers were tiny thumbs).
+    Rules: dominant same-directory cluster or dominant host (>=50% of
+    >=8 photos) is the album set; URL-tagged photos join it; minority
+    other-host banners/ads and junk keywords are excluded. Small
+    scattered sets still need >=2 tagged or a >=60% cluster, else []
+    (wrong cover worse than none)."""
+    if not imgs:
+        return []
+    from urllib.parse import urlparse
+    from collections import Counter
     tokens = set()
     for s_ in film["stars"]:
         tokens.update(w for w in slugify(s_).split("-") if len(w) > 2)
@@ -446,20 +467,29 @@ def filter_album_images(imgs, film):
         tokens.add(_flat(film["studio"]))
     tokens.update(w for w in slugify(film["title"]).split("-") if len(w) > 3)
     tagged = [u for u in imgs if any(t in _flat(u) for t in tokens)]
+    def directory(u):
+        pp = urlparse(u)
+        return pp.netloc + pp.path.rsplit("/", 1)[0]
+    def host(u):
+        return urlparse(u).netloc
+    junk = ("banner", "advert", "/ads/", "adserver", "promo", "logo",
+            "icon", "avatar", "sprite", "placeholder")
+    clean = [u for u in imgs if not any(k in u.lower() for k in junk)]
+    pool = clean or imgs
+    top_dir, dir_count = Counter(directory(u) for u in pool).most_common(1)[0]
+    cluster = [u for u in pool if directory(u) == top_dir]
+    top_host, host_count = Counter(host(u) for u in pool).most_common(1)[0]
+    host_set = [u for u in pool if host(u) == top_host]
+    # Large verified album: dominant host = album CDN, minority = ads.
+    if len(pool) >= 8 and host_count >= len(pool) * 0.5:
+        keep = set(host_set) | set(tagged)
+        return [u for u in imgs if u in keep]
+    if dir_count >= 2 and dir_count >= len(pool) * 0.6:
+        keep = set(cluster) | set(tagged)
+        return [u for u in imgs if u in keep]
     if len(tagged) >= 2:
         return tagged
-    from urllib.parse import urlparse
-    from collections import Counter
-    def directory(u):
-        p = urlparse(u)
-        return p.netloc + p.path.rsplit("/", 1)[0]
-    if not imgs:
-        return []
-    top_dir, count = Counter(directory(u) for u in imgs).most_common(1)[0]
-    if count >= 2 and count >= len(imgs) * 0.6:
-        return [u for u in imgs if directory(u) == top_dir]
     return []
-
 
 def try_album(url, session=None, film=None):
     """Fetch candidate album page -> (status, images, detail).
@@ -1090,15 +1120,45 @@ def _font(size):
     return ImageFont.load_default()
 
 
+def _trim_black_borders(img, thresh=18):
+    """Crop uniform near-black letterbox bars baked into source thumbs
+    (live cover: bottom half black). Only trims when a bar is a large
+    uniform strip; real photos keep their content."""
+    gray = img.convert("L")
+    px = gray.load()
+    w, h = gray.size
+    step = max(1, w // 160)
+    dark_row = [sum(1 for x in range(0, w, step) if px[x, y] < thresh)
+                >= 0.98 * len(range(0, w, step)) for y in range(h)]
+    step_y = max(1, h // 160)
+    dark_col = [sum(1 for y in range(0, h, step_y) if px[x, y] < thresh)
+                >= 0.98 * len(range(0, h, step_y)) for x in range(w)]
+    def span(mask):
+        idx = [i for i, v in enumerate(mask) if not v]
+        return (idx[0], idx[-1] + 1) if idx else (0, len(mask))
+    y0, y1 = span(dark_row)
+    x0, x1 = span(dark_col)
+    if (y1 - y0) >= img.height * 0.35 and (x1 - x0) >= img.width * 0.35 \
+            and (y0 or x0 or y1 < img.height or x1 < img.width):
+        return img.crop((x0, y0, x1, y1))
+    return img
+
+
 def compose_cover(img, studio, title, watermark=None):
-    """1280x720 fill-crop (top-biased so faces stay), bottom bar, watermark."""
+    """1280x720 fill-crop (top-biased so faces stay), bottom bar, watermark.
+    Photo fills the WHOLE frame — no black half, any aspect ratio."""
     img = img.convert("RGB")
+    try:
+        img = _trim_black_borders(img)
+    except Exception:
+        pass
     scale = max(COVER_W / img.width, COVER_H / img.height)
     img = img.resize((max(COVER_W, round(img.width * scale)),
                       max(COVER_H, round(img.height * scale))), Image.LANCZOS)
     x = (img.width - COVER_W) // 2
     y = int((img.height - COVER_H) * 0.12)
     canvas = img.crop((x, y, x + COVER_W, y + COVER_H)).convert("RGBA")
+    assert canvas.size == (COVER_W, COVER_H)
     d = ImageDraw.Draw(canvas, "RGBA")
     d.rectangle([0, COVER_H - 128, COVER_W, COVER_H], fill=(0, 0, 0, 195))
     d.rectangle([0, COVER_H - 128, COVER_W, COVER_H - 122], fill=(255, 60, 80, 255))
@@ -1116,13 +1176,92 @@ def compose_cover(img, studio, title, watermark=None):
         canvas.alpha_composite(wm, (18, 14))
     return canvas.convert("RGB")
 
+def upgrade_image_urls(url):
+    """Full-size variants of a thumbnail URL, likeliest-largest first.
+    Patterns: WP -300x200 suffix, _thumb/-thumb/thumb dirs, /thumbs/,
+    size path segments /150x150/, _t/_s/_small/_preview markers,
+    w/h/width/height query params, =s200 googleusercontent sizing."""
+    from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
+    out = []
+    def add(u):
+        if u and u not in out:
+            out.append(u)
+    p = urlparse(url)
+    path = p.path
+    variants = []
+    v = re.sub(r"-\d{2,4}x\d{2,4}(?=\.[a-z]+$)", "", path, flags=re.I)
+    variants.append(v)
+    v2 = re.sub(r"(_thumb|-thumb|_thumbnail|-thumbnail|_small|-small|"
+                r"_preview|-preview|_t|_s)(?=\.[a-z]+$)", "", v, flags=re.I)
+    variants.append(v2)
+    for base in list(variants):
+        variants.append(re.sub(r"/(thumbs?|thumbnails|small|preview)/", "/", base, flags=re.I))
+        variants.append(re.sub(r"/\d{2,4}x\d{2,4}/", "/", base))
+        variants.append(re.sub(r"=(s|w|h)\d{2,4}(-[a-z]+)?$", "", base))
+    qs = [(k, val) for k, val in parse_qsl(p.query)
+          if k.lower() not in ("w", "h", "width", "height", "size",
+                               "resize", "fit", "crop", "quality", "q")]
+    for base in variants:
+        if base != path:
+            add(urlunparse((p.scheme, p.netloc, base, "", urlencode(qs), "")))
+    if qs != parse_qsl(p.query):
+        add(urlunparse((p.scheme, p.netloc, path, "", urlencode(qs), "")))
+    add(url)  # original last: upgraded variants tried first
+    return out
 
-def download_image(url, session=None):
-    r = (session or requests).get(url, headers={**HEADERS, "Referer": "https://www.google.com/"},
-                                  timeout=TIMEOUT)
+
+def worker_fetch_image(url):
+    """Binary image via Worker /runner/fetch {binary:true} -> base64.
+    CDN may block the runner IP like gallery pages did."""
+    if not WORKER_BASE or not os.environ.get("RUNNER_KEY"):
+        return None
+    try:
+        import base64 as _b64
+        r = requests.post(WORKER_BASE.rstrip("/") + "/runner/fetch",
+                          json={"url": url, "binary": True},
+                          headers={"X-Runner-Key": os.environ["RUNNER_KEY"]},
+                          timeout=40)
+        d = r.json()
+        if d.get("status") == 200 and d.get("base64"):
+            return Image.open(io.BytesIO(_b64.b64decode(d["base64"])))
+    except Exception:
+        pass
+    return None
+
+
+def _fetch_image_bytes(url, session):
+    r = (session or requests).get(
+        url, headers={**HEADERS, "Referer": "https://www.google.com/"},
+        timeout=TIMEOUT)
     r.raise_for_status()
     return Image.open(io.BytesIO(r.content))
 
+
+def download_image_best(url, session=None):
+    """Try upgraded variants first, verify real dimensions, keep the
+    largest; stop early at >=800px wide. Worker binary fallback when
+    the CDN blocks the runner. Returns (image, used_url)."""
+    best, best_url = None, url
+    for cand in upgrade_image_urls(url):
+        img = None
+        try:
+            img = _fetch_image_bytes(cand, session)
+            img.load()
+        except Exception:
+            img = worker_fetch_image(cand)
+        if img is None or img.width < 50 or img.height < 50:
+            continue  # ad/logo/tiny junk
+        if best is None or img.width * img.height > best.width * best.height:
+            best, best_url = img, cand
+        if best.width >= 800:
+            break
+    if best is None:
+        raise RuntimeError(f"عکس دانلود نشد: {_short(url)}")
+    return best, best_url
+
+
+def download_image(url, session=None):
+    return download_image_best(url, session)[0]
 
 def report_worker(payload, body):
     try:
@@ -1206,6 +1345,12 @@ def run_cover_maker(payload):
         diag = diag_text(results, nb_lines)
         print(diag)
         source, picks = pick_photos(results)
+        # Wider early-album candidate pool: quality selection below
+        # downloads, verifies dimensions and keeps the best 4 (>=800px
+        # preferred) instead of blindly taking the first thumbs.
+        if source:
+            _st, _u, _imgs, _n = results[source[0]]
+            picks = _imgs[:12]
 
         if not picks:
             if watch:
@@ -1228,10 +1373,28 @@ def run_cover_maker(payload):
         # 3) Compose + send options.
         site, album_url = source
         watermark = load_watermark()
-        sent = 0
-        for i, img_url in enumerate(picks):
+        downloaded = []
+        for img_url in picks:
             try:
-                cover = compose_cover(download_image(img_url, session), studio, title, watermark)
+                im, used = download_image_best(img_url, session)
+                print(f"candidate {im.width}x{im.height} {used}")
+                downloaded.append((im, used))
+            except Exception as e:
+                print(f"candidate failed {img_url}: {e}")
+            if len([d for d in downloaded if d[0].width >= 800]) >= MAX_OPTIONS:
+                break
+        # Best resolution first among early (clothed) photos; keep
+        # album order for equal quality. Tiny thumbs only if nothing else.
+        order = {u: i for i, u in enumerate(picks)}
+        downloaded.sort(key=lambda d: (-(d[0].width >= 800),
+                                       -d[0].width * d[0].height))
+        chosen = sorted(downloaded[:MAX_OPTIONS],
+                        key=lambda d: order.get(d[1], 99))
+        picks = [u for _im, u in chosen]
+        sent = 0
+        for i, (src_img, img_url) in enumerate(chosen):
+            try:
+                cover = compose_cover(src_img, studio, title, watermark)
             except Exception as e:
                 print(f"option {i + 1} failed: {e}")
                 continue

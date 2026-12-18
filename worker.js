@@ -2036,6 +2036,20 @@ async function handleRunnerFetch(request, env) {
         target = next;
         continue;
       }
+      if (body.binary) {
+        // Image download for cover-maker: CDN may block the runner IP.
+        // Base64, capped 8MB, same auth + public-URL validation above.
+        const buf = new Uint8Array(await res.arrayBuffer());
+        if (buf.byteLength > 8 * 1024 * 1024) {
+          return Response.json({ status: 0, error: 'too large', base64: '', final: target });
+        }
+        let bin = '';
+        for (let i = 0; i < buf.length; i += 0x8000) {
+          bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+        }
+        return Response.json({ status: res.status, base64: btoa(bin),
+          contentType: res.headers.get('content-type') || '', final: target });
+      }
       let html = '';
       if (res.body) {
         const reader = res.body.getReader();
