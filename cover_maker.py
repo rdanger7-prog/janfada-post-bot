@@ -5,7 +5,7 @@ Carter sends a NaughtyBlog link in the bot; the Worker dispatches here.
 We parse studio/models/title (page title first, slug fallback), search FOUR
 gallery sites for the film album, take the earliest album photos (usually
 clothed), compose up to 4 covers 1280x720 (fill-crop, studio+title bottom
-bar, @Janfadaxxx, tiny Janfada watermark top-left) and send them with pick
+bar, tiny Janfada watermark top-left; NO bottom-right text) and send them with pick
 buttons. Per-site diagnostic is always reported honestly:
 found / not found / blocked(HTTP x) / error. No guessing.
 
@@ -32,7 +32,11 @@ from process_cover import load_watermark, save_jpeg, tg_api
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
-HEADERS = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"}
+HEADERS = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9",
+           "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+           "Upgrade-Insecure-Requests": "1", "Sec-Fetch-Dest": "document",
+           "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "none",
+           "Sec-Fetch-User": "?1", "Cache-Control": "no-cache"}
 TIMEOUT = 25
 COVER_W, COVER_H = 1280, 720
 MAX_OPTIONS = 4
@@ -43,14 +47,25 @@ def slugify(s):
     return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", str(s).lower())).strip("-")
 
 
-def fetch(url, session=None):
-    """Returns (status, text, final_url). status 0 = network error."""
-    try:
-        r = (session or requests).get(url, headers=HEADERS, timeout=TIMEOUT,
-                                      allow_redirects=True)
-        return r.status_code, r.text or "", r.url
-    except Exception as e:
-        return 0, f"{type(e).__name__}: {e}", url
+def fetch(url, session=None, referer=None):
+    """Returns (status, text, final_url). status 0 = network error.
+    Browser-like headers + referer + one retry (sweet-pornstars gave
+    HTTP 0 and auntmia 403 from the runner with plain headers)."""
+    from urllib.parse import urlparse
+    origin = f"{urlparse(url).scheme}://{urlparse(url).netloc}/"
+    headers = {**HEADERS, "Referer": referer or origin}
+    last = (0, "", url)
+    for attempt in range(2):
+        try:
+            r = (session or requests).get(url, headers=headers, timeout=TIMEOUT,
+                                          allow_redirects=True)
+            if r.status_code == 403 and attempt == 0:
+                headers = {**headers, "Referer": "https://www.google.com/"}
+                continue
+            return r.status_code, r.text or "", r.url
+        except Exception as e:
+            last = (0, f"{type(e).__name__}: {e}", url)
+    return last
 
 
 def page_title(html):
@@ -64,7 +79,13 @@ def parse_film_title(raw):
     """'Fake College - Katy Rose & Daruma Rai - STUCK in a Desk Chair' ->
     studio, [stars], title. Separators: ' - ', ' – ', ' | '."""
     raw = re.sub(r"\s+", " ", unescape(raw or "")).strip()
-    raw = re.sub(r"\s*[-|]\s*(naughty\s*blog.*|free.*|watch.*)$", "", raw, flags=re.I)
+    raw = re.sub(r"\s*[-|]\s*(nablog|naughty\s*blog.*|free.*|watch.*)$", "", raw, flags=re.I)
+    raw = re.sub(r"\s*\bNABLOG\b\s*$", "", raw, flags=re.I).strip(" -|")
+    # 'Only Tarts with Lika Lovelle in Santa\'s Little Slut'
+    m = re.match(r"^(.+?)\s+with\s+(.+?)\s+in\s+(.+)$", raw, re.I)
+    if m:
+        stars = [x.strip() for x in re.split(r"\s*(?:&|,| and )\s*", m.group(2)) if x.strip()]
+        return m.group(1).strip(), stars, m.group(3).strip()
     parts = [p.strip() for p in re.split(r"\s+[-–—|]\s+", raw) if p.strip()]
     if len(parts) >= 3:
         studio, stars_raw, title = parts[0], parts[1], " - ".join(parts[2:])
@@ -124,12 +145,60 @@ def album_links(html, base_url, needles):
     return out
 
 
-def try_album(url, session=None):
+def _flat(s):
+    return re.sub(r"[^a-z0-9]", "", slugify(s))
+
+
+def album_matches(url, html, film):
+    """Strict: page URL/title must contain a model AND (studio or title
+    words). Prevents generic/ad galleries (babesandgirls live bug)."""
+    hay = _flat(url + " " + page_title(html))
+    models = [_flat(s) for s in film["stars"] if _flat(s)]
+    if models and not any(m in hay for m in models):
+        return False
+    studio = _flat(film["studio"])
+    title_words = [w for w in slugify(film["title"]).split("-") if len(w) > 3]
+    if studio and studio in hay:
+        return True
+    hits = sum(1 for w in title_words if w in hay)
+    return hits >= max(1, min(2, len(title_words)))
+
+
+def filter_album_images(imgs, film):
+    """Keep only photos plausibly from this album: URL mentions model/
+    studio/title token; else largest same-host cluster. Ads dropped."""
+    tokens = set()
+    for s in film["stars"]:
+        tokens.update(w for w in slugify(s).split("-") if len(w) > 2)
+    if _flat(film["studio"]):
+        tokens.add(_flat(film["studio"]))
+    tokens.update(w for w in slugify(film["title"]).split("-") if len(w) > 3)
+    tagged = [u for u in imgs if any(t in _flat(u) for t in tokens)]
+    if len(tagged) >= 2:
+        return tagged
+    from urllib.parse import urlparse
+    from collections import Counter
+    hosts = Counter(urlparse(u).netloc for u in imgs)
+    if not hosts:
+        return []
+    top_host, count = hosts.most_common(1)[0]
+    cluster = [u for u in imgs if urlparse(u).netloc == top_host]
+    # Ads are usually a minority from other hosts; a dominant cluster on a
+    # strictly-matched album page is the album itself.
+    return cluster if count >= max(2, len(imgs) * 0.6) else tagged
+
+
+def try_album(url, session=None, film=None):
     """Fetch candidate album page -> (status, images)."""
     status, html, final = fetch(url, session)
     if status != 200:
         return status, []
-    return status, extract_images(html, final)
+    if film is not None and not album_matches(final, html, film):
+        return status, []  # wrong/generic album: treat as not found
+    imgs = extract_images(html, final)
+    if film is not None:
+        imgs = filter_album_images(imgs, film)
+    return status, imgs
 
 
 def search_sweet(film, session=None):
@@ -145,7 +214,7 @@ def search_sweet(film, session=None):
         candidates.append(f"https://sweet-pornstars.com/{m}/{m}-{studio_flat}/")
     last_status = 0
     for url in candidates:
-        status, imgs = try_album(url, session)
+        status, imgs = try_album(url, session, film)
         last_status = status
         if status == 200 and len(imgs) >= 2:
             return ("found", url, imgs, f"HTTP 200، {len(imgs)} عکس")
@@ -156,7 +225,7 @@ def search_sweet(film, session=None):
         if status == 200:
             needles = [slugify(film["title"])[:24], studio_flat]
             for link in album_links(html, final, needles)[:3]:
-                st, imgs = try_album(link, session)
+                st, imgs = try_album(link, session, film)
                 if st == 200 and len(imgs) >= 2:
                     return ("found", link, imgs, f"از جستجوی سایت، {len(imgs)} عکس")
             return ("notfound", "", [], "جستجوی سایت نتیجه‌ای برای این فیلم نداشت")
@@ -167,7 +236,7 @@ def search_sweet(film, session=None):
 
 
 def search_generic(site, search_urls, film, session=None):
-    needles = [slugify(s) for s in film["stars"]] + [slugify(film["title"])[:24]]
+    needles = [slugify(s) for s in film["stars"]] or [slugify(film["title"])[:24]]
     last = "بدون نتیجه"
     for surl in search_urls:
         status, html, final = fetch(surl, session)
@@ -182,10 +251,10 @@ def search_generic(site, search_urls, film, session=None):
             last = "جستجو نتیجه‌ای نداشت"
             continue
         for link in links:
-            st, imgs = try_album(link, session)
+            st, imgs = try_album(link, session, film)
             if st == 200 and len(imgs) >= 2:
                 return ("found", link, imgs, f"{len(imgs)} عکس")
-        last = "آلبوم پیدا شد ولی عکس قابل استفاده نداشت"
+        last = "نتیجه‌ها با مدل/فیلم تطابق دقیق نداشتند (رد شدند)"
     return ("notfound", "", [], last)
 
 
@@ -203,8 +272,9 @@ def search_all(film, session=None):
         f"https://babesandgirls.com/search/{q_model}",
     ], film, session)
     results["pornpics.com"] = search_generic("pornpics.com", [
-        f"https://www.pornpics.com/?q={q_model}",
-        f"https://www.pornpics.com/search/srch.php?q={q_full}",
+        f"https://www.pornpics.com/search/?q={q_model}",
+        f"https://www.pornpics.com/?q={q_full}",
+        f"https://www.pornpics.com/pornstars/{slugify(film['stars'][0])}/" if film["stars"] else "https://www.pornpics.com/",
     ], film, session)
     return results
 
@@ -223,10 +293,11 @@ def pick_photos(results):
     """Earliest album photos first (usually clothed). Prefer the site with
     the most photos; spread picks across the first third of the album."""
     best = None
-    for site in SITES:
+    for site in SITES:  # SITES order = priority; sweet-pornstars first
         st, url, imgs, _ = results[site]
-        if st == "found" and (best is None or len(imgs) > len(best[2])):
+        if st == "found" and len(imgs) >= 2:
             best = (site, url, imgs)
+            break
     if not best:
         return None, []
     site, url, imgs = best
@@ -262,8 +333,10 @@ def compose_cover(img, studio, title, watermark=None):
     if studio:
         d.text((32, COVER_H - 112), studio.upper()[:42], font=_font(36), fill=(255, 210, 60))
     if title:
-        d.text((32, COVER_H - 64), title[:52], font=_font(44), fill=(255, 255, 255))
-    d.text((COVER_W - 300, COVER_H - 56), "@Janfadaxxx", font=_font(34), fill=(120, 200, 255))
+        size = 44
+        while size > 24 and d.textlength(title, font=_font(size)) > COVER_W - 64:
+            size -= 4
+        d.text((32, COVER_H - 64), title, font=_font(size), fill=(255, 255, 255))
     if watermark is not None:
         wm_w = 190
         wm_h = int(watermark.height * wm_w / watermark.width)

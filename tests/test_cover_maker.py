@@ -34,6 +34,22 @@ def test_pick_and_diag():
     d = diag_text(results)
     assert "sweet-pornstars.com: پیدا شد" in d and "babesandgirls.com: مسدود" in d
 
+def test_strict_and_parse2():
+    from cover_maker import album_matches, filter_album_images
+    st, stars, t = parse_film_title("Only Tarts with Lika Lovelle in Santa's Little Slut - NABLOG")
+    assert (st, stars, t) == ("Only Tarts", ["Lika Lovelle"], "Santa's Little Slut"), (st, stars, t)
+    film = {"studio": "Only Tarts", "stars": ["Lika Lovelle"], "title": "Santa's Little Slut"}
+    assert album_matches("https://sweet-pornstars.com/lika-lovelle/lika-lovelle-onlytarts-santas-little-slut/", "<title>x</title>", film)
+    assert not album_matches("https://babesandgirls.com/gallery/hot-blondes/", "<title>Hot Blondes</title>", film)
+    imgs = ["https://cdn.x/lika-lovelle-1.jpg", "https://cdn.x/lika-lovelle-2.jpg",
+            "https://ads.y/banner-girl.jpg"]
+    assert filter_album_images(imgs, film) == imgs[:2]
+    # sweet priority even if another site has more photos
+    results = {"sweet-pornstars.com": ("found", "u", ["https://x/a.jpg"] * 3, ""),
+               "auntmia.com": ("notfound", "", [], ""), "babesandgirls.com": ("found", "v", ["https://y/b.jpg"] * 50, ""),
+               "pornpics.com": ("notfound", "", [], "")}
+    assert pick_photos(results)[0][0] == "sweet-pornstars.com"
+
 if __name__ == "__main__":
-    test_parse(); test_extract(); test_compose(); test_pick_and_diag()
+    test_parse(); test_extract(); test_compose(); test_pick_and_diag(); test_strict_and_parse2()
     print("cover_maker tests OK")
