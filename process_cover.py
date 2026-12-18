@@ -113,7 +113,9 @@ def run_job(payload: dict) -> None:
             "chat_id": chat_id,
             "caption": caption,
             "parse_mode": "HTML",
-            "reply_markup": json.dumps(preview_keyboard()),
+            # NO publish buttons yet: they are added only AFTER the Worker
+            # has stored the preview file_id (see below), so «انتشار» can
+            # never be pressed before the Worker knows the photo.
         }
         if payload.get("spoiler") == "1":
             photo_data["has_spoiler"] = "true"  # tap-to-reveal censor, like Hot Kompani
@@ -123,16 +125,25 @@ def run_job(payload: dict) -> None:
             files={"photo": ("cover.jpg", buf, "image/jpeg")},
         )
         file_id = msg["photo"][-1]["file_id"]
-        # Report back to the Worker so «انتشار» can re-send this exact photo.
-        r = requests.post(
-            payload["base"].rstrip("/") + "/runner/done",
-            json={"user_id": payload["user_id"], "file_id": file_id},
-            headers={"X-Runner-Key": os.environ.get("RUNNER_KEY", "")},
-            timeout=30,
-        )
-        if r.status_code != 200:
-            raise RuntimeError(f"worker /runner/done HTTP {r.status_code}: {r.text[:200]}")
-        print("preview sent + file_id reported OK")
+        # Report back to the Worker FIRST, then attach the publish buttons.
+        # Even if this callback fails, publish still works: the Worker takes
+        # the photo file_id straight from the preview message Carter clicks.
+        try:
+            r = requests.post(
+                payload["base"].rstrip("/") + "/runner/done",
+                json={"user_id": payload["user_id"], "file_id": file_id},
+                headers={"X-Runner-Key": os.environ.get("RUNNER_KEY", "")},
+                timeout=30,
+            )
+            print(f"worker /runner/done HTTP {r.status_code}")
+        except Exception as e:
+            print(f"worker /runner/done failed (publish still OK via preview message): {e}")
+        tg_api(token, "editMessageReplyMarkup", data={
+            "chat_id": chat_id,
+            "message_id": msg["message_id"],
+            "reply_markup": json.dumps(preview_keyboard()),
+        })
+        print("preview sent + buttons attached OK")
     except Exception as e:  # diagnostic to admin, never fake success
         traceback.print_exc()
         try:

@@ -96,13 +96,13 @@ export function captionVisibleLength(caption) {
 // Per quality, in order: Telegram file link button, then direct link button.
 export function channelButtons(data) {
   const rows = [];
-  if (data.screenshots) rows.push([{ text: '🖼 اسکرین‌شات | Screenshots', url: data.screenshots, style: 'primary' }]);
-  if (data.teaser) rows.push([{ text: '🎞 تیزر | Teaser', url: data.teaser, style: 'primary' }]);
+  if (data.screenshots) rows.push([{ text: '🖼 اسکرین‌شات | Screenshots', url: data.screenshots, style: 'success' }]);
+  if (data.teaser) rows.push([{ text: '🎞 تیزر | Teaser', url: data.teaser, style: 'success' }]);
   for (const q of data.downloads || []) {
     const label = q.label ? ` ${q.label}` : '';
     const fileUrl = q.fileUrl || q.url; // legacy single-url entries
     if (fileUrl) {
-      rows.push([{ text: `⬇️ دانلود فایل${label} | File${label}`, url: fileUrl, style: 'success' }]);
+      rows.push([{ text: `⬇️ دانلود فایل${label} | File${label}`, url: fileUrl, style: 'primary' }]);
     }
     if (q.directUrl) {
       rows.push([{ text: `🔗 دانلود مستقیم${label} | Direct${label}`, url: q.directUrl, style: 'primary' }]);
@@ -401,6 +401,38 @@ async function finishQuality(env, userId, sess) {
   });
 }
 
+// Rebuild the caption HTML from the preview message itself (fallback when
+// the KV session read is stale). Strips the 👀 preview header if present.
+export function captionFromMessage(message) {
+  let text = message?.caption || message?.text || '';
+  let entities = [...(message?.caption_entities || message?.entities || [])];
+  const header = '👀 پیش‌نمایش پست\n\n';
+  if (text.startsWith(header)) {
+    text = text.slice(header.length);
+    entities = entities
+      .filter((e) => e.offset >= header.length)
+      .map((e) => ({ ...e, offset: e.offset - header.length }));
+  }
+  if (!text) return '';
+  const tags = {
+    bold: ['<b>', '</b>'], italic: ['<i>', '</i>'], underline: ['<u>', '</u>'],
+    strikethrough: ['<s>', '</s>'], code: ['<code>', '</code>'],
+    spoiler: ['<tg-spoiler>', '</tg-spoiler>'],
+  };
+  let out = '';
+  let pos = 0;
+  for (const e of entities.sort((a, b) => a.offset - b.offset)) {
+    if (e.offset < pos) continue;
+    out += escapeHtml(text.slice(pos, e.offset));
+    const inner = escapeHtml(text.slice(e.offset, e.offset + e.length));
+    if (e.type === 'text_link' && e.url) out += `<a href="${escapeHtml(e.url)}">${inner}</a>`;
+    else if (tags[e.type]) out += tags[e.type][0] + inner + tags[e.type][1];
+    else out += inner;
+    pos = e.offset + e.length;
+  }
+  return out + escapeHtml(text.slice(pos));
+}
+
 async function handleCallback(env, origin, cq) {
   const userId = cq.from.id;
   const chatId = cq.message?.chat?.id;
@@ -534,24 +566,46 @@ async function handleCallback(env, origin, cq) {
       return startProcessing(env, origin, userId, sess);
 
     case 'publish': {
-      if (!sess.caption || (d.coverFileId && !sess.previewFileId)) {
-        return send(env, chatId, '⚠️ پیش‌نمایش آماده نیست؛ اول ساخت پست رو کامل کن.',
-          { inline_keyboard: [[btn('🔁 تلاش دوباره', 'retry_preview', 'primary')], cancelRow()] });
+      // Instant publish, no KV race: the preview message Carter clicked
+      // already carries the processed photo, so take its file_id straight
+      // from the callback. KV is only a fallback (it is eventually
+      // consistent: the runner callback write may not be visible yet when
+      // «انتشار» is pressed — that was the «پیش‌نمایش آماده نیست» bug).
+      const msgPhotoId = cq.message?.photo?.at(-1)?.file_id || '';
+      const photoId = sess.previewFileId || msgPhotoId;
+      const caption = sess.caption || captionFromMessage(cq.message);
+      const spoiler = d.spoiler || !!cq.message?.has_media_spoiler;
+      if (d.coverFileId && !photoId) {
+        // Session exists but no processed photo anywhere: auto-recover by
+        // re-dispatching cover processing once instead of a dead-end error.
+        const now = Date.now();
+        if (sess.recoverAt && now - sess.recoverAt < 120000) {
+          return send(env, chatId, '⏳ پیش‌نمایش در حال ساخته شدنه؛ چند لحظه صبر کن و دوباره «انتشار» رو بزن.',
+            { inline_keyboard: [[btn('📢 انتشار در کانال', 'publish', 'success')], cancelRow()] });
+        }
+        sess.recoverAt = now;
+        await saveSession(env, userId, sess);
+        await send(env, chatId, '⏳ عکس پیش‌نمایش پیدا نشد؛ خودکار دوباره پردازشش می‌کنم، پیش‌نمایش جدید که اومد «انتشار» رو بزن.');
+        return startProcessing(env, origin, userId, sess);
+      }
+      if (!caption) {
+        return send(env, chatId, '⚠️ متن پست پیدا نشد؛ ساخت پست رو از اول انجام بده.',
+          { inline_keyboard: [[btn('✏️ ساخت از اول', 'restart', 'primary')], cancelRow()] });
       }
       try {
         const buttons = channelButtons(d);
-        const msg = sess.previewFileId
+        const msg = photoId
           ? await tg(env, 'sendPhoto', {
               chat_id: env.CHANNEL_ID,
-              photo: sess.previewFileId,
-              caption: sess.caption,
+              photo: photoId,
+              caption,
               parse_mode: 'HTML',
-              ...(d.spoiler ? { has_spoiler: true } : {}),
+              ...(spoiler ? { has_spoiler: true } : {}),
               reply_markup: buttons,
             })
           : await tg(env, 'sendMessage', {
               chat_id: env.CHANNEL_ID,
-              text: sess.caption,
+              text: caption,
               parse_mode: 'HTML',
               reply_markup: buttons,
             });

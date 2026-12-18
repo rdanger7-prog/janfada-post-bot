@@ -105,11 +105,11 @@ test('channel buttons: single quality file then direct, styles kept', () => {
   const kb = channelButtons(base).inline_keyboard;
   assert.equal(kb.length, 4);
   assert.match(kb[0][0].text, /اسکرین‌شات/);
-  assert.equal(kb[0][0].style, 'primary');
+  assert.equal(kb[0][0].style, 'success'); // screenshot green
   assert.match(kb[1][0].text, /تیزر/);
   assert.match(kb[2][0].text, /⬇️ دانلود فایل \| File/);
   assert.equal(kb[2][0].url, 'https://example.com/file');
-  assert.equal(kb[2][0].style, 'success');
+  assert.equal(kb[2][0].style, 'primary'); // file download blue
   assert.match(kb[3][0].text, /🔗 دانلود مستقیم \| Direct/);
   assert.equal(kb[3][0].url, 'https://example.com/direct');
 });
@@ -376,4 +376,78 @@ test('channel id capture: admin promotion DMs admin once, deduped', async () => 
     assert.equal(calls.length, 1, 'deduped');
   } finally { restore(); }
   assert.match(channelIdMessage(chat), /آیدی عددی کانال/);
+});
+
+// ---- publish race regression (Carter 2026-12-18 «پیش‌نمایش آماده نیست») ----
+const cbPhoto = (data, photoId, caption, entities) => ({
+  callback_query: {
+    id: '2', from: { id: U }, data,
+    message: {
+      chat: { id: CHAT }, message_id: 42,
+      photo: [{ file_id: 'small' }, { file_id: photoId }],
+      caption, caption_entities: entities || [], has_media_spoiler: true,
+    },
+  },
+});
+
+test('publish BEFORE runner callback stored: uses preview message photo, instant', async () => {
+  const env = mockEnv();
+  const calls = [];
+  const restore = mockFetch(calls);
+  try {
+    // Session as seen by a stale KV read: still processing, no previewFileId.
+    env._store.set(`sess:${U}`, JSON.stringify({
+      step: 'processing', chatId: CHAT, caption: buildCaption(base),
+      data: { ...base, coverFileId: 'COVER1', spoiler: true },
+    }));
+    await handleUpdate(cbPhoto('publish', 'PREVIEW_MSG_PHOTO', 'x'), env, ORIGIN);
+    const photo = calls.filter((c) => c.url.endsWith('/sendPhoto')).at(-1);
+    assert.ok(photo, 'published despite missing KV previewFileId');
+    assert.equal(photo.body.photo, 'PREVIEW_MSG_PHOTO');
+    assert.equal(photo.body.chat_id, '-1005947719477');
+    assert.equal(photo.body.has_spoiler, true);
+    assert.ok(!calls.some((c) => /پیش‌نمایش آماده نیست/.test(c.body.text || '')));
+    // download buttons blue, screenshot/teaser green
+    const styles = photo.body.reply_markup.inline_keyboard.map((r) => r[0].style);
+    assert.deepEqual(styles, ['success', 'success', 'primary', 'primary']);
+  } finally { restore(); }
+});
+
+test('publish with stale session caption: rebuilds caption from preview message entities', async () => {
+  const env = mockEnv();
+  const calls = [];
+  const restore = mockFetch(calls);
+  try {
+    env._store.set(`sess:${U}`, JSON.stringify({
+      step: 'processing', chatId: CHAT, data: { ...base, coverFileId: 'COVER1', spoiler: false },
+    }));
+    const cap = '👀 پیش‌نمایش پست\n\n🏢 Studio | شرکت:\nBrazzers';
+    const entities = [
+      { type: 'bold', offset: 3, length: 13 },
+      { type: 'code', offset: cap.indexOf('Brazzers'), length: 8 },
+    ];
+    await handleUpdate(cbPhoto('publish', 'P2', cap, entities), env, ORIGIN);
+    const photo = calls.filter((c) => c.url.endsWith('/sendPhoto')).at(-1);
+    assert.equal(photo.body.photo, 'P2');
+    assert.equal(photo.body.caption, '🏢 Studio | شرکت:\n<code>Brazzers</code>');
+  } finally { restore(); }
+});
+
+test('publish with no photo anywhere: auto-recover re-dispatch once, no dead end', async () => {
+  const env = mockEnv();
+  const calls = [];
+  const restore = mockFetch(calls);
+  try {
+    env._store.set(`sess:${U}`, JSON.stringify({
+      step: 'ready', chatId: CHAT, caption: buildCaption(base),
+      data: { ...base, coverFileId: 'COVER1' },
+    }));
+    await handleUpdate(cb('publish'), env, ORIGIN);
+    assert.ok(calls.some((c) => c.url.includes('/dispatches')), 're-dispatched cover processing');
+    assert.ok(calls.some((c) => /خودکار دوباره پردازش/.test(c.body.text || '')));
+    // second immediate click: guarded, no dispatch loop
+    const n = calls.filter((c) => c.url.includes('/dispatches')).length;
+    await handleUpdate(cb('publish'), env, ORIGIN);
+    assert.equal(calls.filter((c) => c.url.includes('/dispatches')).length, n);
+  } finally { restore(); }
 });
