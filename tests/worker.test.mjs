@@ -20,13 +20,13 @@ test('caption: date first line slash format, order studio->series->title->stars'
   const c = buildCaption(base);
   const lines = c.split('\n');
   assert.equal(lines[0], '📅 <code>2026/12/18</code>');
-  assert.match(c, /🔥 فیلم جدید \| New Release/);
+  assert.match(c, /🔥 New Release \| فیلم جدید/);
   const idx = (s) => c.indexOf(s);
-  assert.ok(idx('🔥') < idx('🏢 شرکت'));
-  assert.ok(idx('🏢 شرکت') < idx('📂 زیرمجموعه'));
-  assert.ok(idx('📂 زیرمجموعه') < idx('🎬 عنوان'), 'title after series');
-  assert.ok(idx('🎬 عنوان') < idx('⭐ بازیگران'));
-  assert.match(c, /🎬 عنوان \| Title:\n<code>The Brazzers Gameshow S1 Ep 4<\/code>/);
+  assert.ok(idx('🔥') < idx('🏢 Studio'));
+  assert.ok(idx('🏢 Studio') < idx('📂 Series'));
+  assert.ok(idx('📂 Series') < idx('🎬 Title'), 'title after series');
+  assert.ok(idx('🎬 Title') < idx('⭐ Porn Stars'));
+  assert.match(c, /🎬 Title \| عنوان:\n<code>The Brazzers Gameshow S1 Ep 4<\/code>/);
   assert.match(c, /<code>Anissa Kate<\/code> • <code>Blake Blossom<\/code> • <code>Ravyn Alexa<\/code>/);
   assert.ok(!c.includes('2026-12-18'), 'no dash date in caption');
   assert.equal(c.match(/2026\/12\/18/g).length, 1, 'date only once (first line)');
@@ -38,24 +38,33 @@ test('caption: title after studio when no series; series omitted cleanly', () =>
   const c = buildCaption({ ...base, series: '' });
   assert.ok(!c.includes('زیرمجموعه'));
   assert.ok(!c.includes('#ZZSeries'));
-  assert.ok(c.indexOf('🏢 شرکت') < c.indexOf('🎬 عنوان'));
+  assert.ok(c.indexOf('🏢 Studio') < c.indexOf('🎬 Title'));
 });
 
 test('caption: new-release OFF -> no 🔥 line, date near end slash format', () => {
   const c = buildCaption({ ...base, newRelease: false });
   assert.ok(!c.includes('🔥'));
   assert.ok(!c.startsWith('📅'));
-  assert.match(c, /📅 تاریخ \| Date:\n<code>2026\/12\/18<\/code>/);
-  assert.ok(c.indexOf('⭐ بازیگران') < c.indexOf('📅 تاریخ'));
-  assert.ok(c.indexOf('📅 تاریخ') < c.indexOf('#Brazzers'));
+  assert.match(c, /📅 Date \| تاریخ:\n<code>2026\/12\/18<\/code>/);
+  assert.ok(c.indexOf('⭐ Porn Stars') < c.indexOf('📅 Date'));
+  assert.ok(c.indexOf('📅 Date') < c.indexOf('#Brazzers'));
 });
 
 test('caption: note after date line, before 🔥; omitted when empty', () => {
   const withNote = buildCaption({ ...base, note: 'قسمت چهارم سریال' });
-  assert.ok(withNote.startsWith('📅 <code>2026/12/18</code>\n\n📌 نکته | Note: قسمت چهارم سریال\n\n🔥'));
+  assert.ok(withNote.startsWith('📅 <code>2026/12/18</code>\n\n📌 Note | نکته: قسمت چهارم سریال\n\n🔥'));
   assert.ok(!buildCaption(base).includes('📌'));
   const old = buildCaption({ ...base, newRelease: false, note: 'قدیمی' });
-  assert.ok(old.startsWith('📌 نکته | Note: قدیمی'));
+  assert.ok(old.startsWith('📌 Note | نکته: قدیمی'));
+});
+
+test('caption: stars label singular/plural English-first', () => {
+  const one = buildCaption({ ...base, stars: ['Anissa Kate'] });
+  assert.match(one, /⭐ Porn Star \| پورن استار:\n<code>Anissa Kate<\/code>/);
+  assert.ok(!one.includes('Porn Stars'));
+  const two = buildCaption({ ...base, stars: ['A One', ' B Two ', ''] });
+  assert.match(two, /⭐ Porn Stars \| پورن استارها:/);
+  assert.ok(!buildCaption({ ...base, stars: [] }).includes('Porn Star'));
 });
 
 test('caption: all fields skipped -> clean minimal caption', () => {
@@ -64,8 +73,8 @@ test('caption: all fields skipped -> clean minimal caption', () => {
   });
   assert.equal(c, '😈 جانفدا | Janfada');
   const c2 = buildCaption({ studio: '', series: '', title: 'T', date: '', stars: [], note: '', newRelease: true });
-  assert.match(c2, /🔥 فیلم جدید/);
-  assert.match(c2, /🎬 عنوان/);
+  assert.match(c2, /🔥 New Release \| فیلم جدید/);
+  assert.match(c2, /🎬 Title \| عنوان/);
   assert.ok(!c2.includes('📅'));
 });
 
@@ -223,7 +232,7 @@ test('flow: cover->spoiler on->wm br->new on->fields->multi dual links->dispatch
     assert.equal(p.spoiler, '1');
     assert.equal(p.wm_pos, 'br');
     assert.equal(p.blur, undefined, 'no pixel blur anymore');
-    assert.ok(p.caption.startsWith('📅 <code>2026/12/18</code>\n\n📌 نکته | Note: قسمت چهارم\n\n🔥'));
+    assert.ok(p.caption.startsWith('📅 <code>2026/12/18</code>\n\n📌 Note | نکته: قسمت چهارم\n\n🔥'));
 
     const sess = JSON.parse(env._store.get(`sess:${U}`));
     assert.equal(sess.step, 'processing');
@@ -272,8 +281,8 @@ test('flow: skip cover -> text-only post, skips everywhere, new-release off, pub
     const sess = JSON.parse(env._store.get(`sess:${U}`));
     assert.equal(sess.step, 'preview');
     assert.ok(!sess.caption.includes('🔥'));
-    assert.match(sess.caption, /🎬 عنوان \| Title:\n<code>Old Title<\/code>/);
-    assert.match(sess.caption, /📅 تاریخ \| Date:\n<code>2026\/12\/18<\/code>/);
+    assert.match(sess.caption, /🎬 Title \| عنوان:\n<code>Old Title<\/code>/);
+    assert.match(sess.caption, /📅 Date \| تاریخ:\n<code>2026\/12\/18<\/code>/);
     // preview was sent as a message with publish buttons
     const preview = calls.filter((c) => c.url.endsWith('/sendMessage')).at(-1);
     assert.match(preview.body.text, /پیش‌نمایش پست/);

@@ -62,7 +62,7 @@ export function hashtag(s) {
   return t ? `#${t}` : '';
 }
 
-// Bilingual caption, values in <code> (tap-to-copy), HTML parse mode.
+// Bilingual caption (English label FIRST so lines align left), values in <code>.
 // Order: [date first line if new-release] -> note -> 🔥 new release ->
 // studio -> series? -> title -> stars -> [date if not new-release] -> hashtags.
 // Skipped (empty) fields are omitted cleanly.
@@ -70,17 +70,18 @@ export function buildCaption(data) {
   const newRelease = data.newRelease !== false; // default ON
   const blocks = [];
   if (newRelease && data.date) blocks.push(`📅 <code>${escapeHtml(slashDate(data.date))}</code>`);
-  if (data.note) blocks.push(`📌 نکته | Note: ${escapeHtml(data.note)}`);
-  if (newRelease) blocks.push('🔥 فیلم جدید | New Release');
-  if (data.studio) blocks.push(`🏢 شرکت | Studio:\n<code>${escapeHtml(data.studio)}</code>`);
-  if (data.series) blocks.push(`📂 زیرمجموعه | Series:\n<code>${escapeHtml(data.series)}</code>`);
-  if (data.title) blocks.push(`🎬 عنوان | Title:\n<code>${escapeHtml(data.title)}</code>`);
-  const stars = (data.stars || []).filter(Boolean);
+  if (data.note) blocks.push(`📌 Note | نکته: ${escapeHtml(data.note)}`);
+  if (newRelease) blocks.push('🔥 New Release | فیلم جدید');
+  if (data.studio) blocks.push(`🏢 Studio | شرکت:\n<code>${escapeHtml(data.studio)}</code>`);
+  if (data.series) blocks.push(`📂 Series | زیرمجموعه:\n<code>${escapeHtml(data.series)}</code>`);
+  if (data.title) blocks.push(`🎬 Title | عنوان:\n<code>${escapeHtml(data.title)}</code>`);
+  const stars = (data.stars || []).map((s) => String(s).trim()).filter(Boolean);
   if (stars.length) {
-    blocks.push('⭐ بازیگران | Stars:\n' + stars.map((s) => `<code>${escapeHtml(s)}</code>`).join(' • '));
+    const label = stars.length === 1 ? '⭐ Porn Star | پورن استار:' : '⭐ Porn Stars | پورن استارها:';
+    blocks.push(label + '\n' + stars.map((s) => `<code>${escapeHtml(s)}</code>`).join(' • '));
   }
   if (!newRelease && data.date) {
-    blocks.push(`📅 تاریخ | Date:\n<code>${escapeHtml(slashDate(data.date))}</code>`);
+    blocks.push(`📅 Date | تاریخ:\n<code>${escapeHtml(slashDate(data.date))}</code>`);
   }
   const tags = [data.studio, data.series, ...stars].map(hashtag).filter(Boolean);
   if (tags.length) blocks.push(tags.join(' '));
