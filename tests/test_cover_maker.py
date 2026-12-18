@@ -148,7 +148,7 @@ def test_lens():
     sess = _Session({lens_url: (200, results_html), ALBUM_URL: (200, ALBUM_HTML)})
     st, url, imgs, note = search_lens(film, img, sess)
     assert st == "found" and url == ALBUM_URL and len(imgs) == 3, (st, url, note)
-    assert "2 لینک از ۴ سایت گالری" in note, note
+    assert "2 لینک گالری/آلبوم‌مانند" in note, note
     # captcha honest
     sess = _Session({lens_url: (200, "<title>Sorry</title>unusual traffic captcha")})
     st, url, imgs, note = search_lens(film, img, sess)
@@ -158,6 +158,41 @@ def test_lens():
     assert st == "notfound"
 
 
+def test_reverse_engines():
+    from cover_maker import REVERSE_ENGINES, search_reverse, search_all, SITES
+    from urllib.parse import quote
+    assert [e[0] for e in REVERSE_ENGINES] == ["Google Lens", "Yandex Images", "Bing Visual", "TinEye"]
+    assert SITES[:5] == ["sweet-pornstars.com", "Google Lens", "Yandex Images", "Bing Visual", "TinEye"]
+    film = {"studio": "Only Tarts", "stars": ["Lika Lovelle"], "title": "Santa's Little Slut"}
+    img = "https://naughtyblog.st/wp-content/lika.jpg"
+    q = quote(img, safe="")
+    # each engine: result page links album (incl. redirect-wrapped + album-like non-gallery)
+    pages = {}
+    for name, tag, tpl, ref in REVERSE_ENGINES:
+        pages[tpl.format(q=q)] = (200, f'<a href="{ALBUM_URL}">a</a>'
+            '<a href="https://yandex.com/images/search?x=1">self</a>'
+            '<a href="https://other.example/lika-lovelle-onlytarts-gallery/">album-like</a>')
+    pages[ALBUM_URL] = (200, ALBUM_HTML)
+    for name, tag, tpl, ref in REVERSE_ENGINES:
+        st, url, imgs, note = search_reverse(name, tag, tpl, ref, film, img, _Session(pages))
+        assert st == "found" and url == ALBUM_URL, (name, st, note)
+    # blocked/captcha/no-result honest per engine
+    name, tag, tpl, ref = REVERSE_ENGINES[1]
+    st, *_ , note = search_reverse(name, tag, tpl, ref, film, img,
+                                   _Session({tpl.format(q=q): (403, "")}))
+    assert st == "blocked" and "403" in note
+    st, *_ , note = search_reverse(name, tag, tpl, ref, film, img,
+                                   _Session({tpl.format(q=q): (200, "showcaptcha verify you are human")}))
+    assert st == "blocked" and "کپچا" in note
+    st, *_ , note = search_reverse(name, tag, tpl, ref, film, img,
+                                   _Session({tpl.format(q=q): (200, "<title>Yandex</title>no matches")}))
+    assert st == "notfound" and "0 لینک" in note, note
+    # search_all order: sweet, 4 engines, 3 galleries; all keys present
+    res = search_all(film, _Session(pages), image_url=img)
+    assert list(res.keys()) == SITES, list(res.keys())
+    assert res["sweet-pornstars.com"][0] == "found"
+
+
 if __name__ == "__main__":
-    test_parse(); test_extract(); test_compose(); test_pick_and_diag(); test_strict_and_parse2(); test_sweet_lika(); test_diag_detail(); test_lens()
+    test_parse(); test_extract(); test_compose(); test_pick_and_diag(); test_strict_and_parse2(); test_sweet_lika(); test_diag_detail(); test_lens(); test_reverse_engines()
     print("cover_maker tests OK")

@@ -6,7 +6,7 @@ import {
   newReleaseKeyboard, panelKeyboard, handleUpdate, ALLOWED_UPDATES, channelIdMessage,
   snapshotFromMessage, parsePostLink, parseTargetChannel, restorePayload,
   runBackfillBatch, runRestoreBatch, runDailyBackup, driveJobs,
-  buildBackupExport, backupFilename, importBackupData,
+  buildBackupExport, backupFilename, importBackupData, COMMANDS, COMMANDS_VERSION, ensureCommands,
 } from '../worker.js';
 
 const base = {
@@ -767,8 +767,39 @@ test('cover: panel has blue /cover button, four sites listed', () => {
   const flat = panelKeyboard().inline_keyboard.flat();
   const coverBtn = flat.find((b) => b.callback_data === 'cover_maker');
   assert.ok(coverBtn && coverBtn.style === 'primary' && coverBtn.text.includes('/cover'));
-  assert.deepEqual(COVER_SITES, ['sweet-pornstars.com', 'auntmia.com', 'babesandgirls.com', 'pornpics.com']);
+  assert.equal(COVER_SITES.length, 8); assert.ok(COVER_SITES.some((x) => x.includes('TinEye')));
   const kb = coverPickKeyboard('abc123', 2).inline_keyboard.flat();
   assert.equal(kb[0].callback_data, 'cover_pick_abc123_2');
   assert.equal(kb[1].callback_data, 'cover_file_abc123_2');
+});
+
+test('menu: COMMANDS has cover exactly once (blue menu button list)', () => {
+  const names = COMMANDS.map((c) => c.command);
+  assert.deepEqual(names, ['start', 'cover', 'backup', 'restore', 'help', 'cancel']);
+  assert.equal(names.filter((n) => n === 'cover').length, 1);
+  assert.ok(COMMANDS.find((c) => c.command === 'cover').description.includes('کاورساز'));
+  assert.ok(COMMANDS_VERSION.length > 0);
+});
+
+test('menu: ensureCommands sets commands+menu button once per version (KV flag)', async () => {
+  const store = new Map(); const calls = [];
+  const env = { BOT_TOKEN: 'x', POSTBOT_KV: {
+    get: async (k) => store.get(k) || null,
+    put: async (k, v) => store.set(k, v),
+  } };
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    calls.push({ url: String(url), body: JSON.parse(opts.body) });
+    return { json: async () => ({ ok: true, result: true }) };
+  };
+  try {
+    assert.equal(await ensureCommands(env), true);
+    assert.equal(await ensureCommands(env), false); // KV flag: no repeat
+  } finally { globalThis.fetch = origFetch; }
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0].url.endsWith('/setMyCommands'));
+  assert.deepEqual(calls[0].body.commands.map((c) => c.command),
+    ['start', 'cover', 'backup', 'restore', 'help', 'cancel']);
+  assert.ok(calls[1].url.endsWith('/setChatMenuButton'));
+  assert.deepEqual(calls[1].body.menu_button, { type: 'commands' });
 });

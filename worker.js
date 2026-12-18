@@ -180,7 +180,7 @@ export function previewKeyboard() {
 // Carter 2026-12-19: /cover -> send NaughtyBlog link -> bot searches FOUR
 // gallery sites for the film album and builds cover options (runner does
 // the fetching/composing; Worker dispatches + handles pick/watch).
-export const COVER_SITES = ['sweet-pornstars.com', 'auntmia.com', 'babesandgirls.com', 'pornpics.com'];
+export const COVER_SITES = ['sweet-pornstars.com', '🔎 Google Lens', '🔎 Yandex Images', '🔎 Bing Visual', '🔎 TinEye', 'auntmia.com', 'babesandgirls.com', 'pornpics.com'];
 const KNOWN_STUDIOS = [
   'fake-college', 'fake-taxi', 'fake-hostel', 'fake-driving-school', 'fake-agent',
   'onlytarts', 'brazzers', 'reality-kings', 'bangbros', 'naughty-america',
@@ -367,7 +367,7 @@ async function startCoverMaker(env, origin, userId, chatId, url) {
       `❌ کاورساز شروع نشد.\n🔍 خطا: <code>${escapeHtml(res.error)}</code>`, panelKeyboard());
   }
   return send(env, chatId,
-    `🎨 <b>کاورساز</b> شروع شد\n🏢 استودیو (از لینک): <code>${escapeHtml(parsed.studio || 'نامشخص')}</code>\n🎬 <code>${escapeHtml(parsed.restText)}</code>\n\n🔎 دارم توی هر ۴ سایت دنبال آلبوم فیلم می‌گردم:\n${COVER_SITES.map((x) => '• ' + x).join('\n')}\n\nچند لحظه صبر کن؛ کاورها با گزارش هر سایت میان 👀`,
+    `🎨 <b>کاورساز</b> شروع شد\n🏢 استودیو (از لینک): <code>${escapeHtml(parsed.studio || 'نامشخص')}</code>\n🎬 <code>${escapeHtml(parsed.restText)}</code>\n\n🔎 دارم توی همه منابع دنبال آلبوم فیلم می‌گردم (۴ سایت گالری + جستجوی تصویری عکس ناتی‌بلاگ در گوگل لنز، یاندکس، بینگ و TinEye):\n${COVER_SITES.map((x) => '• ' + x).join('\n')}\n\nچند لحظه صبر کن؛ کاورها با گزارش هر سایت میان 👀`,
     cancelKeyboard());
 }
 
@@ -442,9 +442,33 @@ const HELP =
   '⏭ هر مرحله دکمه «رد کن» داره؛ کاور رو رد کنی پست متنی می‌شه.\n' +
   '👀 آخرش پیش‌نمایش پست رو می‌بینی و با دکمه 📢 انتشار، مستقیم توی کانال منتشر می‌شه.\n' +
   '❌ هر لحظه با دکمه لغو می‌تونی ساخت پست رو متوقف کنی.\n\n' +
-  '🎨 «کاورساز» (/cover): لینک ناتی‌بلاگ فیلم رو بفرست؛ ربات توی ۴ سایت گالری دنبال آلبومش می‌گرده و کاور آماده می‌سازه.\n' +
+  '🎨 «کاورساز» (/cover): لینک ناتی‌بلاگ فیلم رو بفرست؛ ربات توی ۴ سایت گالری و هر ۴ موتور جستجوی تصویری (لنز، یاندکس، بینگ، TinEye) دنبال آلبومش می‌گرده و کاور آماده می‌سازه.\n' +
   '💾 «بکاپ گرفتن»: فایل بکاپ همه پست‌های ذخیره‌شده کانال اصلی رو همون لحظه برات می‌فرسته.\n' +
   '♻️ «بازیابی کانال»: اگه کانال اصلی مسدود شد، همه پست‌ها به همون ترتیب میرن توی کانال جدید.';
+
+
+// Telegram blue menu button (next to emoji) command list. Carter 2026-12-19:
+// /cover MUST be in this menu. Bump COMMANDS_VERSION whenever list changes;
+// ensureCommands() refreshes automatically on any admin interaction.
+export const COMMANDS = [
+  { command: 'start', description: '➕ پنل ساخت پست' },
+  { command: 'cover', description: '🎨 کاورساز از لینک ناتی‌بلاگ' },
+  { command: 'backup', description: '💾 بکاپ کانال' },
+  { command: 'restore', description: '♻️ بازیابی کانال' },
+  { command: 'help', description: 'ℹ️ راهنما' },
+  { command: 'cancel', description: '❌ لغو ساخت پست' },
+];
+export const COMMANDS_VERSION = 'v3-cover-menu';
+export async function ensureCommands(env) {
+  const key = `cmds:${COMMANDS_VERSION}`;
+  try {
+    if (await env.POSTBOT_KV.get(key)) return false;
+    await tg(env, 'setMyCommands', { commands: COMMANDS });
+    await tg(env, 'setChatMenuButton', { menu_button: { type: 'commands' } }).catch(() => {});
+    await env.POSTBOT_KV.put(key, '1');
+    return true;
+  } catch (e) { console.error(`ensureCommands: ${e.message}`); return false; }
+}
 
 async function showPanel(env, chatId) {
   await send(env, chatId, '😈 <b>ربات پست‌ساز جانفدا</b>\n\nبرای ساخت پست جدید دکمه زیر رو بزن 👇', panelKeyboard());
@@ -778,17 +802,8 @@ async function ensureWebhook(env, origin) {
       url: `${origin}/webhook`, secret_token: env.WEBHOOK_SECRET,
       allowed_updates: ALLOWED_UPDATES,
     });
-    await tg(env, 'setMyCommands', {
-      commands: [
-        { command: 'start', description: '➕ پنل ساخت پست' },
-        { command: 'cover', description: '🎨 کاورساز از لینک ناتی‌بلاگ' },
-        { command: 'cover', description: '🎨 کاورساز از لینک ناتی‌بلاگ' },
-      { command: 'backup', description: '💾 بکاپ کانال' },
-        { command: 'restore', description: '♻️ بازیابی کانال' },
-        { command: 'help', description: 'ℹ️ راهنما' },
-        { command: 'cancel', description: '❌ لغو ساخت پست' },
-      ],
-    });
+    await tg(env, 'setMyCommands', { commands: COMMANDS });
+    await tg(env, 'setChatMenuButton', { menu_button: { type: 'commands' } }).catch(() => {});
     await env.POSTBOT_KV.put(key, '1');
   } catch (e) { console.error(`ensureWebhook: ${e.message}`); }
 }
@@ -1487,7 +1502,7 @@ async function handleCallback(env, origin, cq, ctx) {
     const sess = { step: 'cover_link', chatId, data: freshData() };
     await saveSession(env, userId, sess);
     return ask(env, sess,
-      '🎨 <b>کاورساز</b>\nلینک پست فیلم رو از ناتی‌بلاگ بفرست:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>\n\nربات توی هر ۴ سایت گالری (sweet-pornstars، auntmia، babesandgirls، pornpics) دنبال آلبوم فیلم می‌گرده و کاور آماده می‌سازه.',
+      '🎨 <b>کاورساز</b>\nلینک پست فیلم رو از ناتی‌بلاگ بفرست:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>\n\nربات توی ۴ سایت گالری (sweet-pornstars، auntmia، babesandgirls، pornpics) و عکس ناتی‌بلاگ رو توی هر ۴ موتور جستجوی تصویری (گوگل لنز، یاندکس، بینگ، TinEye) دنبال آلبوم فیلم می‌گرده و کاور آماده می‌سازه.',
       cancelKeyboard());
   }
 
@@ -1527,7 +1542,7 @@ async function handleCallback(env, origin, cq, ctx) {
       await saveWatches(env, list);
     }
     return send(env, chatId,
-      '👀 چشم؛ این فیلم رو زیر نظر گرفتم. هر ۶ ساعت هر ۴ سایت رو چک می‌کنم و به محض اومدن آلبوم، کاورها رو همین‌جا برات می‌فرستم.',
+      '👀 چشم؛ این فیلم رو زیر نظر گرفتم. هر ۶ ساعت همه منابع رو چک می‌کنم و به محض اومدن آلبوم، کاورها رو همین‌جا برات می‌فرستم.',
       panelKeyboard());
   }
 
@@ -1733,7 +1748,7 @@ async function handleMessage(env, origin, msg, ctx) {
   const chatId = msg.chat.id;
   const text = (msg.text || '').trim();
 
-  if (text === '/start' || text === '/panel') {
+  if (text === '/start' || text === '/panel' || text === '/admin') {
     await clearSession(env, userId);
     return showPanel(env, chatId);
   }
@@ -1779,7 +1794,7 @@ async function handleMessage(env, origin, msg, ctx) {
       return startCoverMaker(env, origin, userId, chatId, text);
     }
     case 'cover_making':
-      return ask(env, sess, '⏳ کاورساز در حال جستجو توی ۴ سایته؛ چند لحظه صبر کن 👀', cancelKeyboard());
+      return ask(env, sess, '⏳ کاورساز در حال جستجو توی همه منابعه؛ چند لحظه صبر کن 👀', cancelKeyboard());
 
     case 'cover': {
       const photo = msg.photo?.[msg.photo.length - 1];
@@ -1936,6 +1951,7 @@ export async function handleUpdate(update, env, origin, ctx) {
     }
     return;
   }
+  await ensureCommands(env);
   if (update.callback_query) return handleCallback(env, origin, update.callback_query, ctx);
   if (update.message) return handleMessage(env, origin, update.message, ctx);
 }
@@ -1980,16 +1996,8 @@ async function handleSetup(request, env, origin) {
     secret_token: env.WEBHOOK_SECRET,
     allowed_updates: ALLOWED_UPDATES,
   });
-  await tg(env, 'setMyCommands', {
-    commands: [
-      { command: 'start', description: '➕ پنل ساخت پست' },
-      { command: 'cover', description: '🎨 کاورساز از لینک ناتی‌بلاگ' },
-      { command: 'backup', description: '💾 بکاپ کانال' },
-      { command: 'restore', description: '♻️ بازیابی کانال' },
-      { command: 'help', description: 'ℹ️ راهنما' },
-      { command: 'cancel', description: '❌ لغو ساخت پست' },
-    ],
-  });
+  await tg(env, 'setMyCommands', { commands: COMMANDS });
+    await tg(env, 'setChatMenuButton', { menu_button: { type: 'commands' } }).catch(() => {});
   return new Response('✅ webhook + commands set', { status: 200 });
 }
 
