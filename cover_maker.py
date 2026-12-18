@@ -58,6 +58,51 @@ def slugify(s):
 
 ENGINE = "requests"
 _WARMED = set()
+WORKER_BASE = ""  # set from payload in run_cover_maker; gallery pages are
+# fetched via the Worker first (Cloudflare edge IP is not bot-challenged
+# like the GitHub runner IP: sweet 1KB challenge, auntmia 403, pornpics
+# connection reset, 2026-12-19), direct curl_cffi is the fallback.
+
+
+def is_challenge(html):
+    low = (html or "").lower()
+    return any(k in low for k in ("just a moment", "cf-challenge",
+                                  "challenge-platform", "captcha",
+                                  "attention required", "enable javascript"))
+
+
+def _is_gallery(url):
+    from urllib.parse import urlparse
+    host = urlparse(url).netloc.lower().split(":")[0]
+    return any(host == h or host.endswith("." + h) for h in GALLERY_HOSTS)
+
+
+def worker_fetch(url):
+    """POST /runner/fetch on our Worker (RUNNER_KEY auth). Returns
+    fetch2-shaped dict with path='worker', or None if not configured."""
+    if not WORKER_BASE or not os.environ.get("RUNNER_KEY"):
+        return None
+    try:
+        r = requests.post(WORKER_BASE.rstrip("/") + "/runner/fetch",
+                          json={"url": url},
+                          headers={"X-Runner-Key": os.environ["RUNNER_KEY"]},
+                          timeout=40)
+        d = r.json()
+        return {"status": int(d.get("status") or 0), "text": d.get("html") or "",
+                "final": d.get("final") or url, "err": d.get("error") or "",
+                "path": "worker"}
+    except Exception as e:
+        return {"status": 0, "text": "", "final": url,
+                "err": f"worker-fetch {type(e).__name__}: {str(e)[:160]}",
+                "path": "worker"}
+
+
+def _attempt_note(r):
+    if r["status"]:
+        return (f"{r.get('path','direct')}→{r['status']}"
+                f"({len(r['text'])//1024}KB"
+                + (",چالش" if is_challenge(r["text"]) else "") + ")")
+    return f"{r.get('path','direct')}→خطا({r['err'][:80]})"
 
 
 def make_session():
@@ -101,6 +146,16 @@ def fetch2(url, session=None, referer=None):
     -> forced HTTP/1.1 (curl_cffi http_version='v1'), which fixes
     pornpics/sweet stream resets from the runner."""
     from urllib.parse import urlparse
+    attempts = []
+    if _is_gallery(url):
+        w = worker_fetch(url)
+        if w is not None:
+            attempts.append(_attempt_note(w))
+            if w["status"] == 200 and not is_challenge(w["text"]):
+                return {**w, "attempts": attempts}
+            if w["status"] == 404:
+                return {**w, "attempts": attempts}
+            # challenged/blocked/error via worker too -> direct fallback
     origin = f"{urlparse(url).scheme}://{urlparse(url).netloc}/"
     headers = {**HEADERS, "Referer": referer or origin}
     sess = session or requests
@@ -121,9 +176,10 @@ def fetch2(url, session=None, referer=None):
             if r.status_code == 403 and attempt == 0:
                 headers = {**headers, "Referer": "https://www.google.com/"}
                 continue
-            return {"status": r.status_code, "text": r.text or "",
-                    "final": r.url, "err": "",
-                    "http1": http1}
+            out = {"status": r.status_code, "text": r.text or "",
+                   "final": r.url, "err": "", "http1": http1, "path": "direct"}
+            attempts.append(_attempt_note(out))
+            return {**out, "attempts": attempts}
         except Exception as e:
             last = {"status": 0, "text": "", "final": url,
                     "err": f"{type(e).__name__}: {str(e)[:220]}"}
@@ -131,7 +187,8 @@ def fetch2(url, session=None, referer=None):
                 http1 = True  # one HTTP/1.1 retry on any network failure
                 continue
             break
-    return last
+    attempts.append(_attempt_note({**last, "path": "direct"}))
+    return {**last, "path": "direct", "attempts": attempts}
 
 
 def fetch(url, session=None, referer=None):
@@ -149,13 +206,10 @@ def _short(url):
 def _page_note(r):
     """Evidence for a 200 that yielded nothing: size, title, challenge?"""
     html = r["text"]
-    low = html.lower()
-    chal = any(k in low for k in ("just a moment", "cf-challenge",
-                                   "challenge-platform", "captcha",
-                                   "attention required", "enable javascript"))
+    att = (" [" + "، ".join(r["attempts"]) + "]") if r.get("attempts") else ""
     return (f"{len(html) // 1024}KB"
-            + (", صفحه چالش/کپچا" if chal else "")
-            + f", تیتر: {page_title(html)[:60] or '—'}")
+            + (", صفحه چالش/کپچا" if is_challenge(html) else "")
+            + f", تیتر: {page_title(html)[:60] or '—'}{att}")
 
 
 def page_title(html):
@@ -315,7 +369,8 @@ def try_album(url, session=None, film=None):
     r = fetch2(url, session)
     status, html, final = r["status"], r["text"], r["final"]
     if status != 200:
-        return status, [], f"{_short(url)} → {status or r['err']}"
+        att = (" [" + "، ".join(r["attempts"]) + "]") if r.get("attempts") else ""
+        return status, [], f"{_short(url)} → {status or r['err']}{att}"
     if film is not None and not album_matches(final, html, film):
         return status, [], (f"{_short(url)} → 200 ولی تطابق دقیق نداشت "
                             f"({_page_note(r)})")
@@ -382,7 +437,8 @@ def search_sweet(film, session=None):
         r = fetch2(f"https://sweet-pornstars.com/{m}/", session)
         last_status = r["status"]
         if r["status"] != 200:
-            detail.append(f"صفحه مدل /{m}/ → {r['status'] or r['err']}")
+            detail.append(f"صفحه مدل /{m}/ → {r['status'] or r['err']}"
+                          + (f" [{'، '.join(r['attempts'])}]" if r.get("attempts") else ""))
             continue
         links = [l for l in album_links(r["text"], r["final"], needles)
                  if f"/{m}/" in l.lower() and l.rstrip("/").lower() != r["final"].rstrip("/").lower()]
@@ -423,7 +479,8 @@ def search_generic(site, search_urls, film, session=None):
     for surl in search_urls:
         r = fetch2(surl, session)
         if r["status"] != 200:
-            detail.append(f"{_short(surl)} → {r['status'] or r['err']}")
+            detail.append(f"{_short(surl)} → {r['status'] or r['err']}"
+                          + (f" [{'، '.join(r['attempts'])}]" if r.get("attempts") else ""))
             last = f"HTTP {r['status']}"
             if r["status"] in (403, 429, 503):
                 return ("blocked", "", [],
@@ -760,7 +817,7 @@ def search_all(film, session=None, image_url="", image_note=""):
 def diag_text(results, nb_lines=None):
     icon = {"found": "✅", "notfound": "➖", "blocked": "⛔", "error": "⚠️"}
     label = {"found": "پیدا شد", "notfound": "پیدا نشد", "blocked": "مسدود", "error": "خطا"}
-    lines = [f"🔧 موتور fetch: {ENGINE}"]
+    lines = [f"🔧 موتور fetch: {ENGINE} + worker-first برای گالری‌ها"]
     for l in (nb_lines or []):
         lines.append(f"   • {l}")
     for site in SITES:
@@ -898,6 +955,8 @@ def run_cover_maker(payload):
     chat_id = payload["chat_id"]
     job_id = payload["job_id"]
     watch = payload.get("watch") == "1"
+    global WORKER_BASE
+    WORKER_BASE = payload.get("base") or ""
     session = make_session()
     try:
         # 1) Film info: every NaughtyBlog domain variant, title from

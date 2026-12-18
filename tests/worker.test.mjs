@@ -6,7 +6,7 @@ import {
   newReleaseKeyboard, panelKeyboard, handleUpdate, ALLOWED_UPDATES, channelIdMessage,
   snapshotFromMessage, parsePostLink, parseTargetChannel, restorePayload,
   runBackfillBatch, runRestoreBatch, runDailyBackup, driveJobs,
-  buildBackupExport, backupFilename, importBackupData, COMMANDS, COMMANDS_VERSION, ensureCommands,
+  buildBackupExport, backupFilename, importBackupData, COMMANDS, COMMANDS_VERSION, ensureCommands, isPublicFetchUrl,
 } from '../worker.js';
 
 const base = {
@@ -803,4 +803,16 @@ test('menu: ensureCommands sets commands+menu button once per version (KV flag)'
     ['start', 'cover', 'backup', 'restore', 'help', 'cancel']);
   assert.ok(calls[1].url.endsWith('/setChatMenuButton'));
   assert.deepEqual(calls[1].body.menu_button, { type: 'commands' });
+});
+
+test('runner fetch url validation: public http/https only', () => {
+  assert.equal(isPublicFetchUrl('https://sweet-pornstars.com/a/b/'), true);
+  assert.equal(isPublicFetchUrl('http://auntmia.com/search/?q=x'), true);
+  assert.equal(isPublicFetchUrl('https://127.0.0.1/admin'), false);
+  assert.equal(isPublicFetchUrl('https://10.0.0.1/'), false);
+  assert.equal(isPublicFetchUrl('https://localhost:8787/'), false);
+  assert.equal(isPublicFetchUrl('https://user:pass@example.com/'), false);
+  assert.equal(isPublicFetchUrl('file:///etc/passwd'), false);
+  assert.equal(isPublicFetchUrl('https://example.com:8080/'), false);
+  assert.equal(isPublicFetchUrl('not a url'), false);
 });

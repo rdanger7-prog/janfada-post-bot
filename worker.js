@@ -1987,6 +1987,77 @@ async function handleRunnerDone(request, env) {
   return Response.json({ ok: true });
 }
 
+
+// ---- runner fetch proxy (cover-maker): GitHub runner IP is bot-challenged
+// by gallery sites (sweet 1KB challenge, auntmia 403, pornpics reset);
+// Cloudflare edge fetch usually is not. RUNNER_KEY auth, public http/https
+// only, no credentials/private hosts, size-capped HTML.
+export function isPublicFetchUrl(raw) {
+  let u;
+  try { u = new URL(raw); } catch { return false; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  if (u.username || u.password) return false;
+  if (u.port && u.port !== '80' && u.port !== '443') return false;
+  const h = u.hostname.toLowerCase();
+  if (!h.includes('.') || h === 'localhost' || h.endsWith('.local') ||
+      h.endsWith('.internal')) return false;
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(':')) return false; // no IP literals
+  return true;
+}
+
+async function handleRunnerFetch(request, env) {
+  if (!env.RUNNER_KEY || request.headers.get('x-runner-key') !== env.RUNNER_KEY) {
+    return new Response('forbidden', { status: 403 });
+  }
+  const body = await request.json().catch(() => ({}));
+  let target = String(body.url || '');
+  if (!isPublicFetchUrl(target)) {
+    return Response.json({ status: 0, error: 'bad url', html: '', final: target });
+  }
+  const CAP = 2 * 1024 * 1024;
+  try {
+    for (let hop = 0; hop < 5; hop++) {
+      const res = await fetch(target, {
+        redirect: 'manual',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'Referer': new URL(target).origin + '/',
+        },
+      });
+      if ([301, 302, 303, 307, 308].includes(res.status)) {
+        const loc = res.headers.get('location');
+        if (!loc) break;
+        const next = new URL(loc, target).href;
+        if (!isPublicFetchUrl(next)) {
+          return Response.json({ status: 0, error: 'redirect to non-public', html: '', final: target });
+        }
+        target = next;
+        continue;
+      }
+      let html = '';
+      if (res.body) {
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let size = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.byteLength;
+          html += dec.decode(value, { stream: true });
+          if (size >= CAP) { await reader.cancel().catch(() => {}); break; }
+        }
+        html += dec.decode();
+      }
+      return Response.json({ status: res.status, html: html.slice(0, CAP), final: target });
+    }
+    return Response.json({ status: 0, error: 'too many redirects', html: '', final: target });
+  } catch (e) {
+    return Response.json({ status: 0, error: String(e.message || e).slice(0, 200), html: '', final: target });
+  }
+}
+
 // One-time setup: open /setup?key=<WEBHOOK_SECRET> after secrets are set.
 // Registers the webhook (with secret token) and the command menu.
 async function handleSetup(request, env, origin) {
@@ -2026,6 +2097,9 @@ export default {
       if (url.pathname === '/setup') return await handleSetup(request, env, origin);
       if (url.pathname === '/internal/job' && request.method === 'POST') {
         return await handleInternalJob(request, env, origin, ctx);
+      }
+      if (url.pathname === '/runner/fetch' && request.method === 'POST') {
+        return await handleRunnerFetch(request, env);
       }
       if (url.pathname === '/runner/done' && request.method === 'POST') {
         return await handleRunnerDone(request, env);

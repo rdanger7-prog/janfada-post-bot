@@ -307,3 +307,38 @@ def test_principled_fix():
 if __name__ == "__main__":
     test_parse(); test_extract(); test_compose(); test_pick_and_diag(); test_strict_and_parse2(); test_sweet_lika(); test_diag_detail(); test_lens(); test_reverse_engines(); test_caption_and_chunks(); test_principled_fix()
     print("cover_maker tests OK")
+
+def test_worker_fetch_first():
+    import os, cover_maker as cm
+    film = {"studio": "Only Tarts", "stars": ["Lika Lovelle"], "title": "Santa's Little Slut"}
+    album = "https://sweet-pornstars.com/lika-lovelle/lika-lovelle-onlytarts-santas-little-slut/"
+    html = "<title>Lika</title>" + "".join(
+        f'<img src="https://cdn.x/lika-lovelle-{i}.jpg">' for i in range(5))
+    calls = []
+    class FakePost:
+        def __init__(self, payload): self._p = payload
+        def json(self): return self._p
+    orig_post, orig_base = cm.requests.post, cm.WORKER_BASE
+    os.environ["RUNNER_KEY"] = "test-key"
+    try:
+        cm.WORKER_BASE = "https://worker.example"
+        cm.requests.post = lambda url, json=None, headers=None, timeout=None: (
+            calls.append((url, json, headers)),
+            FakePost({"status": 200, "html": html, "final": album}))[1]
+        st, imgs, note = cm.try_album(album, _Session({}), film)  # direct would 404
+        assert st == 200 and len(imgs) >= 2, (st, imgs, note)
+        assert "worker→200" in note, note
+        assert calls and calls[0][1] == {"url": album}
+        assert calls[0][2]["X-Runner-Key"] == "test-key"
+        # worker challenged -> direct fallback, both attempts in note
+        cm.requests.post = lambda url, json=None, headers=None, timeout=None: FakePost(
+            {"status": 200, "html": "Just a moment... captcha", "final": album})
+        st, imgs, note = cm.try_album(album, _Session({album: (200, html)}), film)
+        assert st == 200 and len(imgs) >= 2 and "worker→200" in note and "direct→200" in note, note
+        # non-gallery host never uses worker
+        calls.clear()
+        cm.requests.post = lambda *a, **k: calls.append(a) or FakePost({"status": 200, "html": "", "final": ""})
+        cm.fetch2("https://www.naughtyblog.st/x/", _Session({}))
+        assert not calls
+    finally:
+        cm.requests.post, cm.WORKER_BASE = orig_post, orig_base
