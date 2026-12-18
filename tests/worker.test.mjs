@@ -19,15 +19,17 @@ const base = {
   note: '', newRelease: true, spoiler: false, wmPos: 'tl',
 };
 
-test('caption: date first line slash format, order studio->series->title->stars', () => {
+test('caption: date first line slash format, series beside studio, no Series line', () => {
   const c = buildCaption(base);
   const lines = c.split('\n');
   assert.equal(lines[0], '📅 <code>2026/12/18</code>');
   assert.match(c, /🔥 New Release \| فیلم جدید/);
   const idx = (s) => c.indexOf(s);
   assert.ok(idx('🔥') < idx('🏢 Studio'));
-  assert.ok(idx('🏢 Studio') < idx('📂 Series'));
-  assert.ok(idx('📂 Series') < idx('🎬 Title'), 'title after series');
+  assert.ok(!c.includes('📂 Series'), 'no separate Series line');
+  assert.ok(!c.includes('زیرمجموعه'));
+  assert.match(c, /🏢 Studio \| شرکت:\n<code>Brazzers<\/code> • <code>ZZSeries<\/code>/);
+  assert.ok(idx('🏢 Studio') < idx('🎬 Title'), 'title after studio');
   assert.ok(idx('🎬 Title') < idx('⭐ Porn Stars'));
   assert.match(c, /🎬 Title \| عنوان:\n<code>The Brazzers Gameshow S1 Ep 4<\/code>/);
   assert.match(c, /<code>Anissa Kate<\/code> • <code>Blake Blossom<\/code> • <code>Ravyn Alexa<\/code>/);
@@ -40,6 +42,7 @@ test('caption: date first line slash format, order studio->series->title->stars'
 test('caption: title after studio when no series; series omitted cleanly', () => {
   const c = buildCaption({ ...base, series: '' });
   assert.ok(!c.includes('زیرمجموعه'));
+  assert.match(c, /🏢 Studio \| شرکت:\n<code>Brazzers<\/code>\n/);
   assert.ok(!c.includes('#ZZSeries'));
   assert.ok(c.indexOf('🏢 Studio') < c.indexOf('🎬 Title'));
 });

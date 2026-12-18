@@ -64,7 +64,8 @@ export function hashtag(s) {
 
 // Bilingual caption (English label FIRST so lines align left), values in <code>.
 // Order: [date first line if new-release] -> note -> 🔥 new release ->
-// studio -> series? -> title -> stars -> [date if not new-release] -> hashtags.
+// studio (+ series beside it, separately copyable) -> title -> stars ->
+// [date if not new-release] -> hashtags. No separate Series line (Carter).
 // Skipped (empty) fields are omitted cleanly.
 export function buildCaption(data) {
   const newRelease = data.newRelease !== false; // default ON
@@ -72,8 +73,10 @@ export function buildCaption(data) {
   if (newRelease && data.date) blocks.push(`📅 <code>${escapeHtml(slashDate(data.date))}</code>`);
   if (data.note) blocks.push(`📌 Note | نکته: ${escapeHtml(data.note)}`);
   if (newRelease) blocks.push('🔥 New Release | فیلم جدید');
-  if (data.studio) blocks.push(`🏢 Studio | شرکت:\n<code>${escapeHtml(data.studio)}</code>`);
-  if (data.series) blocks.push(`📂 Series | زیرمجموعه:\n<code>${escapeHtml(data.series)}</code>`);
+  const studioLine = [data.studio, data.series]
+    .map((s) => String(s ?? '').trim()).filter(Boolean)
+    .map((s) => `<code>${escapeHtml(s)}</code>`).join(' • ');
+  if (studioLine) blocks.push(`🏢 Studio | شرکت:\n${studioLine}`);
   if (data.title) blocks.push(`🎬 Title | عنوان:\n<code>${escapeHtml(data.title)}</code>`);
   const stars = (data.stars || []).map((s) => String(s).trim()).filter(Boolean);
   if (stars.length) {
