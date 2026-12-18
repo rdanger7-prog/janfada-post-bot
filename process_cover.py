@@ -174,7 +174,12 @@ def main() -> None:
         print(f"saved {args.output} {out.size}")
         return
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    run_job(event["client_payload"])
+    payload = event["client_payload"]
+    if payload.get("kind") == "cover_maker":
+        from cover_maker import run_cover_maker
+        run_cover_maker(payload)
+        return
+    run_job(payload)
 
 
 if __name__ == "__main__":

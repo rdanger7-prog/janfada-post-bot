@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""Janfada cover-maker (GitHub Actions runner, kind=cover_maker).
+
+Carter sends a NaughtyBlog link in the bot; the Worker dispatches here.
+We parse studio/models/title (page title first, slug fallback), search FOUR
+gallery sites for the film album, take the earliest album photos (usually
+clothed), compose up to 4 covers 1280x720 (fill-crop, studio+title bottom
+bar, @Janfadaxxx, tiny Janfada watermark top-left) and send them with pick
+buttons. Per-site diagnostic is always reported honestly:
+found / not found / blocked(HTTP x) / error. No guessing.
+
+If nothing is found and this is not a watch re-check, Carter gets a
+«زیر نظر بگیر» button; watch re-checks stay silent until found.
+
+Env: BOT_TOKEN, RUNNER_KEY. Payload: repository_dispatch client_payload.
+Local test: python3 cover_maker.py --compose in.jpg --studio X --title Y --out out.jpg
+"""
+import argparse
+import io
+import json
+import os
+import re
+import sys
+import traceback
+from html import unescape
+from urllib.parse import quote_plus, urljoin
+
+import requests
+from PIL import Image, ImageDraw, ImageFont
+
+from process_cover import load_watermark, save_jpeg, tg_api
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+HEADERS = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"}
+TIMEOUT = 25
+COVER_W, COVER_H = 1280, 720
+MAX_OPTIONS = 4
+SITES = ["sweet-pornstars.com", "auntmia.com", "babesandgirls.com", "pornpics.com"]
+
+
+def slugify(s):
+    return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", str(s).lower())).strip("-")
+
+
+def fetch(url, session=None):
+    """Returns (status, text, final_url). status 0 = network error."""
+    try:
+        r = (session or requests).get(url, headers=HEADERS, timeout=TIMEOUT,
+                                      allow_redirects=True)
+        return r.status_code, r.text or "", r.url
+    except Exception as e:
+        return 0, f"{type(e).__name__}: {e}", url
+
+
+def page_title(html):
+    m = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)', html, re.I)
+    if not m:
+        m = re.search(r"<title[^>]*>([^<]+)</title>", html, re.I)
+    return unescape(m.group(1)).strip() if m else ""
+
+
+def parse_film_title(raw):
+    """'Fake College - Katy Rose & Daruma Rai - STUCK in a Desk Chair' ->
+    studio, [stars], title. Separators: ' - ', ' – ', ' | '."""
+    raw = re.sub(r"\s+", " ", unescape(raw or "")).strip()
+    raw = re.sub(r"\s*[-|]\s*(naughty\s*blog.*|free.*|watch.*)$", "", raw, flags=re.I)
+    parts = [p.strip() for p in re.split(r"\s+[-–—|]\s+", raw) if p.strip()]
+    if len(parts) >= 3:
+        studio, stars_raw, title = parts[0], parts[1], " - ".join(parts[2:])
+    elif len(parts) == 2:
+        studio, stars_raw, title = parts[0], "", parts[1]
+    else:
+        return "", [], raw
+    stars = [s.strip() for s in re.split(r"\s*(?:&|,| and )\s*", stars_raw) if s.strip()]
+    # If middle part looks like a title (many words, no name shape), keep as title.
+    if stars and len(stars_raw.split()) > 6:
+        title = (stars_raw + " - " + title).strip(" -")
+        stars = []
+    return studio, stars, title
+
+
+def extract_images(html, base_url):
+    """Album photo URLs in page order, deduped, junk filtered."""
+    urls = []
+    for m in re.finditer(r'<img[^>]+(?:data-src|data-lazy-src|src)=["\']([^"\']+)["\']', html, re.I):
+        u = urljoin(base_url, unescape(m.group(1)))
+        low = u.lower()
+        if not re.search(r"\.(jpe?g|webp|png)(\?|$)", low):
+            continue
+        if any(k in low for k in ("logo", "icon", "avatar", "banner", "sprite",
+                                  "placeholder", "loading", "favicon", "button")):
+            continue
+        if u not in urls:
+            urls.append(u)
+    # Prefer full-size over thumbs when both exist (same stem, bigger marker).
+    def score(u):
+        low = u.lower()
+        s = 0
+        if re.search(r"(thumb|small|preview|_t\.|/t_|150x|200x|300x)", low):
+            s -= 2
+        if re.search(r"(full|large|original|1200|1600|1920|2048)", low):
+            s += 2
+        return s
+    # Keep album order (early = clothed heuristic) but drop thumb duplicates
+    # when a larger twin of the same stem is present.
+    stems = {}
+    for u in urls:
+        stem = re.sub(r"(_thumb|_small|thumb|small|preview|-\d+x\d+)", "", u.lower())
+        if stem not in stems or score(u) > score(stems[stem]):
+            stems[stem] = u
+    keep = set(stems.values())
+    return [u for u in urls if u in keep]
+
+
+def album_links(html, base_url, needles):
+    """Links on a search page whose href contains a needle slug."""
+    out = []
+    for m in re.finditer(r'href=["\']([^"\']+)["\']', html, re.I):
+        u = urljoin(base_url, unescape(m.group(1)))
+        low = u.lower()
+        if any(n and n in low for n in needles) and u not in out:
+            out.append(u)
+    return out
+
+
+def try_album(url, session=None):
+    """Fetch candidate album page -> (status, images)."""
+    status, html, final = fetch(url, session)
+    if status != 200:
+        return status, []
+    return status, extract_images(html, final)
+
+
+def search_sweet(film, session=None):
+    """Direct album URL pattern: /model/model-studio-title/ (+ variants)."""
+    studio_flat = re.sub(r"[^a-z0-9]", "", slugify(film["studio"]))
+    title_slug = slugify(film["title"])
+    candidates = []
+    for star in film["stars"] or [""]:
+        m = slugify(star)
+        if not m or not studio_flat:
+            continue
+        candidates.append(f"https://sweet-pornstars.com/{m}/{m}-{studio_flat}-{title_slug}/")
+        candidates.append(f"https://sweet-pornstars.com/{m}/{m}-{studio_flat}/")
+    last_status = 0
+    for url in candidates:
+        status, imgs = try_album(url, session)
+        last_status = status
+        if status == 200 and len(imgs) >= 2:
+            return ("found", url, imgs, f"HTTP 200، {len(imgs)} عکس")
+    # Fallback: site search by model name.
+    if film["stars"]:
+        q = quote_plus(film["stars"][0])
+        status, html, final = fetch(f"https://sweet-pornstars.com/?s={q}", session)
+        if status == 200:
+            needles = [slugify(film["title"])[:24], studio_flat]
+            for link in album_links(html, final, needles)[:3]:
+                st, imgs = try_album(link, session)
+                if st == 200 and len(imgs) >= 2:
+                    return ("found", link, imgs, f"از جستجوی سایت، {len(imgs)} عکس")
+            return ("notfound", "", [], "جستجوی سایت نتیجه‌ای برای این فیلم نداشت")
+        return ("blocked" if status in (403, 429, 503) else "error", "", [],
+                f"HTTP {status}")
+    return ("notfound" if last_status == 404 else "blocked" if last_status in (403, 429, 503) else "error",
+            "", [], f"آدرس مستقیم آلبوم HTTP {last_status}")
+
+
+def search_generic(site, search_urls, film, session=None):
+    needles = [slugify(s) for s in film["stars"]] + [slugify(film["title"])[:24]]
+    last = "بدون نتیجه"
+    for surl in search_urls:
+        status, html, final = fetch(surl, session)
+        if status != 200:
+            last = f"HTTP {status}"
+            if status in (403, 429, 503):
+                return ("blocked", "", [], f"جستجو HTTP {status}")
+            continue
+        links = [l for l in album_links(html, final, needles)
+                 if site.split(".")[0] in l.lower()][:4]
+        if not links:
+            last = "جستجو نتیجه‌ای نداشت"
+            continue
+        for link in links:
+            st, imgs = try_album(link, session)
+            if st == 200 and len(imgs) >= 2:
+                return ("found", link, imgs, f"{len(imgs)} عکس")
+        last = "آلبوم پیدا شد ولی عکس قابل استفاده نداشت"
+    return ("notfound", "", [], last)
+
+
+def search_all(film, session=None):
+    q_model = quote_plus(film["stars"][0]) if film["stars"] else quote_plus(film["title"])
+    q_full = quote_plus((film["studio"] + " " + " ".join(film["stars"]) + " " + film["title"]).strip())
+    results = {}
+    results["sweet-pornstars.com"] = search_sweet(film, session)
+    results["auntmia.com"] = search_generic("auntmia.com", [
+        f"https://www.auntmia.com/search/?q={q_model}",
+        f"https://www.auntmia.com/?q={q_full}",
+    ], film, session)
+    results["babesandgirls.com"] = search_generic("babesandgirls.com", [
+        f"https://babesandgirls.com/?s={q_model}",
+        f"https://babesandgirls.com/search/{q_model}",
+    ], film, session)
+    results["pornpics.com"] = search_generic("pornpics.com", [
+        f"https://www.pornpics.com/?q={q_model}",
+        f"https://www.pornpics.com/search/srch.php?q={q_full}",
+    ], film, session)
+    return results
+
+
+def diag_text(results):
+    icon = {"found": "✅", "notfound": "➖", "blocked": "⛔", "error": "⚠️"}
+    label = {"found": "پیدا شد", "notfound": "پیدا نشد", "blocked": "مسدود", "error": "خطا"}
+    lines = []
+    for site in SITES:
+        st, _url, _imgs, note = results[site]
+        lines.append(f"{icon[st]} {site}: {label[st]} ({note})")
+    return "\n".join(lines)
+
+
+def pick_photos(results):
+    """Earliest album photos first (usually clothed). Prefer the site with
+    the most photos; spread picks across the first third of the album."""
+    best = None
+    for site in SITES:
+        st, url, imgs, _ = results[site]
+        if st == "found" and (best is None or len(imgs) > len(best[2])):
+            best = (site, url, imgs)
+    if not best:
+        return None, []
+    site, url, imgs = best
+    early = imgs[:max(MAX_OPTIONS, len(imgs) // 3)]
+    picks = []
+    for i in range(min(MAX_OPTIONS, len(early))):
+        idx = round(i * (len(early) - 1) / max(1, min(MAX_OPTIONS, len(early)) - 1)) if len(early) > 1 else 0
+        if early[idx] not in picks:
+            picks.append(early[idx])
+    return (site, url), picks
+
+
+def _font(size):
+    for path in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                 "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"):
+        if os.path.exists(path):
+            return ImageFont.truetype(path, size)
+    return ImageFont.load_default()
+
+
+def compose_cover(img, studio, title, watermark=None):
+    """1280x720 fill-crop (top-biased so faces stay), bottom bar, watermark."""
+    img = img.convert("RGB")
+    scale = max(COVER_W / img.width, COVER_H / img.height)
+    img = img.resize((max(COVER_W, round(img.width * scale)),
+                      max(COVER_H, round(img.height * scale))), Image.LANCZOS)
+    x = (img.width - COVER_W) // 2
+    y = int((img.height - COVER_H) * 0.12)
+    canvas = img.crop((x, y, x + COVER_W, y + COVER_H)).convert("RGBA")
+    d = ImageDraw.Draw(canvas, "RGBA")
+    d.rectangle([0, COVER_H - 128, COVER_W, COVER_H], fill=(0, 0, 0, 195))
+    d.rectangle([0, COVER_H - 128, COVER_W, COVER_H - 122], fill=(255, 60, 80, 255))
+    if studio:
+        d.text((32, COVER_H - 112), studio.upper()[:42], font=_font(36), fill=(255, 210, 60))
+    if title:
+        d.text((32, COVER_H - 64), title[:52], font=_font(44), fill=(255, 255, 255))
+    d.text((COVER_W - 300, COVER_H - 56), "@Janfadaxxx", font=_font(34), fill=(120, 200, 255))
+    if watermark is not None:
+        wm_w = 190
+        wm_h = int(watermark.height * wm_w / watermark.width)
+        wm = watermark.resize((wm_w, wm_h), Image.LANCZOS)
+        canvas.alpha_composite(wm, (18, 14))
+    return canvas.convert("RGB")
+
+
+def download_image(url, session=None):
+    r = (session or requests).get(url, headers={**HEADERS, "Referer": "https://www.google.com/"},
+                                  timeout=TIMEOUT)
+    r.raise_for_status()
+    return Image.open(io.BytesIO(r.content))
+
+
+def report_worker(payload, body):
+    try:
+        r = requests.post(payload["base"].rstrip("/") + "/runner/done", json=body,
+                          headers={"X-Runner-Key": os.environ.get("RUNNER_KEY", "")}, timeout=30)
+        print(f"worker report {body.get('kind')} HTTP {r.status_code}")
+    except Exception as e:
+        print(f"worker report failed: {e}")
+
+
+def run_cover_maker(payload):
+    token = os.environ["BOT_TOKEN"]
+    chat_id = payload["chat_id"]
+    job_id = payload["job_id"]
+    watch = payload.get("watch") == "1"
+    session = requests.Session()
+    try:
+        # 1) Film info: NaughtyBlog page title, slug fallback from Worker.
+        studio = payload.get("studio") or ""
+        stars, title = [], ""
+        status, html, _ = fetch(payload["url"], session)
+        if status == 200:
+            st2, stars, title = parse_film_title(page_title(html))
+            studio = st2 or studio
+        if not title:
+            title = (payload.get("rest") or "").replace("-", " ").title()
+        film = {"studio": studio, "stars": stars, "title": title}
+        print(f"film: {film} (naughtyblog HTTP {status})")
+        report_worker(payload, {"kind": "cover_meta", "job_id": job_id,
+                                "studio": studio, "title": title, "stars": stars})
+
+        # 2) Search the four gallery sites.
+        results = search_all(film, session)
+        diag = diag_text(results)
+        print(diag)
+        source, picks = pick_photos(results)
+
+        if not picks:
+            if watch:
+                print("watch: album still not found, staying silent")
+                return
+            tg_api(token, "sendMessage", data={
+                "chat_id": chat_id, "parse_mode": "HTML",
+                "text": ("🎨 <b>کاورساز</b>\n"
+                         f"🏢 <code>{studio or '—'}</code> • 🎬 <code>{title}</code>\n\n"
+                         "آلبوم این فیلم هنوز توی هیچ‌کدوم از ۴ سایت نیومده:\n"
+                         f"{diag}\n\n"
+                         "احتمالاً فیلم تازه منتشر شده و آلبومش با تأخیر میاد. "
+                         "اگه خواستی زیر نظرش بگیرم تا به محض اومدن کاورها رو بفرستم 👇"),
+                "reply_markup": json.dumps({"inline_keyboard": [
+                    [{"text": "👀 زیر نظر بگیر؛ آلبوم اومد خبرم کن",
+                      "callback_data": f"cover_watch_{job_id}", "style": "primary"}],
+                    [{"text": "🏠 پنل", "callback_data": "panel"}],
+                ]}),
+            })
+            return
+
+        # 3) Compose + send options.
+        site, album_url = source
+        watermark = load_watermark()
+        sent = 0
+        for i, img_url in enumerate(picks):
+            try:
+                cover = compose_cover(download_image(img_url, session), studio, title, watermark)
+            except Exception as e:
+                print(f"option {i + 1} failed: {e}")
+                continue
+            buf = io.BytesIO()
+            save_jpeg(cover, buf)
+            buf.seek(0)
+            caption = (f"🎨 کاور {sent + 1} از {len(picks)}\n"
+                       f"🏢 {studio} • 🎬 {title}\n"
+                       f"📸 منبع: {site}")
+            if sent == 0:
+                caption += f"\n\n🔎 گزارش ۴ سایت:\n{diag}"
+            tg_api(token, "sendPhoto", data={
+                "chat_id": chat_id, "caption": caption,
+                "reply_markup": json.dumps({"inline_keyboard": [
+                    [{"text": "✅ همین کاور، ساخت پست",
+                      "callback_data": f"cover_pick_{job_id}_{sent}", "style": "success"}],
+                    [{"text": "📁 ارسال به‌صورت فایل",
+                      "callback_data": f"cover_file_{job_id}_{sent}", "style": "primary"}],
+                ]}),
+            }, files={"photo": (f"cover-{sent + 1}.jpg", buf, "image/jpeg")})
+            sent += 1
+        if sent == 0:
+            raise RuntimeError("عکس‌های آلبوم دانلود نشدند")
+        if watch:
+            report_worker(payload, {"kind": "cover_found", "job_id": job_id})
+            tg_api(token, "sendMessage", data={
+                "chat_id": chat_id, "parse_mode": "HTML",
+                "text": "👀 آلبومی که زیر نظر بود پیدا شد و کاورها بالا اومدن 🎨",
+            })
+        print(f"sent {sent} cover options from {site}")
+    except Exception as e:
+        traceback.print_exc()
+        if watch:
+            return  # silent on watch errors; next cycle retries
+        try:
+            tg_api(token, "sendMessage", data={
+                "chat_id": chat_id, "parse_mode": "HTML",
+                "text": ("❌ کاورساز ناموفق بود.\n🔍 خطا: <code>"
+                         + str(e).replace("&", "&amp;").replace("<", "&lt;")[:300] + "</code>"),
+                "reply_markup": json.dumps({"inline_keyboard": [
+                    [{"text": "🏠 پنل", "callback_data": "panel", "style": "primary"}],
+                ]}),
+            })
+        except Exception:
+            traceback.print_exc()
+        sys.exit(1)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--compose")
+    ap.add_argument("--studio", default="")
+    ap.add_argument("--title", default="")
+    ap.add_argument("--out", default="cover-test.jpg")
+    args = ap.parse_args()
+    if args.compose:
+        out = compose_cover(Image.open(args.compose), args.studio, args.title, load_watermark())
+        save_jpeg(out, args.out)
+        print(f"saved {args.out} {out.size}")
+        return
+    print("cover_maker is invoked via process_cover.py dispatch (kind=cover_maker)")
+
+
+if __name__ == "__main__":
+    main()

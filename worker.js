@@ -123,6 +123,7 @@ export function panelKeyboard() {
   return {
     inline_keyboard: [
       [btn('➕ ساخت پست جدید', 'new', 'primary')],
+      [btn('🎨 کاورساز /cover', 'cover_maker', 'primary')],
       [btn('💾 بکاپ گرفتن', 'bk_go', 'success')],
       [btn('♻️ بازیابی کانال', 'rs_menu', 'primary'), btn('💾 وضعیت بکاپ', 'bk_menu')],
       [btn('ℹ️ راهنما', 'help')],
@@ -173,6 +174,64 @@ export function previewKeyboard() {
       [btn('✏️ ساخت از اول', 'restart', 'primary'), btn('❌ لغو', 'cancel', 'danger')],
     ],
   };
+}
+
+// ---------------------------------------------------------------- cover maker
+// Carter 2026-12-19: /cover -> send NaughtyBlog link -> bot searches FOUR
+// gallery sites for the film album and builds cover options (runner does
+// the fetching/composing; Worker dispatches + handles pick/watch).
+export const COVER_SITES = ['sweet-pornstars.com', 'auntmia.com', 'babesandgirls.com', 'pornpics.com'];
+const KNOWN_STUDIOS = [
+  'fake-college', 'fake-taxi', 'fake-hostel', 'fake-driving-school', 'fake-agent',
+  'onlytarts', 'brazzers', 'reality-kings', 'bangbros', 'naughty-america',
+  'digital-playground', 'teamskeet', 'mofos', 'vixen', 'blacked', 'tushy',
+  'deeper', 'slayed', 'evil-angel', 'jules-jordan', 'adult-time', 'sexart',
+  'x-art', 'nubiles', 'babes', 'twistys', 'metart', 'wowgirls', 'lesbea',
+  'girlfriends-films', 'sweetheart-video', 'pure-taboo', 'mommy-blows-best',
+];
+// Parse a NaughtyBlog URL slug: studio prefix (known list) + remaining tokens.
+// e.g. fake-college-katy-rose-daruma-rai -> studio "Fake College",
+// rest "katy-rose-daruma-rai". Full model/title split is refined by the
+// runner from the page title; slug parse is the honest fallback.
+export function parseNaughtySlug(url) {
+  let slug = '';
+  try {
+    const u = new URL(String(url).trim());
+    if (!/(^|\.)naughtyblog\./i.test(u.hostname)) return null;
+    slug = u.pathname.split('/').filter(Boolean).pop() || '';
+  } catch { return null; }
+  slug = slug.toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
+  if (!slug) return null;
+  const titleCase = (t) => t.split('-').filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+  for (const st of KNOWN_STUDIOS) {
+    if (slug === st || slug.startsWith(st + '-')) {
+      const rest = slug.slice(st.length).replace(/^-/, '');
+      return { slug, studioSlug: st, studio: titleCase(st), rest, restText: titleCase(rest) };
+    }
+  }
+  return { slug, studioSlug: '', studio: '', rest: slug, restText: titleCase(slug) };
+}
+// sweet-pornstars album URL pattern: /model/model-studio-title/
+// studio written without spaces/hyphens (onlytarts, fakecollege).
+export function sweetAlbumUrl(model, studioSlug, titleSlug) {
+  const m = String(model || '').toLowerCase().replace(/\s+/g, '-');
+  const st = String(studioSlug || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const t = String(titleSlug || '').toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/-+/g, '-');
+  if (!m || !st) return '';
+  return `https://sweet-pornstars.com/${m}/${m}-${st}${t ? '-' + t : ''}/`;
+}
+export function coverPickKeyboard(jobId, idx) {
+  return { inline_keyboard: [
+    [btn('✅ همین کاور، ساخت پست', `cover_pick_${jobId}_${idx}`, 'success')],
+    [btn('📁 ارسال به‌صورت فایل', `cover_file_${jobId}_${idx}`, 'primary')],
+  ] };
+}
+export function coverWatchKeyboard(jobId) {
+  return { inline_keyboard: [
+    [btn('👀 زیر نظر بگیر؛ آلبوم اومد خبرم کن', `cover_watch_${jobId}`, 'primary')],
+    [btn('🏠 پنل', 'panel')],
+  ] };
 }
 
 const skipKeyboard = (cb) => ({ inline_keyboard: [[btn('⏭ رد کن', cb)], cancelRow()] });
@@ -267,6 +326,78 @@ async function dispatchCover(env, origin, userId, sess) {
   return { ok: false, error: `GitHub dispatch HTTP ${r.status}: ${(await r.text()).slice(0, 200)}` };
 }
 
+async function dispatchCoverMaker(env, origin, payload) {
+  if (!env.GH_TOKEN || !env.GH_REPO) {
+    return { ok: false, error: 'GH_TOKEN یا GH_REPO روی ورکر تنظیم نشده است.' };
+  }
+  const r = await fetch(`${GH_API}/repos/${env.GH_REPO}/dispatches`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${env.GH_TOKEN}`,
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      'User-Agent': 'janfada-post-bot',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ event_type: DISPATCH_EVENT, client_payload: { ...payload, base: origin } }),
+  });
+  if (r.status === 204) return { ok: true };
+  return { ok: false, error: `GitHub dispatch HTTP ${r.status}: ${(await r.text()).slice(0, 200)}` };
+}
+
+const coverJobKey = (id) => `coverjob:${id}`;
+async function startCoverMaker(env, origin, userId, chatId, url) {
+  const parsed = parseNaughtySlug(url);
+  if (!parsed) {
+    return send(env, chatId,
+      '⚠️ این لینک ناتی‌بلاگ نیست. لینک پست فیلم رو از naughtyblog.st یا naughtyblog.me بفرست.\nمثلاً:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>',
+      cancelKeyboard());
+  }
+  const jobId = Date.now().toString(36);
+  const job = { id: jobId, url, ...parsed, userId: String(userId), chatId: String(chatId), createdAt: Date.now() };
+  await env.POSTBOT_KV.put(coverJobKey(jobId), JSON.stringify(job), { expirationTtl: 7 * 24 * 3600 });
+  const sess = { step: 'cover_making', chatId, data: freshData(), coverJobId: jobId };
+  await saveSession(env, userId, sess);
+  const res = await dispatchCoverMaker(env, origin, {
+    kind: 'cover_maker', job_id: jobId, user_id: String(userId), chat_id: String(chatId),
+    url, slug: parsed.slug, studio_slug: parsed.studioSlug, studio: parsed.studio, rest: parsed.rest,
+  });
+  if (!res.ok) {
+    return send(env, chatId,
+      `❌ کاورساز شروع نشد.\n🔍 خطا: <code>${escapeHtml(res.error)}</code>`, panelKeyboard());
+  }
+  return send(env, chatId,
+    `🎨 <b>کاورساز</b> شروع شد\n🏢 استودیو (از لینک): <code>${escapeHtml(parsed.studio || 'نامشخص')}</code>\n🎬 <code>${escapeHtml(parsed.restText)}</code>\n\n🔎 دارم توی هر ۴ سایت دنبال آلبوم فیلم می‌گردم:\n${COVER_SITES.map((x) => '• ' + x).join('\n')}\n\nچند لحظه صبر کن؛ کاورها با گزارش هر سایت میان 👀`,
+    cancelKeyboard());
+}
+
+// Watch list: albums not published yet; per-minute cron re-dispatches due
+// watches (every 6h), runner DMs covers + reports found -> watch removed.
+const WATCH_KEY = 'cover:watch';
+const WATCH_INTERVAL = 6 * 3600 * 1000;
+async function loadWatches(env) {
+  const raw = await env.POSTBOT_KV.get(WATCH_KEY);
+  return raw ? JSON.parse(raw) : [];
+}
+async function saveWatches(env, list) {
+  await env.POSTBOT_KV.put(WATCH_KEY, JSON.stringify(list));
+}
+export async function driveCoverWatches(env, origin) {
+  const list = await loadWatches(env);
+  const now = Date.now();
+  let changed = false;
+  for (const w of list) {
+    if (now - (w.lastCheckAt || 0) < WATCH_INTERVAL) continue;
+    w.lastCheckAt = now; changed = true;
+    await dispatchCoverMaker(env, origin || env.WORKER_URL || '', {
+      kind: 'cover_maker', watch: '1', job_id: w.id, user_id: w.userId,
+      chat_id: w.chatId, url: w.url, slug: w.slug,
+      studio_slug: w.studioSlug, studio: w.studio, rest: w.rest,
+    }).catch((e) => console.error(`cover watch dispatch: ${e.message}`));
+  }
+  if (changed) await saveWatches(env, list);
+}
+
 async function startProcessing(env, origin, userId, sess) {
   sess.caption = buildCaption(sess.data);
   const hasCover = !!sess.data.coverFileId;
@@ -311,6 +442,7 @@ const HELP =
   '⏭ هر مرحله دکمه «رد کن» داره؛ کاور رو رد کنی پست متنی می‌شه.\n' +
   '👀 آخرش پیش‌نمایش پست رو می‌بینی و با دکمه 📢 انتشار، مستقیم توی کانال منتشر می‌شه.\n' +
   '❌ هر لحظه با دکمه لغو می‌تونی ساخت پست رو متوقف کنی.\n\n' +
+  '🎨 «کاورساز» (/cover): لینک ناتی‌بلاگ فیلم رو بفرست؛ ربات توی ۴ سایت گالری دنبال آلبومش می‌گرده و کاور آماده می‌سازه.\n' +
   '💾 «بکاپ گرفتن»: فایل بکاپ همه پست‌های ذخیره‌شده کانال اصلی رو همون لحظه برات می‌فرسته.\n' +
   '♻️ «بازیابی کانال»: اگه کانال اصلی مسدود شد، همه پست‌ها به همون ترتیب میرن توی کانال جدید.';
 
@@ -639,7 +771,7 @@ async function captureChannelPost(env, msg) {
 // Make sure the webhook receives channel_post + edited_channel_post.
 async function ensureWebhook(env, origin) {
   if (!origin || !env.WEBHOOK_SECRET) return;
-  const key = `bk:wh:${origin}`;
+  const key = `bk:wh:v2:${origin}`;
   if (await env.POSTBOT_KV.get(key)) return;
   try {
     await tg(env, 'setWebhook', {
@@ -649,7 +781,9 @@ async function ensureWebhook(env, origin) {
     await tg(env, 'setMyCommands', {
       commands: [
         { command: 'start', description: '➕ پنل ساخت پست' },
-        { command: 'backup', description: '💾 بکاپ کانال' },
+        { command: 'cover', description: '🎨 کاورساز از لینک ناتی‌بلاگ' },
+        { command: 'cover', description: '🎨 کاورساز از لینک ناتی‌بلاگ' },
+      { command: 'backup', description: '💾 بکاپ کانال' },
         { command: 'restore', description: '♻️ بازیابی کانال' },
         { command: 'help', description: 'ℹ️ راهنما' },
         { command: 'cancel', description: '❌ لغو ساخت پست' },
@@ -701,6 +835,7 @@ function kickJob(env, origin, kind, nonce, ctx) {
 
 // Per-minute cron driver: advance any running backup/restore job one batch.
 export async function driveJobs(env) {
+  await driveCoverWatches(env, env.WORKER_URL || '').catch((e) => console.error(`cover watches: ${e.message}`));
   const bk = await loadJob(env, 'bk');
   if (bk?.status === 'running') await runBackfillBatch(env);
   const rs = await loadJob(env, 'rs');
@@ -1348,6 +1483,54 @@ async function handleCallback(env, origin, cq, ctx) {
     return handleBackupCallback(env, origin, ctx, cq);
   }
 
+  if (data === 'cover_maker') {
+    const sess = { step: 'cover_link', chatId, data: freshData() };
+    await saveSession(env, userId, sess);
+    return ask(env, sess,
+      '🎨 <b>کاورساز</b>\nلینک پست فیلم رو از ناتی‌بلاگ بفرست:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>\n\nربات توی هر ۴ سایت گالری (sweet-pornstars، auntmia، babesandgirls، pornpics) دنبال آلبوم فیلم می‌گرده و کاور آماده می‌سازه.',
+      cancelKeyboard());
+  }
+
+  const pickMatch = data.match(/^cover_(pick|file)_(\w+)_(\d+)$/);
+  if (pickMatch) {
+    const [, mode, jobId] = pickMatch;
+    const photoId = cq.message?.photo?.at(-1)?.file_id || '';
+    if (!photoId) return send(env, chatId, '⚠️ عکس این کاور پیدا نشد؛ دوباره /cover رو بزن.', panelKeyboard());
+    if (mode === 'file') {
+      await tg(env, 'sendDocument', { chat_id: chatId, document: photoId, caption: '🎨 کاور جانفدا' });
+      return send(env, chatId, '📁 فایل کاور ارسال شد.', panelKeyboard());
+    }
+    const raw = await env.POSTBOT_KV.get(coverJobKey(jobId));
+    const job = raw ? JSON.parse(raw) : {};
+    const sess = { step: 'cover_opts', chatId, data: freshData() };
+    sess.data.coverFileId = photoId;
+    if (job.studio) sess.data.studio = job.studio;
+    if (job.title) sess.data.title = job.title;
+    if (Array.isArray(job.stars)) sess.data.stars = job.stars;
+    await saveSession(env, userId, sess);
+    return ask(env, sess,
+      '✅ کاور انتخاب شد و ساخت پست باهاش شروع شد.' +
+      (job.studio ? `\n🏢 شرکت: <code>${escapeHtml(job.studio)}</code>` : '') +
+      (job.title ? `\n🎬 عنوان: <code>${escapeHtml(job.title)}</code>` : '') +
+      '\n\n🙈 سانسور اسپویلری رو اگه می‌خوای روشن کن، بعد «ادامه» رو بزن.',
+      coverOptionsKeyboard(sess.data.spoiler));
+  }
+
+  const watchMatch = data.match(/^cover_watch_(\w+)$/);
+  if (watchMatch) {
+    const raw = await env.POSTBOT_KV.get(coverJobKey(watchMatch[1]));
+    if (!raw) return send(env, chatId, '⚠️ این درخواست قدیمی شده؛ دوباره /cover رو بزن.', panelKeyboard());
+    const job = JSON.parse(raw);
+    const list = await loadWatches(env);
+    if (!list.some((w) => w.id === job.id)) {
+      list.push({ ...job, lastCheckAt: Date.now() });
+      await saveWatches(env, list);
+    }
+    return send(env, chatId,
+      '👀 چشم؛ این فیلم رو زیر نظر گرفتم. هر ۶ ساعت هر ۴ سایت رو چک می‌کنم و به محض اومدن آلبوم، کاورها رو همین‌جا برات می‌فرستم.',
+      panelKeyboard());
+  }
+
   if (data === 'new' || data === 'restart') {
     const sess = { step: 'cover', chatId, data: freshData() };
     await saveSession(env, userId, sess);
@@ -1555,6 +1738,13 @@ async function handleMessage(env, origin, msg, ctx) {
     return showPanel(env, chatId);
   }
   if (text === '/help') return send(env, chatId, HELP, panelKeyboard());
+  if (text === '/cover') {
+    const sess = { step: 'cover_link', chatId, data: freshData() };
+    await saveSession(env, userId, sess);
+    return ask(env, sess,
+      '🎨 <b>کاورساز</b>\nلینک پست فیلم رو از ناتی‌بلاگ بفرست:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>',
+      cancelKeyboard());
+  }
   if (text === '/backup') return sendBackupFile(env, origin, ctx, chatId);
   if (text === '/restore') return showRestoreMenu(env, chatId, origin);
   if (text === '/cancel') {
@@ -1580,6 +1770,17 @@ async function handleMessage(env, origin, msg, ctx) {
     '⚠️ لینک معتبر نیست؛ یه لینک کامل با <code>https://</code> بفرست یا «رد کن» رو بزن.', skipKeyboard(skipCb));
 
   switch (sess.step) {
+    case 'cover_link': {
+      if (!isHttpsUrl(text) || !parseNaughtySlug(text)) {
+        return ask(env, sess,
+          '⚠️ لینک ناتی‌بلاگ معتبر بفرست؛ مثلاً:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>',
+          cancelKeyboard());
+      }
+      return startCoverMaker(env, origin, userId, chatId, text);
+    }
+    case 'cover_making':
+      return ask(env, sess, '⏳ کاورساز در حال جستجو توی ۴ سایته؛ چند لحظه صبر کن 👀', cancelKeyboard());
+
     case 'cover': {
       const photo = msg.photo?.[msg.photo.length - 1];
       const doc = msg.document?.mime_type?.startsWith('image/') ? msg.document : null;
@@ -1745,6 +1946,20 @@ async function handleRunnerDone(request, env) {
     return new Response('forbidden', { status: 403 });
   }
   const body = await request.json().catch(() => ({}));
+  if (body.kind === 'cover_meta' && body.job_id) {
+    const raw = await env.POSTBOT_KV.get(coverJobKey(body.job_id));
+    const job = raw ? JSON.parse(raw) : { id: body.job_id };
+    if (body.studio) job.studio = body.studio;
+    if (body.title) job.title = body.title;
+    if (Array.isArray(body.stars)) job.stars = body.stars;
+    await env.POSTBOT_KV.put(coverJobKey(body.job_id), JSON.stringify(job), { expirationTtl: 7 * 24 * 3600 });
+    return Response.json({ ok: true });
+  }
+  if (body.kind === 'cover_found' && body.job_id) {
+    const list = await loadWatches(env);
+    await saveWatches(env, list.filter((w) => w.id !== body.job_id));
+    return Response.json({ ok: true });
+  }
   const sess = await loadSession(env, body.user_id);
   if (!sess) return new Response('no session', { status: 404 });
   sess.previewFileId = body.file_id;
@@ -1768,6 +1983,7 @@ async function handleSetup(request, env, origin) {
   await tg(env, 'setMyCommands', {
     commands: [
       { command: 'start', description: '➕ پنل ساخت پست' },
+      { command: 'cover', description: '🎨 کاورساز از لینک ناتی‌بلاگ' },
       { command: 'backup', description: '💾 بکاپ کانال' },
       { command: 'restore', description: '♻️ بازیابی کانال' },
       { command: 'help', description: 'ℹ️ راهنما' },

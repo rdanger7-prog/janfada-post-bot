@@ -739,3 +739,36 @@ test('backup export/import roundtrip merges snapshots', async () => {
   assert.deepEqual(JSON.parse(env._store.get('bk:index')), [3, 7]);
   await assert.rejects(() => importBackupData(env, { nope: 1 }));
 });
+
+// ---- cover maker (Carter 2026-12-19) ----
+import { parseNaughtySlug, sweetAlbumUrl, coverPickKeyboard, COVER_SITES } from '../worker.js';
+
+test('cover: parseNaughtySlug fake-college example', () => {
+  const p = parseNaughtySlug('https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/');
+  assert.equal(p.studio, 'Fake College');
+  assert.equal(p.studioSlug, 'fake-college');
+  assert.equal(p.rest, 'katy-rose-daruma-rai');
+  const p2 = parseNaughtySlug('https://naughtyblog.me/onlytarts-lika-lovelle-santas-little-slut/');
+  assert.equal(p2.studio, 'Onlytarts');
+  assert.equal(parseNaughtySlug('https://example.com/fake-college-x/'), null);
+  assert.equal(parseNaughtySlug('not a url'), null);
+});
+
+test('cover: sweetAlbumUrl pattern /model/model-studio-title/', () => {
+  assert.equal(
+    sweetAlbumUrl('Lika Lovelle', 'onlytarts', 'santas-little-slut'),
+    'https://sweet-pornstars.com/lika-lovelle/lika-lovelle-onlytarts-santas-little-slut/');
+  assert.equal(
+    sweetAlbumUrl('Katy Rose', 'fake-college', 'stuck-in-a-desk-chair'),
+    'https://sweet-pornstars.com/katy-rose/katy-rose-fakecollege-stuck-in-a-desk-chair/');
+});
+
+test('cover: panel has blue /cover button, four sites listed', () => {
+  const flat = panelKeyboard().inline_keyboard.flat();
+  const coverBtn = flat.find((b) => b.callback_data === 'cover_maker');
+  assert.ok(coverBtn && coverBtn.style === 'primary' && coverBtn.text.includes('/cover'));
+  assert.deepEqual(COVER_SITES, ['sweet-pornstars.com', 'auntmia.com', 'babesandgirls.com', 'pornpics.com']);
+  const kb = coverPickKeyboard('abc123', 2).inline_keyboard.flat();
+  assert.equal(kb[0].callback_data, 'cover_pick_abc123_2');
+  assert.equal(kb[1].callback_data, 'cover_file_abc123_2');
+});
