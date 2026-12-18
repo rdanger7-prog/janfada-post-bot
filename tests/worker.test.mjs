@@ -5,7 +5,7 @@ import {
   captionVisibleLength, CAPTION_LIMIT, coverOptionsKeyboard, watermarkKeyboard,
   newReleaseKeyboard, panelKeyboard, handleUpdate, ALLOWED_UPDATES, channelIdMessage,
   snapshotFromMessage, parsePostLink, parseTargetChannel, restorePayload,
-  runBackfillBatch, runRestoreBatch,
+  runBackfillBatch, runRestoreBatch, runDailyBackup,
 } from '../worker.js';
 
 const base = {
@@ -587,4 +587,84 @@ test('caption: ends with channel id line, never duplicated', () => {
   assert.equal(withId.split('@Janfadaxxx').length - 1, 1);
   assert.ok(buildCaption({ studio: '', series: '', title: '', date: '', stars: [], note: '', newRelease: false })
     .endsWith('🆔 @Janfadaxxx'));
+});
+
+test('daily backup: starts incremental scan after last stored id, records state', async () => {
+  const env = mockEnv(); env.BK_SLEEP_MS = 0; env.BK_CHAIN_MS = 0;
+  env._store.set('bk:index', JSON.stringify([3, 5]));
+  env._store.set('bk:post:3', JSON.stringify({ id: 3, text: 'a' }));
+  env._store.set('bk:post:5', JSON.stringify({ id: 5, text: 'b' }));
+  const calls = []; const restore = mockFetch(calls);
+  try {
+    const r = await runDailyBackup(env, null, ORIGIN);
+    assert.equal(r.started, true);
+    assert.equal(r.fromId, 6);
+    const job = JSON.parse(env._store.get('bk:job'));
+    assert.equal(job.daily, true);
+    assert.equal(job.nextId, 6);
+    const daily = JSON.parse(env._store.get('bk:daily'));
+    assert.equal(daily.status, 'running');
+    assert.equal(daily.total, 2);
+    assert.equal(daily.lastId, 5);
+    assert.ok(daily.lastRunAt > 0);
+  } finally { restore(); }
+});
+
+test('daily backup: skips while manual scan or restore is running', async () => {
+  const env = mockEnv(); env.BK_SLEEP_MS = 0; env.BK_CHAIN_MS = 0;
+  env._store.set('bk:job', JSON.stringify({ status: 'running', nonce: 'm', chatId: CHAT, nextId: 9 }));
+  const calls = []; const restore = mockFetch(calls);
+  try {
+    const r = await runDailyBackup(env, null, ORIGIN);
+    assert.equal(r.skipped, true);
+    assert.equal(JSON.parse(env._store.get('bk:job')).nonce, 'm'); // manual job untouched
+    assert.equal(JSON.parse(env._store.get('bk:daily')).status, 'skipped');
+  } finally { restore(); }
+});
+
+test('daily backup: silent when nothing new, DM report when posts captured', async () => {
+  const mk = (foundIds) => {
+    const env = mockEnv(); env.BK_SLEEP_MS = 0;
+    env._store.set('bk:index', JSON.stringify([5]));
+    env._store.set('bk:post:5', JSON.stringify({ id: 5, text: 'b' }));
+    env._store.set('bk:job', JSON.stringify({
+      status: 'running', daily: true, nonce: 'd', chatId: CHAT,
+      nextId: 6, endId: 7, found: 0, missed: 0, consecutiveMiss: 0, progressMsgId: 0,
+    }));
+    const calls = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+      const body = JSON.parse(init.body || '{}');
+      calls.push({ url: String(url), body });
+      if (String(url).endsWith('/forwardMessage')) {
+        if (!foundIds.includes(body.message_id)) {
+          return { status: 400, json: async () => ({ ok: false, error_code: 400, description: 'Bad Request: message to forward not found' }) };
+        }
+        return { status: 200, json: async () => ({ ok: true, result: {
+          message_id: 900 + body.message_id, caption: `p${body.message_id}`, photo: [{ file_id: 'P' }],
+        } }) };
+      }
+      return { status: 200, json: async () => ({ ok: true, result: { message_id: 1 } }) };
+    };
+    return { env, calls, restore: () => { globalThis.fetch = realFetch; } };
+  };
+  let t = mk([]);
+  try {
+    const job = await runBackfillBatch(t.env);
+    assert.equal(job.status, 'done');
+    assert.equal(t.calls.filter((c) => c.url.endsWith('/sendMessage')).length, 0); // silent
+    const daily = JSON.parse(t.env._store.get('bk:daily'));
+    assert.equal(daily.status, 'ok');
+    assert.equal(daily.lastFound, 0);
+    assert.ok(daily.lastSuccessAt > 0);
+  } finally { t.restore(); }
+  t = mk([6, 7]);
+  try {
+    const job = await runBackfillBatch(t.env);
+    assert.equal(job.found, 2);
+    const dms = t.calls.filter((c) => c.url.endsWith('/sendMessage'));
+    assert.equal(dms.length, 1);
+    assert.match(dms[0].body.text, /بکاپ روزانه انجام شد/);
+    assert.equal(JSON.parse(t.env._store.get('bk:daily')).lastId, 7);
+  } finally { t.restore(); }
 });

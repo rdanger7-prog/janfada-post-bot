@@ -461,6 +461,9 @@ export function captionFromMessage(message) {
 export const BK_BATCH = 10;        // probes per Worker invocation
 export const RS_BATCH = 6;         // restored posts per invocation
 export const BK_AUTO_MISS = 30;    // auto-scan stops after this many misses
+export const DAILY_CRON = '0 0 * * *'; // 00:00 UTC = 03:30 Asia/Tehran
+export const DAILY_MISS = 15;      // daily scan stops after this many misses
+const DEFAULT_ORIGIN = 'https://janfada-post-bot.r-danger7.workers.dev';
 const BK_MAX_ID = 20000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -648,6 +651,25 @@ const loadJob = async (env, kind) => {
 };
 const saveJob = (env, kind, job) => env.POSTBOT_KV.put(`${kind}:job`, JSON.stringify(job));
 
+// ---- daily automatic backup state (bk:daily)
+const loadDaily = async (env) => {
+  const raw = await env.POSTBOT_KV.get('bk:daily');
+  return raw ? JSON.parse(raw) : null;
+};
+const saveDaily = (env, rec) => env.POSTBOT_KV.put('bk:daily', JSON.stringify(rec));
+export function tehranTime(ts) {
+  if (!ts) return '—';
+  return new Intl.DateTimeFormat('fa-IR', {
+    timeZone: 'Asia/Tehran', dateStyle: 'medium', timeStyle: 'short',
+  }).format(new Date(ts));
+}
+async function recordDaily(env, patch) {
+  const prev = (await loadDaily(env)) || {};
+  const rec = { ...prev, ...patch };
+  await saveDaily(env, rec);
+  return rec;
+}
+
 function kickJob(env, origin, kind, nonce, ctx) {
   if (!origin || !env.RUNNER_KEY) return false;
   const run = (async () => {
@@ -711,7 +733,7 @@ export async function runBackfillBatch(env) {
   let probed = 0;
   while (probed < BK_BATCH) {
     if (job.endId && job.nextId > job.endId) break;
-    if (!job.endId && (job.consecutiveMiss >= BK_AUTO_MISS || job.nextId > BK_MAX_ID)) break;
+    if (!job.endId && (job.consecutiveMiss >= (job.missLimit || BK_AUTO_MISS) || job.nextId > BK_MAX_ID)) break;
     const id = job.nextId++;
     if (known.has(id)) { job.consecutiveMiss = 0; continue; }
     probed++;
@@ -733,9 +755,15 @@ export async function runBackfillBatch(env) {
           if (e2.retryAfter) { // flood-wait again: pause safely, resumable
             job.nextId = id; job.status = 'paused';
             await saveJob(env, 'bk', job);
-            await progressEdit(env, job,
-              `⏸ تلگرام گفت صبر کن (محدودیت سرعت)؛ اسکن روی پست ${id} متوقف شد.\nچند دقیقه دیگه «ادامه اسکن» رو بزن.`,
-              bkKeyboard(job));
+            if (job.daily) {
+              await recordDaily(env, { status: 'paused', error: 'flood-wait', lastRunAt: Date.now() });
+              await send(env, job.chatId,
+                `⚠️ بکاپ روزانه روی پست ${id} به محدودیت سرعت تلگرام خورد و متوقف شد؛ فردا خودکار ادامه می‌ده 💾`).catch(() => {});
+            } else {
+              await progressEdit(env, job,
+                `⏸ تلگرام گفت صبر کن (محدودیت سرعت)؛ اسکن روی پست ${id} متوقف شد.\nچند دقیقه دیگه «ادامه اسکن» رو بزن.`,
+                bkKeyboard(job));
+            }
             return job;
           }
           e = e2;
@@ -749,6 +777,7 @@ export async function runBackfillBatch(env) {
         }
         job.status = 'error'; job.error = e.message;
         await saveJob(env, 'bk', job);
+        if (job.daily) await recordDaily(env, { status: 'error', error: e.message, lastRunAt: Date.now() });
         await send(env, job.chatId,
           `❌ اسکن بکاپ متوقف شد.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>\n` +
           'مطمئن شو ربات ادمین کانال اصلیه، بعد از منوی بکاپ دوباره شروع کن.',
@@ -768,11 +797,23 @@ export async function runBackfillBatch(env) {
   }
   const stored = await saveIndex(env, [...known]);
   const done = (job.endId && job.nextId > job.endId) ||
-    (!job.endId && (job.consecutiveMiss >= BK_AUTO_MISS || job.nextId > BK_MAX_ID));
+    (!job.endId && (job.consecutiveMiss >= (job.missLimit || BK_AUTO_MISS) || job.nextId > BK_MAX_ID));
   if (done) {
     job.status = 'done';
     const all = await mergedIndex(env);
     await saveJob(env, 'bk', job);
+    if (job.daily) {
+      // Silent on success unless new posts were captured (no daily spam).
+      await recordDaily(env, {
+        status: 'ok', error: '', lastRunAt: Date.now(), lastSuccessAt: Date.now(),
+        lastFound: job.found, total: all.length, lastId: all.at(-1) || 0,
+      });
+      if (job.found > 0) {
+        await send(env, job.chatId,
+          `💾 بکاپ روزانه انجام شد: <b>${job.found}</b> پست جدید ذخیره شد (مجموع ${all.length} پست) ✅`).catch(() => {});
+      }
+      return job;
+    }
     await progressEdit(env, job,
       `✅ <b>بکاپ کانال کامل شد</b> 🎉\n\n🗄 مجموع پست‌های ذخیره‌شده: <b>${all.length}</b>` +
       (all.length ? `\n🔢 از پست ${all[0]} تا ${all.at(-1)}` : '') +
@@ -782,9 +823,51 @@ export async function runBackfillBatch(env) {
     await send(env, job.chatId, `✅ بکاپ کامل شد: ${all.length} پست ذخیره شده 💾`).catch(() => {});
   } else {
     await saveJob(env, 'bk', job);
-    await progressEdit(env, job, bkProgressText(job, stored.length), bkKeyboard(job));
+    if (!job.daily) await progressEdit(env, job, bkProgressText(job, stored.length), bkKeyboard(job));
   }
   return job;
+}
+
+// Daily cron entry: incremental scan from the last backed-up post forward.
+// Reuses the backfill job chain; never interferes with a manual scan/restore.
+export async function runDailyBackup(env, ctx, origin) {
+  const org = origin || env.WORKER_URL || DEFAULT_ORIGIN;
+  const ids = await mergedIndex(env); // re-verify / repair index first
+  const bk = await loadJob(env, 'bk');
+  const rs = await loadJob(env, 'rs');
+  const now = Date.now();
+  if (bk?.daily && bk.status === 'paused') {
+    bk.status = 'running'; bk.nonce = crypto.randomUUID();
+    await saveJob(env, 'bk', bk);
+    await recordDaily(env, { status: 'running', lastRunAt: now, total: ids.length, lastId: ids.at(-1) || 0 });
+    if (!kickJob(env, org, 'bk', bk.nonce, ctx)) await runBackfillBatch(env);
+    return { resumed: true };
+  }
+  if ((bk && ['running', 'paused'].includes(bk.status)) || rs?.status === 'running') {
+    await recordDaily(env, { status: 'skipped', lastRunAt: now, total: ids.length, lastId: ids.at(-1) || 0 });
+    return { skipped: true };
+  }
+  const admin = admins(env)[0];
+  if (!admin) {
+    await recordDaily(env, { status: 'error', error: 'ADMIN_IDS empty', lastRunAt: now });
+    return { error: 'no admin' };
+  }
+  const job = {
+    status: 'running', daily: true, nonce: crypto.randomUUID(), chatId: admin,
+    nextId: (ids.at(-1) || 0) + 1, endId: null, missLimit: DAILY_MISS,
+    found: 0, missed: 0, consecutiveMiss: 0, progressMsgId: 0, startedAt: now,
+  };
+  await saveJob(env, 'bk', job);
+  await recordDaily(env, { status: 'running', error: '', lastRunAt: now, total: ids.length, lastId: ids.at(-1) || 0 });
+  if (!kickJob(env, org, 'bk', job.nonce, ctx)) {
+    const after = await runBackfillBatch(env);
+    if (after?.status === 'running') { // no chain available: resume tomorrow
+      after.status = 'paused';
+      await saveJob(env, 'bk', after);
+      await recordDaily(env, { status: 'paused', error: 'no chain (RUNNER_KEY)', lastRunAt: Date.now() });
+    }
+  }
+  return { started: true, fromId: job.nextId };
 }
 
 function rsProgressText(job) {
@@ -875,6 +958,7 @@ async function showBackupMenu(env, chatId, origin) {
   await ensureWebhook(env, origin);
   const ids = await loadIndex(env);
   const job = await loadJob(env, 'bk');
+  const daily = await loadDaily(env);
   const status = !job ? 'هنوز اسکنی انجام نشده'
     : job.status === 'running' ? `در حال اسکن… تا پست ${job.nextId - 1}`
     : job.status === 'paused' ? `متوقف روی پست ${job.nextId}`
@@ -889,7 +973,12 @@ async function showBackupMenu(env, chatId, origin) {
     `💾 <b>بکاپ کانال اصلی جانفدا</b>\n\n` +
     `🗄 پست ذخیره‌شده: <b>${ids.length}</b>` +
     (ids.length ? ` (از ${ids[0]} تا ${ids.at(-1)})` : '') +
-    `\n📌 وضعیت اسکن: ${escapeHtml(status)}\n\n` +
+    `\n📌 وضعیت اسکن: ${escapeHtml(status)}` +
+    `\n🌙 بکاپ روزانه خودکار: هر روز ساعت ۰۳:۳۰ تهران` +
+    `\n🕐 آخرین اجرای روزانه: ${daily?.lastRunAt ? escapeHtml(tehranTime(daily.lastRunAt)) : 'هنوز اجرا نشده'}` +
+    (daily ? ` (${{ ok: 'موفق ✅', running: 'در حال اجرا…', paused: 'متوقف ⏸', skipped: 'رد شد (اسکن/بازیابی دستی در جریان بود)', error: 'خطا ❌' }[daily.status] || daily.status})` : '') +
+    (daily?.lastSuccessAt ? `\n✅ آخرین بکاپ روزانه موفق: ${escapeHtml(tehranTime(daily.lastSuccessAt))} — ${daily.lastFound || 0} پست جدید، مجموع ${daily.total ?? ids.length} پست، آخرین پست ${daily.lastId || '—'}` : '') +
+    `\n\n` +
     'هر پست جدید کانال اصلی از این به بعد خودکار ذخیره می‌شه. ' +
     'برای پست‌های قبلی «اسکن پست‌های قبلی» رو بزن؛ اگه یه روز کانال اصلی مسدود شد، ' +
     'با «بازیابی کانال» همه پست‌ها به همون ترتیب میرن توی کانال جدید ♻️',
@@ -1549,6 +1638,15 @@ async function handleSetup(request, env, origin) {
 }
 
 export default {
+  // Daily automatic channel backup: 00:00 UTC = 03:30 Asia/Tehran.
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runDailyBackup(env, ctx).catch(async (e) => {
+      console.error(`daily backup: ${e.message}`);
+      await recordDaily(env, { status: 'error', error: e.message, lastRunAt: Date.now() }).catch(() => {});
+      const admin = admins(env)[0];
+      if (admin) await send(env, admin, `❌ بکاپ روزانه خطا داد: <code>${escapeHtml(e.message)}</code>`).catch(() => {});
+    }));
+  },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const origin = url.origin;

@@ -13,6 +13,11 @@ ADMIN_IDS = "1972699756"
 CHANNEL_ID = "-1005947719477"
 GH_REPO = "rdanger7-prog/janfada-post-bot"
 BOT_USERNAME = "Janfadapostxxxbot"
+WORKER_URL = "https://janfada-post-bot.r-danger7.workers.dev"
 
 # Secrets (set in Cloudflare dashboard, never in code/chat):
 #   BOT_TOKEN, WEBHOOK_SECRET, GH_TOKEN, RUNNER_KEY
+
+# Daily automatic channel backup: 00:00 UTC = 03:30 Asia/Tehran
+[triggers]
+crons = ["0 0 * * *"]
