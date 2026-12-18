@@ -40,7 +40,10 @@ HEADERS = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9",
 TIMEOUT = 25
 COVER_W, COVER_H = 1280, 720
 MAX_OPTIONS = 4
-SITES = ["sweet-pornstars.com", "auntmia.com", "babesandgirls.com", "pornpics.com"]
+SITES = ["sweet-pornstars.com", "Google Lens", "auntmia.com",
+         "babesandgirls.com", "pornpics.com"]
+GALLERY_HOSTS = ("sweet-pornstars.com", "auntmia.com",
+                 "babesandgirls.com", "pornpics.com")
 
 
 def slugify(s):
@@ -50,25 +53,86 @@ def slugify(s):
     return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", s)).strip("-")
 
 
-def fetch(url, session=None, referer=None):
-    """Returns (status, text, final_url). status 0 = network error.
-    Browser-like headers + referer + one retry (sweet-pornstars gave
-    HTTP 0 and auntmia 403 from the runner with plain headers)."""
+ENGINE = "requests"
+_WARMED = set()
+
+
+def make_session():
+    """curl_cffi with Chrome TLS impersonation when available (runner
+    workflow installs it); plain requests fallback. ENGINE is reported
+    in diagnostics so Carter can see which path actually ran."""
+    global ENGINE
+    try:
+        from curl_cffi import requests as cffi_requests
+        ENGINE = "curl_cffi/chrome"
+        return cffi_requests.Session(impersonate="chrome124")
+    except Exception:
+        ENGINE = "requests"
+        return requests.Session()
+
+
+def _warm(session, url):
+    """Session warm-up: GET homepage first so cookies/consent are set
+    before the album request, like a real browser visit."""
+    from urllib.parse import urlparse
+    origin = f"{urlparse(url).scheme}://{urlparse(url).netloc}/"
+    if origin in _WARMED or url == origin:
+        return
+    _WARMED.add(origin)
+    try:
+        session.get(origin, headers=HEADERS, timeout=TIMEOUT, allow_redirects=True)
+    except Exception:
+        pass
+
+
+def fetch2(url, session=None, referer=None):
+    """Returns dict(status, text, final, err). status 0 = network error,
+    err = short exception type. Warm-up + browser headers + referer +
+    one retry with Google referer on 403."""
     from urllib.parse import urlparse
     origin = f"{urlparse(url).scheme}://{urlparse(url).netloc}/"
     headers = {**HEADERS, "Referer": referer or origin}
-    last = (0, "", url)
+    sess = session or requests
+    if session is not None:
+        _warm(session, url)
+    last = {"status": 0, "text": "", "final": url, "err": ""}
     for attempt in range(2):
         try:
-            r = (session or requests).get(url, headers=headers, timeout=TIMEOUT,
-                                          allow_redirects=True)
+            r = sess.get(url, headers=headers, timeout=TIMEOUT,
+                         allow_redirects=True)
             if r.status_code == 403 and attempt == 0:
                 headers = {**headers, "Referer": "https://www.google.com/"}
                 continue
-            return r.status_code, r.text or "", r.url
+            return {"status": r.status_code, "text": r.text or "",
+                    "final": r.url, "err": ""}
         except Exception as e:
-            last = (0, f"{type(e).__name__}: {e}", url)
+            last = {"status": 0, "text": "", "final": url,
+                    "err": f"{type(e).__name__}: {str(e)[:80]}"}
     return last
+
+
+def fetch(url, session=None, referer=None):
+    r = fetch2(url, session, referer)
+    return r["status"], r["text"] or r["err"], r["final"]
+
+
+def _short(url):
+    from urllib.parse import urlparse
+    p = urlparse(url)
+    s = p.path + (("?" + p.query) if p.query else "")
+    return s if len(s) <= 90 else "…" + s[-89:]
+
+
+def _page_note(r):
+    """Evidence for a 200 that yielded nothing: size, title, challenge?"""
+    html = r["text"]
+    low = html.lower()
+    chal = any(k in low for k in ("just a moment", "cf-challenge",
+                                   "challenge-platform", "captcha",
+                                   "attention required", "enable javascript"))
+    return (f"{len(html) // 1024}KB"
+            + (", صفحه چالش/کپچا" if chal else "")
+            + f", تیتر: {page_title(html)[:60] or '—'}")
 
 
 def page_title(html):
@@ -107,8 +171,14 @@ def parse_film_title(raw):
 def extract_images(html, base_url):
     """Album photo URLs in page order, deduped, junk filtered."""
     urls = []
-    for m in re.finditer(r'<img[^>]+(?:data-src|data-lazy-src|src)=["\']([^"\']+)["\']', html, re.I):
-        u = urljoin(base_url, unescape(m.group(1)))
+    cands = [m.group(1) for m in re.finditer(
+        r'<img[^>]+(?:data-src|data-lazy-src|data-original|src)=["\']([^"\']+)["\']', html, re.I)]
+    for m in re.finditer(r'srcset=["\']([^"\']+)["\']', html, re.I):
+        cands += [p.strip().split(" ")[0] for p in m.group(1).split(",") if p.strip()]
+    cands += [m.group(1) for m in re.finditer(
+        r'<a[^>]+href=["\']([^"\']+\.(?:jpe?g|webp|png)(?:\?[^"\']*)?)["\']', html, re.I)]
+    for raw_u in cands:
+        u = urljoin(base_url, unescape(raw_u))
         low = u.lower()
         if not re.search(r"\.(jpe?g|webp|png)(\?|$)", low):
             continue
@@ -192,16 +262,28 @@ def filter_album_images(imgs, film):
 
 
 def try_album(url, session=None, film=None):
-    """Fetch candidate album page -> (status, images)."""
-    status, html, final = fetch(url, session)
+    """Fetch candidate album page -> (status, images, detail).
+    Detail is evidence: status/exception, page size/title/challenge,
+    raw vs filtered image counts, strict-match verdict."""
+    r = fetch2(url, session)
+    status, html, final = r["status"], r["text"], r["final"]
     if status != 200:
-        return status, []
+        return status, [], f"{_short(url)} → {status or r['err']}"
     if film is not None and not album_matches(final, html, film):
-        return status, []  # wrong/generic album: treat as not found
-    imgs = extract_images(html, final)
-    if film is not None:
-        imgs = filter_album_images(imgs, film)
-    return status, imgs
+        return status, [], (f"{_short(url)} → 200 ولی تطابق دقیق نداشت "
+                            f"({_page_note(r)})")
+    raw = extract_images(html, final)
+    imgs = filter_album_images(raw, film) if film is not None else raw
+    note = ""
+    if len(imgs) < 2 <= len(raw):
+        # Strictly-matched album page but filter dropped everything
+        # (hashed CDN URLs): page host / dominant cluster first.
+        from urllib.parse import urlparse
+        host = urlparse(final).netloc
+        imgs = sorted(raw, key=lambda u: urlparse(u).netloc != host)
+        note = "، فیلتر عکس برگشت به خام"
+    return status, imgs, (f"{_short(url)} → 200، عکس خام {len(raw)}"
+                          f" ← قابل‌استفاده {len(imgs)}{note} ({_page_note(r)})")
 
 
 def sweet_candidates(film):
@@ -228,20 +310,25 @@ def sweet_candidates(film):
                 if t:
                     out.append(f"https://sweet-pornstars.com/{m}/{m}-{studio}-{t}/")
         out.append(f"https://sweet-pornstars.com/{m}/{m}-{studio_flat}/")
+    out = list(dict.fromkeys(out))
+    if out:  # www + no-trailing-slash variants of the likeliest URL
+        first = out[0]
+        out += [first.replace("https://sweet", "https://www.sweet"),
+                first.rstrip("/")]
     return list(dict.fromkeys(out))
 
 
 def search_sweet(film, session=None):
-    """1) direct album URL variants 2) model page link scan (most
-    reliable) 3) site search."""
+    """1) direct album URL variants 2) model page link scan 3) site
+    search. Every attempt is logged into the note as evidence."""
+    detail = []
     last_status = 0
     for url in sweet_candidates(film):
-        status, imgs = try_album(url, session, film)
+        status, imgs, d = try_album(url, session, film)
+        detail.append("مستقیم " + d)
         last_status = status
         if status == 200 and len(imgs) >= 2:
-            return ("found", url, imgs, f"HTTP 200، {len(imgs)} عکس")
-    # Model page: /<model-slug>/ lists her albums; scan links for
-    # studio/title words, strict-match each candidate.
+            return ("found", url, imgs, f"HTTP 200، {len(imgs)} عکس\n" + "\n".join(detail))
     studio_flat = slugify(film["studio"]).replace("-", "")
     needles = [studio_flat, slugify(film["studio"]),
                slugify(film["title"])[:24]] + \
@@ -250,60 +337,128 @@ def search_sweet(film, session=None):
         m = slugify(star)
         if not m:
             continue
-        status, html, final = fetch(f"https://sweet-pornstars.com/{m}/", session)
-        last_status = status
-        if status != 200:
+        r = fetch2(f"https://sweet-pornstars.com/{m}/", session)
+        last_status = r["status"]
+        if r["status"] != 200:
+            detail.append(f"صفحه مدل /{m}/ → {r['status'] or r['err']}")
             continue
-        links = [l for l in album_links(html, final, needles)
-                 if f"/{m}/" in l.lower() and l.rstrip("/").lower() != final.rstrip("/").lower()]
+        links = [l for l in album_links(r["text"], r["final"], needles)
+                 if f"/{m}/" in l.lower() and l.rstrip("/").lower() != r["final"].rstrip("/").lower()]
+        detail.append(f"صفحه مدل /{m}/ → 200 ({_page_note(r)})، "
+                      f"{len(links)} لینک مرتبط")
         for link in links[:5]:
-            st, imgs = try_album(link, session, film)
+            st, imgs, d = try_album(link, session, film)
+            detail.append("از مدل " + d)
             if st == 200 and len(imgs) >= 2:
-                return ("found", link, imgs, f"از صفحه مدل، {len(imgs)} عکس")
-    # Fallback: site search by model name.
+                return ("found", link, imgs,
+                        f"از صفحه مدل، {len(imgs)} عکس\n" + "\n".join(detail))
     if film["stars"]:
         q = quote_plus(film["stars"][0])
-        status, html, final = fetch(f"https://sweet-pornstars.com/?s={q}", session)
-        if status == 200:
-            for link in album_links(html, final, needles)[:3]:
-                st, imgs = try_album(link, session, film)
+        r = fetch2(f"https://sweet-pornstars.com/?s={q}", session)
+        detail.append(f"جستجو ?s={q} → {r['status'] or r['err']}"
+                      + (f" ({_page_note(r)})" if r["status"] == 200 else ""))
+        if r["status"] == 200:
+            links = album_links(r["text"], r["final"], needles)
+            detail.append(f"جستجو {len(links)} لینک مرتبط داد")
+            for link in links[:3]:
+                st, imgs, d = try_album(link, session, film)
+                detail.append("از جستجو " + d)
                 if st == 200 and len(imgs) >= 2:
-                    return ("found", link, imgs, f"از جستجوی سایت، {len(imgs)} عکس")
-            return ("notfound", "", [], "صفحه مدل و جستجوی سایت آلبوم این فیلم را نداشتند")
-        return ("blocked" if status in (403, 429, 503) else "error", "", [],
-                f"HTTP {status}")
+                    return ("found", link, imgs,
+                            f"از جستجوی سایت، {len(imgs)} عکس\n" + "\n".join(detail))
+            return ("notfound", "", [],
+                    "پیدا نشد\n" + "\n".join(detail))
+        st = r["status"]
+        return ("blocked" if st in (403, 429, 503) else "error", "", [],
+                f"HTTP {st}\n" + "\n".join(detail))
     return ("notfound" if last_status == 404 else "blocked" if last_status in (403, 429, 503) else "error",
-            "", [], f"آدرس مستقیم آلبوم HTTP {last_status}")
+            "", [], f"آدرس مستقیم آلبوم HTTP {last_status}\n" + "\n".join(detail))
 
 
 def search_generic(site, search_urls, film, session=None):
     needles = [slugify(s) for s in film["stars"]] or [slugify(film["title"])[:24]]
-    last = "بدون نتیجه"
+    detail, last = [], "بدون نتیجه"
     for surl in search_urls:
-        status, html, final = fetch(surl, session)
-        if status != 200:
-            last = f"HTTP {status}"
-            if status in (403, 429, 503):
-                return ("blocked", "", [], f"جستجو HTTP {status}")
+        r = fetch2(surl, session)
+        if r["status"] != 200:
+            detail.append(f"{_short(surl)} → {r['status'] or r['err']}")
+            last = f"HTTP {r['status']}"
+            if r["status"] in (403, 429, 503):
+                return ("blocked", "", [],
+                        f"جستجو HTTP {r['status']}\n" + "\n".join(detail))
             continue
-        links = [l for l in album_links(html, final, needles)
+        links = [l for l in album_links(r["text"], r["final"], needles)
                  if site.split(".")[0] in l.lower()][:4]
+        detail.append(f"{_short(surl)} → 200 ({_page_note(r)})، "
+                      f"{len(links)} لینک مرتبط")
         if not links:
             last = "جستجو نتیجه‌ای نداشت"
             continue
         for link in links:
-            st, imgs = try_album(link, session, film)
+            st, imgs, d = try_album(link, session, film)
+            detail.append("آلبوم " + d)
             if st == 200 and len(imgs) >= 2:
-                return ("found", link, imgs, f"{len(imgs)} عکس")
+                return ("found", link, imgs,
+                        f"{len(imgs)} عکس\n" + "\n".join(detail))
         last = "نتیجه‌ها با مدل/فیلم تطابق دقیق نداشتند (رد شدند)"
-    return ("notfound", "", [], last)
+    return ("notfound", "", [], last + "\n" + "\n".join(detail))
 
 
-def search_all(film, session=None):
+def og_image(html):
+    m = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', html, re.I)
+    if not m:
+        m = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']', html, re.I)
+    return unescape(m.group(1)).strip() if m else ""
+
+
+def search_lens(film, image_url, session=None):
+    """Reverse-search the NaughtyBlog photo on Google Lens
+    (upload-by-URL), keep result links on the 4 gallery sites, then
+    same strict album matching. Honest blocked/captcha reporting:
+    Lens often blocks datacenter IPs, and we say so instead of faking."""
+    from urllib.parse import parse_qs, quote, urlparse
+    if not image_url:
+        return ("notfound", "", [], "عکس ناتی‌بلاگ (og:image) پیدا نشد")
+    detail = [f"عکس منبع: {_short(image_url)}"]
+    url = "https://lens.google.com/uploadbyurl?url=" + quote(image_url, safe="")
+    r = fetch2(url, session, referer="https://www.google.com/")
+    html, low = r["text"], r["text"].lower()
+    if r["status"] != 200:
+        detail.append(f"lens → {r['status'] or r['err']}")
+        st = "blocked" if r["status"] in (403, 429, 503) else "error"
+        return (st, "", [], f"HTTP {r['status']}\n" + "\n".join(detail))
+    if any(k in low for k in ("captcha", "unusual traffic", "/sorry/",
+                              "detected unusual", "are you a robot")):
+        detail.append(f"lens → 200 ولی کپچا/مسدود ({_page_note(r)})")
+        return ("blocked", "", [], "کپچا/مسدود\n" + "\n".join(detail))
+    links = []
+    for m in re.finditer(r'href=["\']([^"\']+)["\']', html, re.I):
+        u = unescape(m.group(1))
+        if u.startswith("/url?"):
+            q = parse_qs(urlparse(u).query).get("q", [""])[0]
+            u = q or u
+        host = urlparse(u).netloc.lower()
+        if any(host == h or host.endswith("." + h) for h in GALLERY_HOSTS):
+            if u not in links:
+                links.append(u)
+    detail.append(f"lens → 200 ({_page_note(r)})، {len(links)} لینک از ۴ سایت گالری")
+    for link in links[:5]:
+        st, imgs, d = try_album(link, session, film)
+        detail.append("آلبوم " + link.split("/")[2] + d)
+        if st == 200 and len(imgs) >= 2:
+            return ("found", link, imgs,
+                    f"{len(imgs)} عکس\n" + "\n".join(detail))
+    return ("notfound", "", [],
+            "نتیجه‌ای به آلبوم این فیلم نرسید\n" + "\n".join(detail))
+
+
+
+def search_all(film, session=None, image_url=""):
     q_model = quote_plus(film["stars"][0]) if film["stars"] else quote_plus(film["title"])
     q_full = quote_plus((film["studio"] + " " + " ".join(film["stars"]) + " " + film["title"]).strip())
     results = {}
     results["sweet-pornstars.com"] = search_sweet(film, session)
+    results["Google Lens"] = search_lens(film, image_url, session)
     results["auntmia.com"] = search_generic("auntmia.com", [
         f"https://www.auntmia.com/search/?q={q_model}",
         f"https://www.auntmia.com/?q={q_full}",
@@ -330,11 +485,15 @@ def search_all(film, session=None):
 def diag_text(results):
     icon = {"found": "✅", "notfound": "➖", "blocked": "⛔", "error": "⚠️"}
     label = {"found": "پیدا شد", "notfound": "پیدا نشد", "blocked": "مسدود", "error": "خطا"}
-    lines = []
+    lines = [f"🔧 موتور fetch: {ENGINE}"]
     for site in SITES:
         st, _url, _imgs, note = results[site]
-        lines.append(f"{icon[st]} {site}: {label[st]} ({note})")
-    return "\n".join(lines)
+        head, _, detail = note.partition("\n")
+        lines.append(f"{icon[st]} {site}: {label[st]} ({head})")
+        for d in detail.split("\n")[:14]:
+            if d.strip():
+                lines.append(f"   • {d.strip()}")
+    return "\n".join(lines)[:3500]
 
 
 def pick_photos(results):
@@ -414,12 +573,13 @@ def run_cover_maker(payload):
     chat_id = payload["chat_id"]
     job_id = payload["job_id"]
     watch = payload.get("watch") == "1"
-    session = requests.Session()
+    session = make_session()
     try:
         # 1) Film info: NaughtyBlog page title, slug fallback from Worker.
         studio = payload.get("studio") or ""
         stars, title = [], ""
         status, html, _ = fetch(payload["url"], session)
+        image_url = og_image(html) if status == 200 else ""
         if status == 200:
             st2, stars, title = parse_film_title(page_title(html))
             studio = st2 or studio
@@ -431,7 +591,7 @@ def run_cover_maker(payload):
                                 "studio": studio, "title": title, "stars": stars})
 
         # 2) Search the four gallery sites.
-        results = search_all(film, session)
+        results = search_all(film, session, image_url)
         diag = diag_text(results)
         print(diag)
         source, picks = pick_photos(results)
@@ -440,12 +600,13 @@ def run_cover_maker(payload):
             if watch:
                 print("watch: album still not found, staying silent")
                 return
+            esc = lambda x: x.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
             tg_api(token, "sendMessage", data={
                 "chat_id": chat_id, "parse_mode": "HTML",
                 "text": ("🎨 <b>کاورساز</b>\n"
-                         f"🏢 <code>{studio or '—'}</code> • 🎬 <code>{title}</code>\n\n"
-                         "آلبوم این فیلم هنوز توی هیچ‌کدوم از ۴ سایت نیومده:\n"
-                         f"{diag}\n\n"
+                         f"🏢 <code>{esc(studio or '—')}</code> • 🎬 <code>{esc(title)}</code>\n\n"
+                         "آلبوم این فیلم هنوز توی هیچ‌کدوم از منابع نیومده:\n"
+                         f"<code>{esc(diag)}</code>\n\n"
                          "احتمالاً فیلم تازه منتشر شده و آلبومش با تأخیر میاد. "
                          "اگه خواستی زیر نظرش بگیرم تا به محض اومدن کاورها رو بفرستم 👇"),
                 "reply_markup": json.dumps({"inline_keyboard": [
@@ -473,7 +634,7 @@ def run_cover_maker(payload):
                        f"🏢 {studio} • 🎬 {title}\n"
                        f"📸 منبع: {site}")
             if sent == 0:
-                caption += f"\n\n🔎 گزارش ۴ سایت:\n{diag}"
+                caption += f"\n\n🔎 گزارش منابع:\n{diag}"
             tg_api(token, "sendPhoto", data={
                 "chat_id": chat_id, "caption": caption,
                 "reply_markup": json.dumps({"inline_keyboard": [
