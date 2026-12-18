@@ -193,6 +193,20 @@ def test_reverse_engines():
     assert res["sweet-pornstars.com"][0] == "found"
 
 
+def test_caption_and_chunks():
+    from cover_maker import cover_caption, chunk_text, CAPTION_LIMIT, MESSAGE_LIMIT
+    # short caption, no diagnostics, under Telegram 1024 cap even for long titles
+    c = cover_caption(1, 4, "Only Tarts", "Santa's Little Slut", "sweet-pornstars.com")
+    assert "گزارش" not in c and len(c) < CAPTION_LIMIT and "Only Tarts" in c
+    assert len(cover_caption(1, 4, "S"*500, "T"*1500, "x.com")) < CAPTION_LIMIT
+    # diagnostics chunked under 4096, nothing lost
+    diag = "\n".join(f"line {i} " + "x"*120 for i in range(200))
+    chunks = chunk_text(diag)
+    assert len(chunks) > 1 and all(len(x) < MESSAGE_LIMIT for x in chunks)
+    assert "\n".join(chunks) == diag
+    assert chunk_text("y"*9000)[0].__len__() < MESSAGE_LIMIT
+
+
 if __name__ == "__main__":
-    test_parse(); test_extract(); test_compose(); test_pick_and_diag(); test_strict_and_parse2(); test_sweet_lika(); test_diag_detail(); test_lens(); test_reverse_engines()
+    test_parse(); test_extract(); test_compose(); test_pick_and_diag(); test_strict_and_parse2(); test_sweet_lika(); test_diag_detail(); test_lens(); test_reverse_engines(); test_caption_and_chunks()
     print("cover_maker tests OK")

@@ -622,6 +622,50 @@ def report_worker(payload, body):
         print(f"worker report failed: {e}")
 
 
+CAPTION_LIMIT = 1024
+MESSAGE_LIMIT = 4096
+
+def esc_html(x):
+    return str(x).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+def chunk_text(text, limit=3900):
+    """Split long text into Telegram-safe chunks (<4096), line-aware."""
+    chunks, cur = [], ""
+    for line in str(text).split("\n"):
+        while len(line) > limit:
+            if cur:
+                chunks.append(cur); cur = ""
+            chunks.append(line[:limit]); line = line[limit:]
+        add = line if not cur else cur + "\n" + line
+        if len(add) > limit:
+            chunks.append(cur); cur = line
+        else:
+            cur = add
+    if cur or not chunks:
+        chunks.append(cur)
+    return chunks
+
+def send_text_chunks(token, chat_id, text, reply_markup=None):
+    """Send full diagnostics as separate text message(s), never in a photo
+    caption (1024 cap — the live 'caption is too long' bug)."""
+    chunks = chunk_text(text)
+    for i, chunk in enumerate(chunks):
+        data = {"chat_id": chat_id, "parse_mode": "HTML", "text": chunk}
+        if reply_markup and i == len(chunks) - 1:
+            data["reply_markup"] = reply_markup
+        tg_api(token, "sendMessage", data=data)
+    return len(chunks)
+
+def cover_caption(n, total, studio, title, site):
+    """Short caption only: studio/title/source. Hard-capped under 1024."""
+    caption = (f"🎨 کاور {n} از {total}\n"
+               f"🏢 {studio} • 🎬 {title}\n"
+               f"📸 منبع: {site}")
+    if len(caption) > CAPTION_LIMIT - 1:
+        caption = caption[:CAPTION_LIMIT - 2].rstrip() + "…"
+    return caption
+
+
 def run_cover_maker(payload):
     token = os.environ["BOT_TOKEN"]
     chat_id = payload["chat_id"]
@@ -654,21 +698,18 @@ def run_cover_maker(payload):
             if watch:
                 print("watch: album still not found, staying silent")
                 return
-            esc = lambda x: x.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            tg_api(token, "sendMessage", data={
-                "chat_id": chat_id, "parse_mode": "HTML",
-                "text": ("🎨 <b>کاورساز</b>\n"
-                         f"🏢 <code>{esc(studio or '—')}</code> • 🎬 <code>{esc(title)}</code>\n\n"
-                         "آلبوم این فیلم هنوز توی هیچ‌کدوم از منابع نیومده:\n"
-                         f"<code>{esc(diag)}</code>\n\n"
-                         "احتمالاً فیلم تازه منتشر شده و آلبومش با تأخیر میاد. "
-                         "اگه خواستی زیر نظرش بگیرم تا به محض اومدن کاورها رو بفرستم 👇"),
-                "reply_markup": json.dumps({"inline_keyboard": [
+            send_text_chunks(token, chat_id,
+                ("🎨 <b>کاورساز</b>\n"
+                 f"🏢 <code>{esc_html(studio or '—')}</code> • 🎬 <code>{esc_html(title)}</code>\n\n"
+                 "آلبوم این فیلم هنوز توی هیچ‌کدوم از منابع نیومده:\n"
+                 f"<code>{esc_html(diag)}</code>\n\n"
+                 "احتمالاً فیلم تازه منتشر شده و آلبومش با تأخیر میاد. "
+                 "اگه خواستی زیر نظرش بگیرم تا به محض اومدن کاورها رو بفرستم 👇"),
+                reply_markup=json.dumps({"inline_keyboard": [
                     [{"text": "👀 زیر نظر بگیر؛ آلبوم اومد خبرم کن",
                       "callback_data": f"cover_watch_{job_id}", "style": "primary"}],
                     [{"text": "🏠 پنل", "callback_data": "panel"}],
-                ]}),
-            })
+                ]}))
             return
 
         # 3) Compose + send options.
@@ -684,11 +725,14 @@ def run_cover_maker(payload):
             buf = io.BytesIO()
             save_jpeg(cover, buf)
             buf.seek(0)
-            caption = (f"🎨 کاور {sent + 1} از {len(picks)}\n"
-                       f"🏢 {studio} • 🎬 {title}\n"
-                       f"📸 منبع: {site}")
             if sent == 0:
-                caption += f"\n\n🔎 گزارش منابع:\n{diag}"
+                # Full diagnostics first, as chunked text — photo captions
+                # cap at 1024 and the 8-source report blows past it.
+                send_text_chunks(token, chat_id,
+                    "🔎 <b>گزارش منابع کاورساز</b>\n"
+                    f"🏢 <code>{esc_html(studio or '—')}</code> • 🎬 <code>{esc_html(title)}</code>\n\n"
+                    f"<code>{esc_html(diag)}</code>")
+            caption = cover_caption(sent + 1, len(picks), studio, title, site)
             tg_api(token, "sendPhoto", data={
                 "chat_id": chat_id, "caption": caption,
                 "reply_markup": json.dumps({"inline_keyboard": [
