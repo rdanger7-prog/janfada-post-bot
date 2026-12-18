@@ -183,7 +183,10 @@ export function previewKeyboard() {
 export const COVER_SITES = ['sweet-pornstars.com', '🔎 Google Lens', '🔎 Yandex Images', '🔎 Bing Visual', '🔎 TinEye', 'auntmia.com', 'babesandgirls.com', 'pornpics.com'];
 const KNOWN_STUDIOS = [
   'fake-college', 'fake-taxi', 'fake-hostel', 'fake-driving-school', 'fake-agent',
-  'onlytarts', 'brazzers', 'reality-kings', 'bangbros', 'naughty-america',
+  'only-tarts', 'onlytarts', 'brazzers', 'team-skeet', 'new-sensations',
+  'girls-way', 'wow-girls', 'fake-hospital', 'property-sex', 'freeuse',
+  'family-strokes', 'shoplyfter', 'spyfam', 'dad-crush', 'sister-swap',
+  'cum4k', 'public-agent', 'public-pickups', 'girlsway', 'sweet-sinner', 'reality-kings', 'bangbros', 'naughty-america',
   'digital-playground', 'teamskeet', 'mofos', 'vixen', 'blacked', 'tushy',
   'deeper', 'slayed', 'evil-angel', 'jules-jordan', 'adult-time', 'sexart',
   'x-art', 'nubiles', 'babes', 'twistys', 'metart', 'wowgirls', 'lesbea',

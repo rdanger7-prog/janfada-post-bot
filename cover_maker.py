@@ -88,10 +88,18 @@ def _warm(session, url):
         pass
 
 
+def _is_http2_error(err):
+    e = str(err).lower()
+    return ("curl: (92)" in e or "http/2" in e or "http2" in e
+            or "stream" in e and "reset" in e)
+
+
 def fetch2(url, session=None, referer=None):
     """Returns dict(status, text, final, err). status 0 = network error,
-    err = short exception type. Warm-up + browser headers + referer +
-    one retry with Google referer on 403."""
+    err = FULL exception (curl code visible, never truncated to 'HTTP 0').
+    Retries: 403 -> Google referer; curl(92)/HTTP2 reset or network error
+    -> forced HTTP/1.1 (curl_cffi http_version='v1'), which fixes
+    pornpics/sweet stream resets from the runner."""
     from urllib.parse import urlparse
     origin = f"{urlparse(url).scheme}://{urlparse(url).netloc}/"
     headers = {**HEADERS, "Referer": referer or origin}
@@ -99,18 +107,30 @@ def fetch2(url, session=None, referer=None):
     if session is not None:
         _warm(session, url)
     last = {"status": 0, "text": "", "final": url, "err": ""}
-    for attempt in range(2):
+    http1 = False
+    for attempt in range(3):
         try:
-            r = sess.get(url, headers=headers, timeout=TIMEOUT,
-                         allow_redirects=True)
+            kw = {"headers": headers, "timeout": TIMEOUT, "allow_redirects": True}
+            if http1:
+                kw["http_version"] = "v1"  # curl_cffi: force HTTP/1.1
+            try:
+                r = sess.get(url, **kw)
+            except TypeError:
+                kw.pop("http_version", None)  # plain requests/mock session
+                r = sess.get(url, **kw)
             if r.status_code == 403 and attempt == 0:
                 headers = {**headers, "Referer": "https://www.google.com/"}
                 continue
             return {"status": r.status_code, "text": r.text or "",
-                    "final": r.url, "err": ""}
+                    "final": r.url, "err": "",
+                    "http1": http1}
         except Exception as e:
             last = {"status": 0, "text": "", "final": url,
-                    "err": f"{type(e).__name__}: {str(e)[:80]}"}
+                    "err": f"{type(e).__name__}: {str(e)[:220]}"}
+            if not http1 and (_is_http2_error(e) or attempt == 0):
+                http1 = True  # one HTTP/1.1 retry on any network failure
+                continue
+            break
     return last
 
 
@@ -225,9 +245,28 @@ def _flat(s):
     return re.sub(r"[^a-z0-9]", "", slugify(s))
 
 
+_LISTING_SEGMENTS = {"search", "tag", "tags", "category", "categories",
+                     "models", "model", "pornstars", "pornstar", "channels",
+                     "channel", "studios", "studio", "galleries-index"}
+
+
+def is_listing_url(url):
+    """Search/listing pages are NEVER albums (babesandgirls live bug:
+    /search/only-tarts-lika-lovelle was accepted with 79 ad photos)."""
+    from urllib.parse import parse_qs, urlparse
+    p = urlparse(str(url))
+    segs = [x.lower() for x in p.path.split("/") if x]
+    if any(seg in _LISTING_SEGMENTS for seg in segs):
+        return True
+    qs = parse_qs(p.query)
+    return any(k in qs for k in ("q", "s", "search", "query"))
+
+
 def album_matches(url, html, film):
     """Strict: page URL/title must contain a model AND (studio or title
     words). Prevents generic/ad galleries (babesandgirls live bug)."""
+    if is_listing_url(url):
+        return False
     hay = _flat(url + " " + page_title(html))
     models = [_flat(s) for s in film["stars"] if _flat(s)]
     if models and not any(m in hay for m in models):
@@ -241,11 +280,13 @@ def album_matches(url, html, film):
 
 
 def filter_album_images(imgs, film):
-    """Keep only photos plausibly from this album: URL mentions model/
-    studio/title token; else largest same-host cluster. Ads dropped."""
+    """Verified album photos only: (a) >=2 URLs tagged with model/studio/
+    title token, or (b) a dominant same-directory cluster (>=60%, >=2)
+    = album-specific CDN path. Otherwise [] — unverified photos are
+    rejected; a wrong cover is worse than none (Carter, explicit)."""
     tokens = set()
-    for s in film["stars"]:
-        tokens.update(w for w in slugify(s).split("-") if len(w) > 2)
+    for s_ in film["stars"]:
+        tokens.update(w for w in slugify(s_).split("-") if len(w) > 2)
     if _flat(film["studio"]):
         tokens.add(_flat(film["studio"]))
     tokens.update(w for w in slugify(film["title"]).split("-") if len(w) > 3)
@@ -254,20 +295,23 @@ def filter_album_images(imgs, film):
         return tagged
     from urllib.parse import urlparse
     from collections import Counter
-    hosts = Counter(urlparse(u).netloc for u in imgs)
-    if not hosts:
+    def directory(u):
+        p = urlparse(u)
+        return p.netloc + p.path.rsplit("/", 1)[0]
+    if not imgs:
         return []
-    top_host, count = hosts.most_common(1)[0]
-    cluster = [u for u in imgs if urlparse(u).netloc == top_host]
-    # Ads are usually a minority from other hosts; a dominant cluster on a
-    # strictly-matched album page is the album itself.
-    return cluster if count >= max(2, len(imgs) * 0.6) else tagged
+    top_dir, count = Counter(directory(u) for u in imgs).most_common(1)[0]
+    if count >= 2 and count >= len(imgs) * 0.6:
+        return [u for u in imgs if directory(u) == top_dir]
+    return []
 
 
 def try_album(url, session=None, film=None):
     """Fetch candidate album page -> (status, images, detail).
     Detail is evidence: status/exception, page size/title/challenge,
     raw vs filtered image counts, strict-match verdict."""
+    if is_listing_url(url):
+        return 200, [], f"{_short(url)} → صفحه جستجو/لیست است، آلبوم نیست (رد شد)"
     r = fetch2(url, session)
     status, html, final = r["status"], r["text"], r["final"]
     if status != 200:
@@ -279,12 +323,7 @@ def try_album(url, session=None, film=None):
     imgs = filter_album_images(raw, film) if film is not None else raw
     note = ""
     if len(imgs) < 2 <= len(raw):
-        # Strictly-matched album page but filter dropped everything
-        # (hashed CDN URLs): page host / dominant cluster first.
-        from urllib.parse import urlparse
-        host = urlparse(final).netloc
-        imgs = sorted(raw, key=lambda u: urlparse(u).netloc != host)
-        note = "، فیلتر عکس برگشت به خام"
+        note = "، عکس‌ها الگوی آلبوم نداشتند (تأیید نشد، رد شد)"
     return status, imgs, (f"{_short(url)} → 200، عکس خام {len(raw)}"
                           f" ← قابل‌استفاده {len(imgs)}{note} ({_page_note(r)})")
 
@@ -391,7 +430,9 @@ def search_generic(site, search_urls, film, session=None):
                         f"جستجو HTTP {r['status']}\n" + "\n".join(detail))
             continue
         links = [l for l in album_links(r["text"], r["final"], needles)
-                 if site.split(".")[0] in l.lower()][:4]
+                 if site.split(".")[0] in l.lower()
+                 and not is_listing_url(l)
+                 and l.rstrip("/").lower() != r["final"].rstrip("/").lower()][:4]
         detail.append(f"{_short(surl)} → 200 ({_page_note(r)})، "
                       f"{len(links)} لینک مرتبط")
         if not links:
@@ -412,6 +453,187 @@ def og_image(html):
     if not m:
         m = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']', html, re.I)
     return unescape(m.group(1)).strip() if m else ""
+
+
+# ---------------------------------------------------------------- NaughtyBlog
+# Known studios by slug (longest-prefix match). Extensible: add slug ->
+# display name. 'only-tarts' was MISSING (only 'onlytarts' existed in the
+# Worker list) -> studio parsed as nothing and the whole slug became the
+# "title" (live bug 2026-12-19).
+KNOWN_STUDIOS = {
+    "only-tarts": "Only Tarts", "onlytarts": "Only Tarts",
+    "fake-college": "Fake College", "fake-taxi": "Fake Taxi",
+    "fake-hostel": "Fake Hostel", "fake-driving-school": "Fake Driving School",
+    "fake-agent": "Fake Agent", "fake-hospital": "Fake Hospital",
+    "brazzers": "Brazzers", "reality-kings": "Reality Kings",
+    "bangbros": "BangBros", "naughty-america": "Naughty America",
+    "digital-playground": "Digital Playground", "teamskeet": "TeamSkeet",
+    "team-skeet": "TeamSkeet", "mofos": "Mofos", "vixen": "Vixen",
+    "blacked": "Blacked", "tushy": "Tushy", "deeper": "Deeper",
+    "slayed": "Slayed", "evil-angel": "Evil Angel",
+    "jules-jordan": "Jules Jordan", "adult-time": "Adult Time",
+    "sexart": "SexArt", "x-art": "X-Art", "nubiles": "Nubiles",
+    "babes": "Babes", "twistys": "Twistys", "metart": "MetArt",
+    "wowgirls": "WowGirls", "lesbea": "Lesbea",
+    "girlfriends-films": "Girlfriends Films",
+    "sweetheart-video": "Sweetheart Video", "pure-taboo": "Pure Taboo",
+    "mommy-blows-best": "Mommy Blows Best", "property-sex": "Property Sex",
+    "freeuse": "Freeuse", "family-strokes": "Family Strokes",
+    "shoplyfter": "Shoplyfter", "spyfam": "SpyFam",
+    "dad-crush": "Dad Crush", "sister-swap": "Sister Swap",
+    "daughter-swap": "Daughter Swap", "mom-swap": "Mom Swap",
+    "cum4k": "Cum4K", "public-agent": "Public Agent",
+    "public-pickups": "Public Pickups", "tube8": "Tube8",
+    "kink": "Kink", "wicked": "Wicked", "newsensations": "New Sensations",
+    "new-sensations": "New Sensations", "girlsway": "Girlsway",
+    "girls-way": "Girlsway", "sweet-sinner": "Sweet Sinner",
+    "mile-high": "Mile High", "zero-tolerance": "Zero Tolerance",
+    "3rd-degree": "3rd Degree", "doghouse-digital": "Doghouse Digital",
+    "devils-film": "Devil's Film", "penthouse": "Penthouse",
+    "hustler": "Hustler", "playboy": "Playboy", "score": "Score",
+    "ftv-girls": "FTV Girls", "atk": "ATK", "joymii": "Joymii",
+    "eroticax": "EroticaX", "wow-girls": "WowGirls",
+}
+
+
+def parse_slug(slug):
+    """Slug fallback when the NB page cannot be fetched. Studio ONLY if in
+    KNOWN_STUDIOS (never guess); remaining tokens: 2 = one model, even
+    count = model pairs, odd >2 = first pair model + rest = title.
+    Title is '' when unknown — never the slug rest (live bug)."""
+    slug = slugify(slug or "")
+    if not slug:
+        return "", [], ""
+    for st in sorted(KNOWN_STUDIOS, key=len, reverse=True):
+        if slug == st or slug.startswith(st + "-"):
+            rest = slug[len(st):].strip("-")
+            toks = [t for t in rest.split("-") if t]
+            tc = lambda ts: " ".join(t.capitalize() for t in ts)
+            if len(toks) == 2:
+                return KNOWN_STUDIOS[st], [tc(toks)], ""
+            if len(toks) >= 4 and len(toks) % 2 == 0:
+                return KNOWN_STUDIOS[st], [tc(toks[i:i+2]) for i in range(0, len(toks), 2)], ""
+            if len(toks) > 2:
+                return KNOWN_STUDIOS[st], [tc(toks[:2])], tc(toks[2:])
+            if len(toks) == 1:
+                return KNOWN_STUDIOS[st], [tc(toks)], ""
+            return KNOWN_STUDIOS[st], [], ""
+    return "", [], ""
+
+
+def nb_title_candidates(html):
+    out = []
+    for pat in (r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)',
+                r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:title["\']',
+                r"<title[^>]*>([^<]+)</title>",
+                r"<h1[^>]*>(.*?)</h1>"):
+        m = re.search(pat, html, re.I | re.S)
+        if m:
+            t = unescape(re.sub(r"<[^>]+>", " ", m.group(1))).strip()
+            t = re.sub(r"\s+", " ", t)
+            if t and t not in out:
+                out.append(t)
+    return out
+
+
+def nb_image(html, base_url):
+    """og:image -> twitter:image -> JSON-LD image -> first large article
+    img. Reverse engines must run if ANY image URL exists."""
+    pats = (r'<meta[^>]+property=["\']og:image(?::url)?["\'][^>]+content=["\']([^"\']+)',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image(?::url)?["\']',
+            r'<meta[^>]+name=["\']twitter:image["\'][^>]+content=["\']([^"\']+)',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']twitter:image["\']',
+            r'"image"\s*:\s*"(https?://[^"]+\.(?:jpe?g|webp|png)[^"]*)"',
+            r'"image"\s*:\s*\[\s*"(https?://[^"]+)"')
+    for pat in pats:
+        m = re.search(pat, html, re.I)
+        if m:
+            return urljoin(base_url, unescape(m.group(1)).replace("\\/", "/"))
+    # first large img in article: wp-content/uploads, not logo/avatar,
+    # prefer explicit big width or -WIDTHxHEIGHT filename
+    best, best_score = "", -1
+    for m in re.finditer(r'<img[^>]+>', html, re.I):
+        tag = m.group(0)
+        src = re.search(r'(?:data-src|data-lazy-src|src)=["\']([^"\']+)["\']', tag, re.I)
+        if not src:
+            continue
+        u = urljoin(base_url, unescape(src.group(1)))
+        low = u.lower()
+        if any(k in low for k in ("logo", "avatar", "icon", "favicon", "banner", "sprite")):
+            continue
+        if not re.search(r"\.(jpe?g|webp|png)(\?|$)", low):
+            continue
+        score = 0
+        wm = re.search(r'width=["\']?(\d+)', tag, re.I)
+        if wm:
+            score += int(wm.group(1))
+        dm = re.search(r"-(\d{3,4})x(\d{3,4})\.", low)
+        if dm:
+            score += int(dm.group(1))
+        if "wp-content/uploads" in low:
+            score += 500
+        if score > best_score:
+            best, best_score = u, score
+    return best
+
+
+def nb_url_variants(url):
+    """Original + .st/.me + www/non-www variants of a NaughtyBlog URL."""
+    from urllib.parse import urlparse, urlunparse
+    p = urlparse(str(url).strip())
+    host = p.netloc.lower()
+    base = re.sub(r"^www\.", "", host)
+    hosts = []
+    for h in (host, base, "www." + base):
+        if h not in hosts:
+            hosts.append(h)
+    for dom in ("naughtyblog.st", "naughtyblog.me"):
+        for h in (dom, "www." + dom):
+            if h not in hosts:
+                hosts.append(h)
+    return [urlunparse((p.scheme or "https", h, p.path, "", "", ""))
+            for h in hosts]
+
+
+def fetch_naughtyblog(url, slug="", session=None):
+    """Try every NB domain variant; parse studio/stars/title + image.
+    Returns (film, image_url, diag_lines). Slug fallback fills gaps;
+    title NEVER falls back to slug rest text."""
+    from urllib.parse import urlparse
+    if not slug:
+        slug = [x for x in urlparse(str(url)).path.split("/") if x]
+        slug = slug[-1] if slug else ""
+    s_studio, s_stars, s_title = parse_slug(slug)
+    film = {"studio": s_studio, "stars": s_stars, "title": s_title}
+    image_url, lines = "", []
+    for variant in nb_url_variants(url):
+        r = fetch2(variant, session, referer="https://www.google.com/")
+        host = urlparse(variant).netloc
+        if r["status"] != 200:
+            lines.append(f"ناتی‌بلاگ {host} → {r['status'] or r['err']}")
+            continue
+        html = r["text"]
+        parsed = ("", [], "")
+        for cand in nb_title_candidates(html):
+            parsed = parse_film_title(cand)
+            if parsed[0] or parsed[1]:
+                break
+        if parsed[0]:
+            film["studio"] = parsed[0]
+        if parsed[1]:
+            film["stars"] = parsed[1]
+        if parsed[2] and parsed[2].lower() not in (
+                " ".join(film["stars"]).lower(),):
+            film["title"] = parsed[2]
+        image_url = nb_image(html, r["final"])
+        lines.append(f"ناتی‌بلاگ {host} → 200 ({_page_note(r)})، "
+                     f"عکس: {'دارد' if image_url else 'ندارد'}")
+        if image_url and (film["studio"] or film["stars"]):
+            break
+    if not film["title"] and s_title:
+        film["title"] = s_title
+    return film, image_url, lines
+
 
 
 REVERSE_ENGINES = [
@@ -458,7 +680,7 @@ def _result_links(html, film):
         gallery = any(host == h or host.endswith("." + h) for h in GALLERY_HOSTS)
         album_like = (any(n and _flat(n) in flat for n in needles)
                       or sum(1 for w in title_words if w in flat) >= 2)
-        if (gallery or album_like) and u not in links:
+        if (gallery or album_like) and not is_listing_url(u) and u not in links:
             links.append(u)
     # gallery hosts first
     links.sort(key=lambda u: 0 if any(
@@ -467,13 +689,15 @@ def _result_links(html, film):
     return links
 
 
-def search_reverse(name, tag, url_tpl, referer, film, image_url, session=None):
+def search_reverse(name, tag, url_tpl, referer, film, image_url, session=None,
+                   image_note=""):
     """Reverse-search the NaughtyBlog photo on one engine. Honest
     found/blocked(captcha)/notfound/error reporting - engines often
     block datacenter IPs and we say so instead of faking."""
     from urllib.parse import quote
     if not image_url:
-        return ("notfound", "", [], "عکس ناتی‌بلاگ (og:image) پیدا نشد")
+        return ("notfound", "", [],
+                "عکس ناتی‌بلاگ پیدا نشد" + (f" ({image_note})" if image_note else ""))
     detail = [f"عکس منبع: {_short(image_url)}"]
     url = url_tpl.format(q=quote(image_url, safe=""))
     r = fetch2(url, session, referer=referer)
@@ -502,13 +726,14 @@ def search_lens(film, image_url, session=None):
     return search_reverse(name, tag, tpl, ref, film, image_url, session)
 
 
-def search_all(film, session=None, image_url=""):
+def search_all(film, session=None, image_url="", image_note=""):
     q_model = quote_plus(film["stars"][0]) if film["stars"] else quote_plus(film["title"])
     q_full = quote_plus((film["studio"] + " " + " ".join(film["stars"]) + " " + film["title"]).strip())
     results = {}
     results["sweet-pornstars.com"] = search_sweet(film, session)
     for name, tag, tpl, ref in REVERSE_ENGINES:
-        results[name] = search_reverse(name, tag, tpl, ref, film, image_url, session)
+        results[name] = search_reverse(name, tag, tpl, ref, film, image_url,
+                                       session, image_note=image_note)
     results["auntmia.com"] = search_generic("auntmia.com", [
         f"https://www.auntmia.com/search/?q={q_model}",
         f"https://www.auntmia.com/?q={q_full}",
@@ -532,10 +757,12 @@ def search_all(film, session=None, image_url=""):
     return results
 
 
-def diag_text(results):
+def diag_text(results, nb_lines=None):
     icon = {"found": "✅", "notfound": "➖", "blocked": "⛔", "error": "⚠️"}
     label = {"found": "پیدا شد", "notfound": "پیدا نشد", "blocked": "مسدود", "error": "خطا"}
     lines = [f"🔧 موتور fetch: {ENGINE}"]
+    for l in (nb_lines or []):
+        lines.append(f"   • {l}")
     for site in SITES:
         if site not in results:
             continue
@@ -593,7 +820,7 @@ def compose_cover(img, studio, title, watermark=None):
     d.rectangle([0, COVER_H - 128, COVER_W, COVER_H - 122], fill=(255, 60, 80, 255))
     if studio:
         d.text((32, COVER_H - 112), studio.upper()[:42], font=_font(36), fill=(255, 210, 60))
-    if title:
+    if title and title.strip().lower() != studio.strip().lower():
         size = 44
         while size > 24 and d.textlength(title, font=_font(size)) > COVER_W - 64:
             size -= 4
@@ -673,24 +900,24 @@ def run_cover_maker(payload):
     watch = payload.get("watch") == "1"
     session = make_session()
     try:
-        # 1) Film info: NaughtyBlog page title, slug fallback from Worker.
-        studio = payload.get("studio") or ""
-        stars, title = [], ""
-        status, html, _ = fetch(payload["url"], session)
-        image_url = og_image(html) if status == 200 else ""
-        if status == 200:
-            st2, stars, title = parse_film_title(page_title(html))
-            studio = st2 or studio
-        if not title:
-            title = (payload.get("rest") or "").replace("-", " ").title()
-        film = {"studio": studio, "stars": stars, "title": title}
-        print(f"film: {film} (naughtyblog HTTP {status})")
+        # 1) Film info: every NaughtyBlog domain variant, title from
+        # og:title/<title>/h1, image og/twitter/JSON-LD/article img;
+        # known-studio slug fallback. Title never = slug rest.
+        film, image_url, nb_lines = fetch_naughtyblog(
+            payload["url"], payload.get("slug") or "", session)
+        if not film["studio"] and payload.get("studio"):
+            film["studio"] = payload["studio"]
+        studio, stars, title = film["studio"], film["stars"], film["title"]
+        print(f"film: {film} image={bool(image_url)}")
+        for l in nb_lines:
+            print(l)
         report_worker(payload, {"kind": "cover_meta", "job_id": job_id,
                                 "studio": studio, "title": title, "stars": stars})
 
         # 2) Search the four gallery sites.
-        results = search_all(film, session, image_url)
-        diag = diag_text(results)
+        image_note = "; ".join(nb_lines) if not image_url else ""
+        results = search_all(film, session, image_url, image_note=image_note)
+        diag = diag_text(results, nb_lines)
         print(diag)
         source, picks = pick_photos(results)
 

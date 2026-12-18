@@ -126,8 +126,8 @@ def test_diag_detail():
     assert "موتور fetch" in d and "• مستقیم /x/ → 404" in d, d
     # strict album, hashed CDN imgs filtered out -> raw fallback
     html = ("<title>Lika Lovelle OnlyTarts Santas Little Slut</title>"
-            '<img src="https://a.cdn/h1.jpg"><img src="https://b.cdn/h2.jpg">'
-            '<img src="https://c.cdn/h3.jpg">')
+            '<img src="https://a.cdn/alb/h1.jpg"><img src="https://a.cdn/alb/h2.jpg">'
+            '<img src="https://a.cdn/alb/h3.jpg">')
     st, url, imgs, note = search_sweet(film, _Session({ALBUM_URL: (200, html)}))
     assert st == "found" and len(imgs) == 3, (st, imgs, note)
     # srcset extraction
@@ -207,6 +207,103 @@ def test_caption_and_chunks():
     assert chunk_text("y"*9000)[0].__len__() < MESSAGE_LIMIT
 
 
+
+def test_principled_fix():
+    from cover_maker import (parse_slug, fetch_naughtyblog, nb_image,
+                             is_listing_url, try_album, search_generic,
+                             fetch2, pick_photos)
+    # 1) exact live slug: only-tarts was missing -> studio '—', title=slug
+    assert parse_slug("only-tarts-lika-lovelle") == ("Only Tarts", ["Lika Lovelle"], "")
+    assert parse_slug("fake-college-katy-rose-daruma-rai") == (
+        "Fake College", ["Katy Rose", "Daruma Rai"], "")
+    assert parse_slug("unknownstudio-jane-doe") == ("", [], "")  # never guess
+    # NB page variants: .st fails, .me works; h1 title; twitter:image
+    nb_html = ("<html><head><title>NaughtyBlog</title>"
+               '<meta name="twitter:image" content="https://nb.me/up/lika.jpg">'
+               "</head><body><h1>Only Tarts with Lika Lovelle in "
+               "Santa's Little Slut</h1></body></html>")
+    sess = _Session({"https://www.naughtyblog.me/only-tarts-lika-lovelle/": (200, nb_html)})
+    film, img, lines = fetch_naughtyblog(
+        "https://www.naughtyblog.st/only-tarts-lika-lovelle/",
+        "only-tarts-lika-lovelle", sess)
+    assert film == {"studio": "Only Tarts", "stars": ["Lika Lovelle"],
+                    "title": "Santa's Little Slut"}, film
+    assert img == "https://nb.me/up/lika.jpg" and any(".me → 200" in l for l in lines)
+    # NB totally unreachable: slug fallback, title '' (never slug rest),
+    # diag lines carry fetch status for reverse-engine note
+    film, img, lines = fetch_naughtyblog(
+        "https://www.naughtyblog.st/only-tarts-lika-lovelle/",
+        "only-tarts-lika-lovelle", _Session({}))
+    assert film["studio"] == "Only Tarts" and film["title"] == "" and img == ""
+    assert len(lines) >= 4 and all("404" in l for l in lines)
+    # image fallbacks: JSON-LD, then largest article img
+    assert nb_image('<script type="application/ld+json">{"image":"https://x/a.jpg"}</script>',
+                    "https://nb/") == "https://x/a.jpg"
+    assert nb_image('<img src="/logo.png"><img src="/wp-content/uploads/s-300x200.jpg">'
+                    '<img src="/wp-content/uploads/big-1200x800.jpg">',
+                    "https://nb/") == "https://nb/wp-content/uploads/big-1200x800.jpg"
+    # 2) exact live bug: babesandgirls SEARCH page accepted as album
+    film = {"studio": "Only Tarts", "stars": ["Lika Lovelle"],
+            "title": "Santa's Little Slut"}
+    assert is_listing_url("https://www.babesandgirls.com/search/only-tarts-lika-lovelle")
+    assert is_listing_url("https://www.pornpics.com/?q=lika")
+    assert is_listing_url("https://x.com/models/lika-lovelle/")
+    assert not is_listing_url(ALBUM_URL)
+    search_html = ("<title>Only tarts lika lovelle pictures</title>" +
+                   "".join(f'<img src="https://ads{i}.x/girl{i}.jpg">' for i in range(10)))
+    st, imgs, note = try_album(
+        "https://www.babesandgirls.com/search/only-tarts-lika-lovelle",
+        _Session({"https://www.babesandgirls.com/search/only-tarts-lika-lovelle":
+                  (200, search_html)}), film)
+    assert imgs == [] and "آلبوم نیست" in note
+    # search results: only real gallery links followed, search page skipped
+    gal = "https://www.babesandgirls.com/lika-lovelle-only-tarts-santas-little-slut/"
+    gal_html = ("<title>Lika Lovelle Only Tarts Santas Little Slut</title>"
+                '<img src="https://cdn.b/lika-lovelle-1.jpg">'
+                '<img src="https://cdn.b/lika-lovelle-2.jpg">')
+    sess = _Session({
+        "https://www.babesandgirls.com/search?q=Lika+Lovelle": (200,
+            '<a href="/search/only-tarts-lika-lovelle">s</a>'
+            f'<a href="{gal}">g</a>'),
+        gal: (200, gal_html)})
+    st, url, imgs, note = search_generic(
+        "babesandgirls.com",
+        ["https://www.babesandgirls.com/search?q=Lika+Lovelle"], film, sess)
+    assert st == "found" and url == gal and len(imgs) == 2, (st, url, note)
+    # 4) unverified album (strict page, scattered ad-like photos) -> no cover
+    bad_html = ("<title>Lika Lovelle Only Tarts Santas Little Slut</title>"
+                '<img src="https://a.x/1.jpg"><img src="https://b.y/2.jpg">'
+                '<img src="https://c.z/3.jpg"><img src="https://d.w/4.jpg">')
+    st, imgs, note = try_album(ALBUM_URL, _Session({ALBUM_URL: (200, bad_html)}), film)
+    assert imgs == [] and "تأیید نشد" in note, (imgs, note)
+    assert pick_photos({"sweet-pornstars.com": ("found", ALBUM_URL, imgs, "")})[1] == []
+    # same-directory CDN cluster on strict album = verified
+    ok_html = ("<title>Lika Lovelle Only Tarts</title>"
+               '<img src="https://cdn.s/alb9/h1.jpg">'
+               '<img src="https://cdn.s/alb9/h2.jpg">'
+               '<img src="https://cdn.s/alb9/h3.jpg">')
+    st, imgs, note = try_album(ALBUM_URL, _Session({ALBUM_URL: (200, ok_html)}), film)
+    assert len(imgs) == 3, (imgs, note)
+    # 3) curl(92) HTTP/2 reset -> HTTP/1.1 retry; full error if it still fails
+    class Flaky:
+        def __init__(self): self.calls = []
+        def get(self, url, headers=None, timeout=None, allow_redirects=True,
+                http_version=None):
+            self.calls.append(http_version)
+            if http_version != "v1":
+                raise Exception("Failed to perform, curl: (92) HTTP/2 stream "
+                                "5 reset by server (error 0x1 PROTOCOL_ERROR)")
+            return _Resp(200, "<title>ok</title>", url)
+    flaky = Flaky()
+    r = fetch2("https://www.pornpics.com/?q=x", flaky)
+    assert r["status"] == 200 and flaky.calls == [None, "v1"], flaky.calls
+    class Dead:
+        def get(self, url, headers=None, timeout=None, allow_redirects=True,
+                http_version=None):
+            raise Exception("Failed to perform, curl: (92) HTTP/2 stream reset")
+    r = fetch2("https://sweet-pornstars.com/x/", Dead())
+    assert r["status"] == 0 and "curl: (92)" in r["err"], r
+
 if __name__ == "__main__":
-    test_parse(); test_extract(); test_compose(); test_pick_and_diag(); test_strict_and_parse2(); test_sweet_lika(); test_diag_detail(); test_lens(); test_reverse_engines(); test_caption_and_chunks()
+    test_parse(); test_extract(); test_compose(); test_pick_and_diag(); test_strict_and_parse2(); test_sweet_lika(); test_diag_detail(); test_lens(); test_reverse_engines(); test_caption_and_chunks(); test_principled_fix()
     print("cover_maker tests OK")

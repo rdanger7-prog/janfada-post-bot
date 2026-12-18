@@ -750,6 +750,7 @@ test('cover: parseNaughtySlug fake-college example', () => {
   assert.equal(p.rest, 'katy-rose-daruma-rai');
   const p2 = parseNaughtySlug('https://naughtyblog.me/onlytarts-lika-lovelle-santas-little-slut/');
   assert.equal(p2.studio, 'Onlytarts');
+  assert.equal(parseNaughtySlug('https://www.naughtyblog.st/only-tarts-lika-lovelle/').studio, 'Only Tarts');
   assert.equal(parseNaughtySlug('https://example.com/fake-college-x/'), null);
   assert.equal(parseNaughtySlug('not a url'), null);
 });
