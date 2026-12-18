@@ -4,6 +4,8 @@ import {
   buildCaption, parseDate, slashDate, channelButtons, escapeHtml, isHttpsUrl,
   captionVisibleLength, CAPTION_LIMIT, coverOptionsKeyboard, watermarkKeyboard,
   newReleaseKeyboard, panelKeyboard, handleUpdate, ALLOWED_UPDATES, channelIdMessage,
+  snapshotFromMessage, parsePostLink, parseTargetChannel, restorePayload,
+  runBackfillBatch, runRestoreBatch,
 } from '../worker.js';
 
 const base = {
@@ -71,7 +73,7 @@ test('caption: all fields skipped -> clean minimal caption', () => {
   const c = buildCaption({
     studio: '', series: '', title: '', date: '', stars: [], note: '', newRelease: false,
   });
-  assert.equal(c, '😈 جانفدا | Janfada');
+  assert.equal(c, '😈 جانفدا | Janfada\n\n🆔 @Janfadaxxx');
   const c2 = buildCaption({ studio: '', series: '', title: 'T', date: '', stars: [], note: '', newRelease: true });
   assert.match(c2, /🔥 New Release \| فیلم جدید/);
   assert.match(c2, /🎬 Title \| عنوان/);
@@ -169,6 +171,10 @@ function mockEnv() {
       get: async (k) => store.get(k) ?? null,
       put: async (k, v) => store.set(k, v),
       delete: async (k) => store.delete(k),
+      list: async ({ prefix }) => ({
+        keys: [...store.keys()].filter((k) => k.startsWith(prefix)).map((name) => ({ name })),
+        list_complete: true,
+      }),
     },
     _store: store,
   };
@@ -357,7 +363,7 @@ test('flow: non-admin rejected; dispatch failure diagnostic + retry state', asyn
 });
 
 test('allowed_updates includes channel id capture updates', () => {
-  assert.deepEqual(ALLOWED_UPDATES, ['message', 'callback_query', 'my_chat_member', 'channel_post']);
+  assert.deepEqual(ALLOWED_UPDATES, ['message', 'callback_query', 'my_chat_member', 'channel_post', 'edited_channel_post']);
 });
 
 test('channel id capture: admin promotion DMs admin once, deduped', async () => {
@@ -450,4 +456,135 @@ test('publish with no photo anywhere: auto-recover re-dispatch once, no dead end
     await handleUpdate(cb('publish'), env, ORIGIN);
     assert.equal(calls.filter((c) => c.url.includes('/dispatches')).length, n);
   } finally { restore(); }
+});
+
+// ---- channel backup / restore (Carter 2026-12-18) ----
+test('backup: snapshot keeps caption/entities/spoiler/url buttons only', () => {
+  const snap = snapshotFromMessage({
+    message_id: 55, date: 123, caption: '🎬 Title', has_media_spoiler: true,
+    caption_entities: [{ type: 'bold', offset: 3, length: 5 }],
+    photo: [{ file_id: 'small' }, { file_id: 'BIG' }],
+    reply_markup: { inline_keyboard: [
+      [{ text: '⬇️ فایل', url: 'https://t.me/Janfadaxxxbot?start=f1', style: 'primary' }],
+      [{ text: 'callback', callback_data: 'x' }],
+    ] },
+  }, 10);
+  assert.equal(snap.id, 10);
+  assert.deepEqual(snap.media, { type: 'photo', fileId: 'BIG' });
+  assert.equal(snap.spoiler, true);
+  assert.equal(snap.buttons.length, 1);
+  assert.equal(snap.buttons[0][0].style, 'primary');
+  assert.equal(snapshotFromMessage({ message_id: 1, poll: {} }, 1), null);
+});
+
+test('backup: parse post links and target channels', () => {
+  assert.deepEqual(parsePostLink('https://t.me/c/5947719477/10'), { chatId: '-1005947719477', msgId: 10 });
+  assert.deepEqual(parsePostLink('120'), { msgId: 120 });
+  assert.equal(parseTargetChannel('-1006000755352'), '-1006000755352');
+  assert.equal(parseTargetChannel('https://t.me/JanfadaNew'), '@JanfadaNew');
+  assert.equal(parseTargetChannel('https://t.me/c/6000755352/4'), '-1006000755352');
+  assert.equal(parseTargetChannel('https://t.me/+BkDGiZwrHXZkZDE8'), null);
+});
+
+test('backup: restore payload order fields, spoiler, custom_emoji stripped', () => {
+  const { method, payload } = restorePayload({
+    id: 3, caption: 'hi', spoiler: true, media: { type: 'photo', fileId: 'F' },
+    captionEntities: [
+      { type: 'custom_emoji', offset: 0, length: 2, custom_emoji_id: '9' },
+      { type: 'bold', offset: 0, length: 2 },
+    ],
+    buttons: [[{ text: '⬇️', url: 'https://e.com', style: 'primary' }]],
+  }, '-100999');
+  assert.equal(method, 'sendPhoto');
+  assert.equal(payload.photo, 'F');
+  assert.equal(payload.has_spoiler, true);
+  assert.equal(payload.disable_notification, true);
+  assert.deepEqual(payload.caption_entities, [{ type: 'bold', offset: 0, length: 2 }]);
+  assert.equal(payload.reply_markup.inline_keyboard[0][0].url, 'https://e.com');
+});
+
+test('backup: channel_post from main captured, other channels ignored', async () => {
+  const env = mockEnv(); env.BK_SLEEP_MS = 0;
+  const calls = []; const restore = mockFetch(calls);
+  try {
+    await handleUpdate({ channel_post: {
+      chat: { id: -1005947719477, type: 'channel' }, message_id: 7,
+      caption: 'film', photo: [{ file_id: 'P7' }],
+    } }, env, ORIGIN);
+    assert.ok(env._store.get('bk:post:7'));
+    assert.deepEqual(JSON.parse(env._store.get('bk:index')), [7]);
+    await handleUpdate({ channel_post: {
+      chat: { id: -1006000755352, type: 'channel' }, message_id: 8, text: 'zapas',
+    } }, env, ORIGIN);
+    assert.equal(env._store.get('bk:post:8'), undefined);
+  } finally { restore(); }
+});
+
+test('backup: backfill batch probes, skips misses/known, deletes probes, completes', async () => {
+  const env = mockEnv(); env.BK_SLEEP_MS = 0;
+  env._store.set('bk:index', JSON.stringify([2]));
+  env._store.set('bk:post:2', JSON.stringify({ id: 2, text: 'old' }));
+  env._store.set('bk:job', JSON.stringify({
+    status: 'running', nonce: 'n', chatId: CHAT, nextId: 1, endId: 4,
+    found: 0, missed: 0, consecutiveMiss: 0, progressMsgId: 0,
+  }));
+  const calls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const body = JSON.parse(init.body || '{}');
+    calls.push({ url: String(url), body });
+    if (String(url).endsWith('/forwardMessage')) {
+      if (body.message_id === 3) {
+        return { status: 400, json: async () => ({ ok: false, error_code: 400, description: 'Bad Request: message to forward not found' }) };
+      }
+      return { status: 200, json: async () => ({ ok: true, result: {
+        message_id: 900 + body.message_id, forward_date: 100,
+        caption: `post ${body.message_id}`, photo: [{ file_id: `P${body.message_id}` }],
+      } }) };
+    }
+    return { status: 200, json: async () => ({ ok: true, result: { message_id: 1 } }) };
+  };
+  try {
+    const job = await runBackfillBatch(env);
+    assert.equal(job.status, 'done');
+    assert.equal(job.found, 2); // ids 1 and 4 (2 known, 3 missing)
+    assert.equal(job.missed, 1);
+    assert.deepEqual(JSON.parse(env._store.get('bk:index')), [1, 2, 4]);
+    assert.equal(calls.filter((c) => c.url.endsWith('/deleteMessage')).length, 2);
+    assert.ok(!calls.some((c) => c.url.endsWith('/forwardMessage') && c.body.message_id === 2));
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('backup: restore replays in order, checkpoints, rerun dedupes via rs:done', async () => {
+  const env = mockEnv(); env.BK_SLEEP_MS = 0;
+  for (const id of [1, 2, 4]) {
+    env._store.set(`bk:post:${id}`, JSON.stringify({
+      id, caption: `p${id}`, captionEntities: [], buttons: [],
+      media: { type: 'photo', fileId: `P${id}` }, spoiler: false,
+    }));
+  }
+  env._store.set('bk:index', JSON.stringify([1, 2, 4]));
+  env._store.set('rs:job', JSON.stringify({
+    status: 'running', nonce: 'n', chatId: CHAT, target: '-100999',
+    ids: [1, 2, 4], nextIdx: 0, done: 0, failed: [], restoredUpTo: 0, progressMsgId: 0,
+  }));
+  const calls = []; const restore = mockFetch(calls);
+  try {
+    const job = await runRestoreBatch(env);
+    assert.equal(job.status, 'done');
+    assert.equal(job.done, 3);
+    const photos = calls.filter((c) => c.url.endsWith('/sendPhoto')).map((c) => c.body.photo);
+    assert.deepEqual(photos, ['P1', 'P2', 'P4']); // original order
+    const rec = JSON.parse(env._store.get('rs:done:-100999'));
+    assert.equal(rec.upTo, 4);
+    assert.equal(rec.done, 3);
+  } finally { restore(); }
+});
+
+test('caption: ends with channel id line, never duplicated', () => {
+  assert.ok(buildCaption(base).endsWith('🆔 @Janfadaxxx'));
+  const withId = buildCaption({ ...base, note: 'کانال زاپاس @Janfadaxxx' });
+  assert.equal(withId.split('@Janfadaxxx').length - 1, 1);
+  assert.ok(buildCaption({ studio: '', series: '', title: '', date: '', stars: [], note: '', newRelease: false })
+    .endsWith('🆔 @Janfadaxxx'));
 });

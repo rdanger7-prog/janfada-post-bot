@@ -85,7 +85,9 @@ export function buildCaption(data) {
   }
   const tags = [data.studio, data.series, ...stars].map(hashtag).filter(Boolean);
   if (tags.length) blocks.push(tags.join(' '));
-  return blocks.length ? blocks.join('\n\n') : '😈 جانفدا | Janfada';
+  const caption = blocks.length ? blocks.join('\n\n') : '😈 جانفدا | Janfada';
+  // Carter 2026-12-18: every caption ends with the backup channel id line.
+  return caption.includes('@Janfadaxxx') ? caption : `${caption}\n\n🆔 @Janfadaxxx`;
 }
 
 export function captionVisibleLength(caption) {
@@ -118,6 +120,7 @@ export function panelKeyboard() {
   return {
     inline_keyboard: [
       [btn('➕ ساخت پست جدید', 'new', 'primary')],
+      [btn('💾 بکاپ کانال', 'bk_menu', 'success'), btn('♻️ بازیابی کانال', 'rs_menu', 'primary')],
       [btn('ℹ️ راهنما', 'help')],
     ],
   };
@@ -180,7 +183,12 @@ async function tg(env, method, payload) {
     body: JSON.stringify(payload),
   });
   const j = await r.json().catch(() => ({}));
-  if (!j.ok) throw new Error(`Telegram ${method}: ${j.description || r.status}`);
+  if (!j.ok) {
+    const e = new Error(`Telegram ${method}: ${j.description || r.status}`);
+    e.code = j.error_code || r.status;
+    e.retryAfter = j.parameters?.retry_after || 0;
+    throw e;
+  }
   return j.result;
 }
 
@@ -287,7 +295,9 @@ const HELP =
   '🖼 کاور ← 🙈 سانسور اسپویلری (اختیاری) ← 😈 جای واترمارک ← 🔥 فیلم جدید؟ ← 🏢 شرکت ← 📂 زیرمجموعه ← 🎬 عنوان ← 📅 تاریخ ← ⭐ بازیگرها ← 🎞 تک‌کیفیت/چندکیفیت ← 🔗 لینک‌ها (فایل تلگرام + مستقیم) ← 📌 پی‌نوشت\n\n' +
   '⏭ هر مرحله دکمه «رد کن» داره؛ کاور رو رد کنی پست متنی می‌شه.\n' +
   '👀 آخرش پیش‌نمایش پست رو می‌بینی و با دکمه 📢 انتشار، مستقیم توی کانال منتشر می‌شه.\n' +
-  '❌ هر لحظه با دکمه لغو می‌تونی ساخت پست رو متوقف کنی.';
+  '❌ هر لحظه با دکمه لغو می‌تونی ساخت پست رو متوقف کنی.\n\n' +
+  '💾 «بکاپ کانال»: پست‌های کانال اصلی ذخیره می‌شن (جدیدها خودکار، قبلی‌ها با اسکن).\n' +
+  '♻️ «بازیابی کانال»: اگه کانال اصلی مسدود شد، همه پست‌ها به همون ترتیب میرن توی کانال جدید.';
 
 async function showPanel(env, chatId) {
   await send(env, chatId, '😈 <b>ربات پست‌ساز جانفدا</b>\n\nبرای ساخت پست جدید دکمه زیر رو بزن 👇', panelKeyboard());
@@ -433,13 +443,686 @@ export function captionFromMessage(message) {
   return out + escapeHtml(text.slice(pos));
 }
 
-async function handleCallback(env, origin, cq) {
+// ================================================================ backup
+// Channel backup / restore (Carter 2026-12-18): if the main channel is ever
+// blocked, every post must be replayable IN ORDER into a new channel.
+//   Capture : channel_post / edited_channel_post from CHANNEL_ID -> KV
+//             snapshot `bk:post:<id>` + `bk:index` (sorted id list).
+//   Backfill: probe old message_ids by forwarding to the admin chat,
+//             snapshot, delete the probe. Batched + self-chaining Worker
+//             invocations (free-tier subrequest limits), resumable.
+//   Restore : replay snapshots ascending into a target channel, batched,
+//             pause/resume, per-target checkpoint `rs:done:<target>` so a
+//             rerun never duplicates already-restored posts.
+// Honest limits: views/reactions/comments do NOT transfer (Bot API cannot
+// read or set them). URL buttons (bot links, direct links) keep working;
+// media file_ids stay valid. Albums restore as separate posts in order.
+
+export const BK_BATCH = 10;        // probes per Worker invocation
+export const RS_BATCH = 6;         // restored posts per invocation
+export const BK_AUTO_MISS = 30;    // auto-scan stops after this many misses
+const BK_MAX_ID = 20000;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const bkSleepMs = (env) => Number(env.BK_SLEEP_MS ?? 350);
+const mainChatId = (env) => String(env.CHANNEL_ID || '');
+
+export function sanitizeButtons(markup) {
+  const rows = markup?.inline_keyboard || [];
+  const out = [];
+  for (const row of rows) {
+    const clean = (row || [])
+      .filter((b) => b && b.text && typeof b.url === 'string' && /^https?:\/\//.test(b.url))
+      .map((b) => ({ text: b.text, url: b.url, ...(b.style ? { style: b.style } : {}) }));
+    if (clean.length) out.push(clean);
+  }
+  return out;
+}
+
+const MEDIA_FIELDS = [
+  ['photo', (m) => m.photo?.at(-1)?.file_id],
+  ['animation', (m) => m.animation?.file_id],
+  ['video', (m) => m.video?.file_id],
+  ['document', (m) => m.document?.file_id],
+  ['audio', (m) => m.audio?.file_id],
+  ['voice', (m) => m.voice?.file_id],
+  ['video_note', (m) => m.video_note?.file_id],
+  ['sticker', (m) => m.sticker?.file_id],
+];
+
+export function snapshotFromMessage(msg, sourceId) {
+  if (!msg) return null;
+  let media = null;
+  for (const [type, pick] of MEDIA_FIELDS) {
+    const fileId = pick(msg);
+    if (fileId) { media = { type, fileId }; break; }
+  }
+  const text = msg.text || '';
+  const caption = msg.caption || '';
+  if (!media && !text && !caption) return null; // poll/service/etc: unsupported
+  return {
+    v: 1,
+    id: Number(sourceId ?? msg.message_id),
+    date: msg.forward_date || msg.date || 0,
+    text,
+    entities: msg.entities || [],
+    caption,
+    captionEntities: msg.caption_entities || [],
+    media,
+    spoiler: !!msg.has_media_spoiler,
+    buttons: sanitizeButtons(msg.reply_markup),
+    mediaGroupId: msg.media_group_id || '',
+  };
+}
+
+export function parsePostLink(input) {
+  const s = String(input || '').trim();
+  let m = s.match(/t\.me\/c\/(\d+)\/(\d+)/i);
+  if (m) return { chatId: `-100${m[1]}`, msgId: Number(m[2]) };
+  m = s.match(/t\.me\/([A-Za-z0-9_]+)\/(\d+)/i);
+  if (m) return { username: `@${m[1]}`, msgId: Number(m[2]) };
+  if (/^\d+$/.test(s)) return { msgId: Number(s) };
+  return null;
+}
+
+export function parseTargetChannel(input) {
+  const s = String(input || '').trim();
+  let m = s.match(/t\.me\/c\/(\d+)(?:\/\d+)?/i);
+  if (m) return `-100${m[1]}`;
+  m = s.match(/t\.me\/([A-Za-z0-9_]+)\/?$/i);
+  if (m) return `@${m[1]}`;
+  if (/^-100\d+$/.test(s)) return s;
+  if (/^@[A-Za-z0-9_]+$/.test(s)) return s;
+  return null; // invite links (t.me/+...) cannot be resolved by a bot
+}
+
+const cleanEntities = (ents) => (ents || [])
+  .filter((e) => e && e.type !== 'custom_emoji')
+  .map((e) => ({
+    type: e.type, offset: e.offset, length: e.length,
+    ...(e.url ? { url: e.url } : {}),
+    ...(e.language ? { language: e.language } : {}),
+  }));
+
+export function restorePayload(snap, target) {
+  const markup = snap.buttons?.length ? { inline_keyboard: snap.buttons } : undefined;
+  const base = { chat_id: target, disable_notification: true, ...(markup ? { reply_markup: markup } : {}) };
+  if (!snap.media) {
+    return {
+      method: 'sendMessage',
+      payload: { ...base, text: snap.text || snap.caption, entities: cleanEntities(snap.entities.length ? snap.entities : snap.captionEntities) },
+    };
+  }
+  const method = {
+    photo: 'sendPhoto', video: 'sendVideo', animation: 'sendAnimation',
+    document: 'sendDocument', audio: 'sendAudio', voice: 'sendVoice',
+    video_note: 'sendVideoNote', sticker: 'sendSticker',
+  }[snap.media.type];
+  const field = snap.media.type;
+  const payload = { ...base, [field]: snap.media.fileId };
+  if (snap.caption && !['video_note', 'sticker'].includes(snap.media.type)) {
+    payload.caption = snap.caption;
+    payload.caption_entities = cleanEntities(snap.captionEntities);
+  }
+  if (snap.spoiler && ['photo', 'video', 'animation'].includes(snap.media.type)) {
+    payload.has_spoiler = true;
+  }
+  return { method, payload };
+}
+
+// ---- KV index / snapshots
+async function loadIndex(env) {
+  try {
+    const raw = await env.POSTBOT_KV.get('bk:index');
+    const ids = raw ? JSON.parse(raw) : [];
+    return Array.isArray(ids) ? ids.map(Number).sort((a, b) => a - b) : [];
+  } catch { return []; }
+}
+async function saveIndex(env, ids) {
+  const clean = [...new Set(ids.map(Number))].sort((a, b) => a - b);
+  await env.POSTBOT_KV.put('bk:index', JSON.stringify(clean));
+  return clean;
+}
+// KV is eventually consistent; rebuild/merge the index from stored keys so
+// no captured post is ever lost from the list.
+async function mergedIndex(env) {
+  let ids = await loadIndex(env);
+  if (typeof env.POSTBOT_KV.list === 'function') {
+    let cursor;
+    do {
+      const page = await env.POSTBOT_KV.list({ prefix: 'bk:post:', limit: 1000, ...(cursor ? { cursor } : {}) });
+      for (const k of page.keys || []) {
+        const id = Number(k.name.slice('bk:post:'.length));
+        if (id) ids.push(id);
+      }
+      cursor = page.list_complete ? null : page.cursor;
+    } while (cursor);
+    ids = await saveIndex(env, ids);
+  }
+  return ids;
+}
+async function storeSnapshot(env, snap, updateIndex = true) {
+  if (!snap?.id) return;
+  await env.POSTBOT_KV.put(`bk:post:${snap.id}`, JSON.stringify(snap));
+  if (updateIndex) {
+    const ids = await loadIndex(env);
+    if (!ids.includes(snap.id)) await saveIndex(env, [...ids, snap.id]);
+  }
+}
+
+async function captureChannelPost(env, msg) {
+  if (!msg?.chat || String(msg.chat.id) !== mainChatId(env)) return false;
+  const snap = snapshotFromMessage(msg, msg.message_id);
+  if (!snap) return false;
+  await storeSnapshot(env, snap);
+  return true;
+}
+
+// Make sure the webhook receives channel_post + edited_channel_post.
+async function ensureWebhook(env, origin) {
+  if (!origin || !env.WEBHOOK_SECRET) return;
+  const key = `bk:wh:${origin}`;
+  if (await env.POSTBOT_KV.get(key)) return;
+  try {
+    await tg(env, 'setWebhook', {
+      url: `${origin}/webhook`, secret_token: env.WEBHOOK_SECRET,
+      allowed_updates: ALLOWED_UPDATES,
+    });
+    await tg(env, 'setMyCommands', {
+      commands: [
+        { command: 'start', description: '➕ پنل ساخت پست' },
+        { command: 'backup', description: '💾 بکاپ کانال' },
+        { command: 'restore', description: '♻️ بازیابی کانال' },
+        { command: 'help', description: 'ℹ️ راهنما' },
+        { command: 'cancel', description: '❌ لغو ساخت پست' },
+      ],
+    });
+    await env.POSTBOT_KV.put(key, '1');
+  } catch (e) { console.error(`ensureWebhook: ${e.message}`); }
+}
+
+// ---- job plumbing (self-chaining invocations, nonce = single chain)
+const loadJob = async (env, kind) => {
+  const raw = await env.POSTBOT_KV.get(`${kind}:job`);
+  return raw ? JSON.parse(raw) : null;
+};
+const saveJob = (env, kind, job) => env.POSTBOT_KV.put(`${kind}:job`, JSON.stringify(job));
+
+function kickJob(env, origin, kind, nonce, ctx) {
+  if (!origin || !env.RUNNER_KEY) return false;
+  const run = (async () => {
+    await sleep(Number(env.BK_CHAIN_MS ?? 1500));
+    await fetch(`${origin}/internal/job`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-runner-key': env.RUNNER_KEY },
+      body: JSON.stringify({ kind, nonce }),
+    }).catch((e) => console.error(`kickJob ${kind}: ${e.message}`));
+  })();
+  if (ctx?.waitUntil) ctx.waitUntil(run);
+  return true;
+}
+
+async function progressEdit(env, job, text, keyboard) {
+  if (job.progressMsgId) {
+    try {
+      await tg(env, 'editMessageText', {
+        chat_id: job.chatId, message_id: job.progressMsgId, text,
+        parse_mode: 'HTML', ...(keyboard ? { reply_markup: keyboard } : {}),
+      });
+      return;
+    } catch { /* fall through to a fresh message */ }
+  }
+  const m = await send(env, job.chatId, text, keyboard).catch(() => null);
+  if (m) job.progressMsgId = m.message_id;
+}
+
+const bkKeyboard = (job) => ({
+  inline_keyboard: [
+    job?.status === 'running'
+      ? [btn('⏸ توقف اسکن', 'bk_pause', 'danger')]
+      : [btn('▶️ ادامه اسکن', 'bk_resume', 'success')],
+    [btn('💾 منوی بکاپ', 'bk_menu'), btn('🏠 پنل', 'panel')],
+  ],
+});
+const rsKeyboard = (job) => ({
+  inline_keyboard: [
+    job?.status === 'running'
+      ? [btn('⏸ توقف بازیابی', 'rs_pause', 'danger')]
+      : [btn('▶️ ادامه بازیابی', 'rs_resume', 'success')],
+    [btn('♻️ منوی بازیابی', 'rs_menu'), btn('🏠 پنل', 'panel')],
+  ],
+});
+
+function bkProgressText(job, stored) {
+  const end = job.endId ? ` تا پست ${job.endId}` : ' (خودکار)';
+  return `💾 <b>اسکن بکاپ کانال</b>${job.status === 'paused' ? ' ⏸ متوقف' : ''}\n\n` +
+    `🔍 بررسی‌شده تا پست: <code>${job.nextId - 1}</code>${end}\n` +
+    `✅ پست ذخیره‌شده در این اسکن: <b>${job.found}</b>\n` +
+    `🕳 جای خالی/حذف‌شده: ${job.missed}\n` +
+    `🗄 مجموع بکاپ: <b>${stored}</b> پست`;
+}
+
+// One backfill batch. Returns the job (status running|paused|done|error).
+export async function runBackfillBatch(env) {
+  const job = await loadJob(env, 'bk');
+  if (!job || job.status !== 'running') return job;
+  const ids = await loadIndex(env);
+  const known = new Set(ids);
+  let probed = 0;
+  while (probed < BK_BATCH) {
+    if (job.endId && job.nextId > job.endId) break;
+    if (!job.endId && (job.consecutiveMiss >= BK_AUTO_MISS || job.nextId > BK_MAX_ID)) break;
+    const id = job.nextId++;
+    if (known.has(id)) { job.consecutiveMiss = 0; continue; }
+    probed++;
+    let fwd;
+    try {
+      fwd = await tg(env, 'forwardMessage', {
+        chat_id: job.chatId, from_chat_id: mainChatId(env),
+        message_id: id, disable_notification: true,
+      });
+    } catch (e) {
+      if (e.retryAfter) {
+        await sleep(Math.min(e.retryAfter, 30) * 1000);
+        try {
+          fwd = await tg(env, 'forwardMessage', {
+            chat_id: job.chatId, from_chat_id: mainChatId(env),
+            message_id: id, disable_notification: true,
+          });
+        } catch (e2) {
+          if (e2.retryAfter) { // flood-wait again: pause safely, resumable
+            job.nextId = id; job.status = 'paused';
+            await saveJob(env, 'bk', job);
+            await progressEdit(env, job,
+              `⏸ تلگرام گفت صبر کن (محدودیت سرعت)؛ اسکن روی پست ${id} متوقف شد.\nچند دقیقه دیگه «ادامه اسکن» رو بزن.`,
+              bkKeyboard(job));
+            return job;
+          }
+          e = e2;
+        }
+      }
+      if (!fwd) {
+        if (/not found|invalid|MESSAGE_ID/i.test(e.message)) {
+          job.missed++; job.consecutiveMiss++;
+          await sleep(bkSleepMs(env));
+          continue;
+        }
+        job.status = 'error'; job.error = e.message;
+        await saveJob(env, 'bk', job);
+        await send(env, job.chatId,
+          `❌ اسکن بکاپ متوقف شد.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>\n` +
+          'مطمئن شو ربات ادمین کانال اصلیه، بعد از منوی بکاپ دوباره شروع کن.',
+          { inline_keyboard: [[btn('💾 منوی بکاپ', 'bk_menu', 'primary')]] }).catch(() => {});
+        return job;
+      }
+    }
+    const snap = snapshotFromMessage(fwd, id);
+    if (snap) {
+      await env.POSTBOT_KV.put(`bk:post:${id}`, JSON.stringify(snap));
+      known.add(id); job.found++; job.consecutiveMiss = 0;
+    } else {
+      job.missed++; job.consecutiveMiss = 0; // exists but unsupported type
+    }
+    await tg(env, 'deleteMessage', { chat_id: job.chatId, message_id: fwd.message_id }).catch(() => {});
+    await sleep(bkSleepMs(env));
+  }
+  const stored = await saveIndex(env, [...known]);
+  const done = (job.endId && job.nextId > job.endId) ||
+    (!job.endId && (job.consecutiveMiss >= BK_AUTO_MISS || job.nextId > BK_MAX_ID));
+  if (done) {
+    job.status = 'done';
+    const all = await mergedIndex(env);
+    await saveJob(env, 'bk', job);
+    await progressEdit(env, job,
+      `✅ <b>بکاپ کانال کامل شد</b> 🎉\n\n🗄 مجموع پست‌های ذخیره‌شده: <b>${all.length}</b>` +
+      (all.length ? `\n🔢 از پست ${all[0]} تا ${all.at(-1)}` : '') +
+      `\n✅ در این اسکن: ${job.found} پست جدید\n🕳 جای خالی: ${job.missed}\n\n` +
+      'از این به بعد هر پست جدید کانال اصلی خودکار ذخیره می‌شه 💾',
+      { inline_keyboard: [[btn('♻️ بازیابی کانال', 'rs_menu', 'primary')], [btn('🏠 پنل', 'panel')]] });
+    await send(env, job.chatId, `✅ بکاپ کامل شد: ${all.length} پست ذخیره شده 💾`).catch(() => {});
+  } else {
+    await saveJob(env, 'bk', job);
+    await progressEdit(env, job, bkProgressText(job, stored.length), bkKeyboard(job));
+  }
+  return job;
+}
+
+function rsProgressText(job) {
+  return `♻️ <b>بازیابی کانال</b>${job.status === 'paused' ? ' ⏸ متوقف' : ''}\n\n` +
+    `🎯 کانال مقصد: <code>${escapeHtml(job.target)}</code>\n` +
+    `📦 منتقل‌شده: <b>${job.done}</b> از ${job.ids.length} پست\n` +
+    (job.failed.length ? `⚠️ ناموفق: ${job.failed.length} پست\n` : '') +
+    `🔢 آخرین پست منتقل‌شده: ${job.restoredUpTo || '—'}`;
+}
+
+// One restore batch, checkpointing after every post (no duplicates on rerun).
+export async function runRestoreBatch(env) {
+  const job = await loadJob(env, 'rs');
+  if (!job || job.status !== 'running') return job;
+  let sent = 0;
+  while (sent < RS_BATCH && job.nextIdx < job.ids.length) {
+    const id = job.ids[job.nextIdx];
+    const raw = await env.POSTBOT_KV.get(`bk:post:${id}`);
+    const snap = raw ? JSON.parse(raw) : null;
+    if (!snap) {
+      job.failed.push(id);
+    } else {
+      const { method, payload } = restorePayload(snap, job.target);
+      try {
+        await tg(env, method, payload);
+        job.done++; job.restoredUpTo = id;
+      } catch (e) {
+        if (e.retryAfter) {
+          await sleep(Math.min(e.retryAfter, 30) * 1000);
+          try {
+            await tg(env, method, payload);
+            job.done++; job.restoredUpTo = id;
+          } catch { job.failed.push(id); }
+        } else if (payload.entities || payload.caption_entities) {
+          // Formatting the bot cannot reproduce: retry as plain text.
+          const plain = { ...payload };
+          delete plain.entities; delete plain.caption_entities;
+          try {
+            await tg(env, method, plain);
+            job.done++; job.restoredUpTo = id;
+          } catch { job.failed.push(id); }
+        } else {
+          job.failed.push(id);
+        }
+      }
+    }
+    job.nextIdx++; sent++;
+    await saveJob(env, 'rs', job);
+    await env.POSTBOT_KV.put(`rs:done:${job.target}`, JSON.stringify({
+      upTo: id, restoredUpTo: job.restoredUpTo, done: job.done,
+      failed: job.failed, updatedAt: Date.now(),
+    }));
+    await sleep(bkSleepMs(env));
+  }
+  if (job.nextIdx >= job.ids.length) {
+    job.status = 'done';
+    await saveJob(env, 'rs', job);
+    await progressEdit(env, job,
+      `✅ <b>بازیابی کانال کامل شد</b> 🎉\n\n📦 منتقل‌شده: <b>${job.done}</b> پست، به همون ترتیب کانال اصلی` +
+      (job.failed.length ? `\n⚠️ ناموفق (${job.failed.length}): <code>${job.failed.join(', ')}</code>` : '') +
+      '\n\n📌 حالا لینک کانال جدید رو توی کانال زاپاس بذار و پین کن.',
+      { inline_keyboard: [[btn('🏠 پنل', 'panel', 'primary')]] });
+    await send(env, job.chatId, `✅ بازیابی کامل شد: ${job.done} پست منتقل شد ♻️`).catch(() => {});
+  } else {
+    await saveJob(env, 'rs', job);
+    await progressEdit(env, job, rsProgressText(job), rsKeyboard(job));
+  }
+  return job;
+}
+
+async function handleInternalJob(request, env, origin, ctx) {
+  if (!env.RUNNER_KEY || request.headers.get('x-runner-key') !== env.RUNNER_KEY) {
+    return new Response('forbidden', { status: 403 });
+  }
+  const body = await request.json().catch(() => ({}));
+  const kind = body.kind === 'rs' ? 'rs' : 'bk';
+  const job = await loadJob(env, kind);
+  if (!job || job.status !== 'running' || job.nonce !== body.nonce) {
+    return Response.json({ ok: true, skipped: true });
+  }
+  const after = kind === 'bk' ? await runBackfillBatch(env) : await runRestoreBatch(env);
+  if (after?.status === 'running') kickJob(env, origin, kind, after.nonce, ctx);
+  return Response.json({ ok: true, status: after?.status });
+}
+
+// ---- admin UI: backup / restore menus
+async function showBackupMenu(env, chatId, origin) {
+  await ensureWebhook(env, origin);
+  const ids = await loadIndex(env);
+  const job = await loadJob(env, 'bk');
+  const status = !job ? 'هنوز اسکنی انجام نشده'
+    : job.status === 'running' ? `در حال اسکن… تا پست ${job.nextId - 1}`
+    : job.status === 'paused' ? `متوقف روی پست ${job.nextId}`
+    : job.status === 'done' ? 'اسکن کامل ✅' : `خطا: ${job.error || ''}`;
+  const rows = [];
+  if (job?.status === 'running') rows.push([btn('⏸ توقف اسکن', 'bk_pause', 'danger')]);
+  if (job?.status === 'paused') rows.push([btn('▶️ ادامه اسکن', 'bk_resume', 'success')]);
+  rows.push([btn('🔄 اسکن پست‌های قبلی', 'bk_scan_ask', 'primary')]);
+  rows.push([btn('🧹 بازسازی فهرست بکاپ', 'bk_reindex')]);
+  rows.push([btn('♻️ بازیابی کانال', 'rs_menu', 'success'), btn('🏠 پنل', 'panel')]);
+  await send(env, chatId,
+    `💾 <b>بکاپ کانال اصلی جانفدا</b>\n\n` +
+    `🗄 پست ذخیره‌شده: <b>${ids.length}</b>` +
+    (ids.length ? ` (از ${ids[0]} تا ${ids.at(-1)})` : '') +
+    `\n📌 وضعیت اسکن: ${escapeHtml(status)}\n\n` +
+    'هر پست جدید کانال اصلی از این به بعد خودکار ذخیره می‌شه. ' +
+    'برای پست‌های قبلی «اسکن پست‌های قبلی» رو بزن؛ اگه یه روز کانال اصلی مسدود شد، ' +
+    'با «بازیابی کانال» همه پست‌ها به همون ترتیب میرن توی کانال جدید ♻️',
+    { inline_keyboard: rows });
+}
+
+async function showRestoreMenu(env, chatId, origin) {
+  await ensureWebhook(env, origin);
+  const ids = await loadIndex(env);
+  const job = await loadJob(env, 'rs');
+  const rows = [];
+  if (job?.status === 'running') rows.push([btn('⏸ توقف بازیابی', 'rs_pause', 'danger')]);
+  if (job?.status === 'paused') rows.push([btn('▶️ ادامه بازیابی', 'rs_resume', 'success')]);
+  rows.push([btn('♻️ شروع بازیابی به کانال جدید', 'rs_ask', 'primary')]);
+  rows.push([btn('💾 منوی بکاپ', 'bk_menu'), btn('🏠 پنل', 'panel')]);
+  await send(env, chatId,
+    `♻️ <b>بازیابی کانال جانفدا</b>\n\n` +
+    `🗄 پست آماده انتقال: <b>${ids.length}</b>\n` +
+    (job ? `📌 آخرین بازیابی: ${job.done}/${job.ids.length} پست به <code>${escapeHtml(job.target)}</code> (${job.status})\n` : '') +
+    '\n⚠️ قبل از شروع: ربات @' + escapeHtml(env.BOT_USERNAME || 'Janfadapostxxxbot') +
+    ' رو توی کانال جدید ادمین کن (با اجازه ارسال پیام).\n' +
+    'پست‌ها به همون ترتیب اصلی منتقل می‌شن؛ سین، ری‌اکشن و کامنت منتقل نمی‌شن، ' +
+    'ولی دکمه‌های دانلود و لینک‌ها کار می‌کنن ✅',
+    { inline_keyboard: rows });
+}
+
+async function startBackfill(env, origin, ctx, chatId, endId) {
+  const job = {
+    status: 'running', nonce: crypto.randomUUID(), chatId,
+    nextId: 1, endId: endId || null, found: 0, missed: 0, consecutiveMiss: 0,
+    progressMsgId: 0, startedAt: Date.now(),
+  };
+  await saveJob(env, 'bk', job);
+  const ids = await loadIndex(env);
+  await progressEdit(env, job,
+    `💾 <b>اسکن بکاپ شروع شد</b>\n\n${endId ? `از پست ۱ تا ${endId}` : 'حالت خودکار: تا وقتی به انتهای کانال برسه'}` +
+    `\n🗄 بکاپ فعلی: ${ids.length} پست\n⏳ پست‌ها یکی‌یکی بررسی و ذخیره می‌شن؛ پیام‌های موقت توی همین چت میان و پاک می‌شن.`,
+    bkKeyboard(job));
+  await saveJob(env, 'bk', job);
+  if (!kickJob(env, origin, 'bk', job.nonce, ctx)) {
+    await send(env, chatId, '⚠️ زنجیره اسکن شروع نشد (RUNNER_KEY/آدرس ورکر)؛ از منوی بکاپ «ادامه اسکن» رو بزن.');
+  }
+}
+
+async function startRestore(env, origin, ctx, chatId, target, resume) {
+  const ids = await mergedIndex(env);
+  if (!ids.length) {
+    return send(env, chatId, '⚠️ هنوز هیچ پستی بکاپ نشده؛ اول از منوی بکاپ اسکن رو انجام بده.',
+      { inline_keyboard: [[btn('💾 منوی بکاپ', 'bk_menu', 'primary')]] });
+  }
+  let todo = ids;
+  let prevDone = 0;
+  if (resume) {
+    const raw = await env.POSTBOT_KV.get(`rs:done:${target}`);
+    const rec = raw ? JSON.parse(raw) : null;
+    if (rec?.upTo) { todo = ids.filter((id) => id > rec.upTo); prevDone = rec.done || 0; }
+  } else {
+    await env.POSTBOT_KV.delete(`rs:done:${target}`);
+  }
+  if (!todo.length) {
+    return send(env, chatId, '✅ همه پست‌های بکاپ قبلاً به این کانال منتقل شدن؛ چیزی برای انتقال نمونده.',
+      { inline_keyboard: [[btn('🏠 پنل', 'panel', 'primary')]] });
+  }
+  const job = {
+    status: 'running', nonce: crypto.randomUUID(), chatId, target,
+    ids: todo, nextIdx: 0, done: prevDone, failed: [], restoredUpTo: 0,
+    progressMsgId: 0, startedAt: Date.now(),
+  };
+  await saveJob(env, 'rs', job);
+  await progressEdit(env, job,
+    `♻️ <b>بازیابی شروع شد</b>\n\n🎯 مقصد: <code>${escapeHtml(target)}</code>\n` +
+    `📦 ${todo.length} پست به ترتیب منتقل می‌شه (بدون نوتیفیکیشن برای اعضا).`,
+    rsKeyboard(job));
+  await saveJob(env, 'rs', job);
+  if (!kickJob(env, origin, 'rs', job.nonce, ctx)) {
+    await send(env, chatId, '⚠️ زنجیره بازیابی شروع نشد؛ از منوی بازیابی «ادامه بازیابی» رو بزن.');
+  }
+}
+
+async function validateTarget(env, target) {
+  const chat = await tg(env, 'getChat', { chat_id: target });
+  const me = await tg(env, 'getMe', {});
+  const member = await tg(env, 'getChatMember', { chat_id: chat.id, user_id: me.id });
+  if (!['administrator', 'creator'].includes(member.status) || member.can_post_messages === false) {
+    throw new Error('ربات توی کانال مقصد ادمین نیست یا اجازه ارسال پیام نداره');
+  }
+  return String(chat.id);
+}
+
+async function handleBackupCallback(env, origin, ctx, cq) {
+  const userId = cq.from.id;
+  const chatId = cq.message?.chat?.id;
+  const data = cq.data || '';
+  if (data === 'panel') return showPanel(env, chatId);
+  if (data === 'bk_menu') return showBackupMenu(env, chatId, origin);
+  if (data === 'rs_menu') return showRestoreMenu(env, chatId, origin);
+
+  if (data === 'bk_reindex') {
+    const ids = await mergedIndex(env);
+    await send(env, chatId, `🧹 فهرست بکاپ بازسازی شد: <b>${ids.length}</b> پست.`);
+    return showBackupMenu(env, chatId, origin);
+  }
+  if (data === 'bk_scan_ask') {
+    const sess = { step: 'bk_end', chatId, data: freshData() };
+    await saveSession(env, userId, sess);
+    return send(env, chatId,
+      '🔄 <b>اسکن پست‌های قبلی کانال اصلی</b>\n\n' +
+      'لینک آخرین پست کانال اصلی رو بفرست، مثلاً:\n<code>https://t.me/c/5947719477/120</code>\n' +
+      'یا فقط شماره آخرین پست رو بفرست، یا خود آخرین پست رو فوروارد کن.\n\n' +
+      'اگه شماره رو نمی‌دونی «اسکن خودکار» رو بزن؛ ربات خودش تا انتهای کانال می‌ره.',
+      { inline_keyboard: [[btn('🤖 اسکن خودکار', 'bk_scan_auto', 'success')], [btn('🔙 منوی بکاپ', 'bk_menu')]] });
+  }
+  if (data === 'bk_scan_auto') {
+    await clearSession(env, userId);
+    return startBackfill(env, origin, ctx, chatId, null);
+  }
+  if (data === 'bk_pause' || data === 'rs_pause') {
+    const kind = data.slice(0, 2);
+    const job = await loadJob(env, kind);
+    if (job?.status === 'running') {
+      job.status = 'paused';
+      await saveJob(env, kind, job);
+      await progressEdit(env, job,
+        kind === 'bk' ? bkProgressText(job, (await loadIndex(env)).length) : rsProgressText(job),
+        kind === 'bk' ? bkKeyboard(job) : rsKeyboard(job));
+      await saveJob(env, kind, job);
+    }
+    return send(env, chatId, '⏸ متوقف شد؛ هر وقت خواستی «ادامه» رو بزن، از همون‌جا ادامه می‌ده.');
+  }
+  if (data === 'bk_resume' || data === 'rs_resume') {
+    const kind = data.slice(0, 2);
+    const job = await loadJob(env, kind);
+    if (!job || job.status === 'done') {
+      return kind === 'bk' ? showBackupMenu(env, chatId, origin) : showRestoreMenu(env, chatId, origin);
+    }
+    job.status = 'running';
+    job.nonce = crypto.randomUUID();
+    job.chatId = chatId;
+    await saveJob(env, kind, job);
+    await send(env, chatId, '▶️ ادامه پیدا کرد…');
+    kickJob(env, origin, kind, job.nonce, ctx);
+    return;
+  }
+  if (data === 'rs_ask') {
+    const sess = { step: 'rs_target', chatId, data: freshData() };
+    await saveSession(env, userId, sess);
+    return send(env, chatId,
+      '♻️ <b>بازیابی به کانال جدید</b>\n\n' +
+      'اول ربات رو توی کانال جدید ادمین کن (اجازه ارسال پیام روشن).\n' +
+      'بعد یکی از این‌ها رو بفرست:\n' +
+      '• آیدی عددی کانال جدید، مثلاً <code>-1001234567890</code>\n' +
+      '• آیدی عمومی کانال، مثلاً <code>@JanfadaNew</code>\n' +
+      '• یا یه پست از کانال جدید رو فوروارد کن\n\n' +
+      '⚠️ لینک دعوت (t.me/+...) قابل استفاده نیست.',
+      { inline_keyboard: [[btn('🔙 منوی بازیابی', 'rs_menu')]] });
+  }
+  if (data === 'rs_resume_target' || data === 'rs_restart_target') {
+    const sess = await loadSession(env, userId);
+    const target = sess?.data?.rsTarget;
+    if (!target) return showRestoreMenu(env, chatId, origin);
+    await clearSession(env, userId);
+    return startRestore(env, origin, ctx, chatId, target, data === 'rs_resume_target');
+  }
+  return showPanel(env, chatId);
+}
+
+async function handleBackupMessage(env, origin, ctx, msg, sess) {
+  const userId = msg.from.id;
+  const chatId = msg.chat.id;
+  const text = (msg.text || '').trim();
+  if (sess.step === 'bk_end') {
+    let endId = null;
+    if (/خودکار|auto/i.test(text)) endId = null;
+    else if (msg.forward_from_message_id) endId = msg.forward_from_message_id;
+    else {
+      const parsed = parsePostLink(text);
+      if (!parsed?.msgId) {
+        return send(env, chatId,
+          '⚠️ نفهمیدم؛ لینک آخرین پست کانال اصلی یا شماره‌ش رو بفرست، یا «اسکن خودکار» رو بزن.',
+          { inline_keyboard: [[btn('🤖 اسکن خودکار', 'bk_scan_auto', 'success')], [btn('🔙 منوی بکاپ', 'bk_menu')]] });
+      }
+      endId = parsed.msgId;
+    }
+    await clearSession(env, userId);
+    return startBackfill(env, origin, ctx, chatId, endId);
+  }
+  if (sess.step === 'rs_target') {
+    let target = null;
+    if (msg.forward_from_chat?.type === 'channel') target = String(msg.forward_from_chat.id);
+    else target = parseTargetChannel(text);
+    if (!target) {
+      return send(env, chatId,
+        '⚠️ کانال مقصد رو نفهمیدم؛ آیدی عددی (<code>-100...</code>) یا <code>@username</code> بفرست، یا یه پست از کانال جدید فوروارد کن.\nلینک دعوت قبول نیست.',
+        { inline_keyboard: [[btn('🔙 منوی بازیابی', 'rs_menu')]] });
+    }
+    let targetId;
+    try {
+      targetId = await validateTarget(env, target);
+    } catch (e) {
+      return send(env, chatId,
+        `❌ به کانال مقصد دسترسی ندارم.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>\n` +
+        'ربات رو توی کانال جدید ادمین کن (ارسال پیام روشن) و دوباره آیدی رو بفرست.',
+        { inline_keyboard: [[btn('🔙 منوی بازیابی', 'rs_menu')]] });
+    }
+    const raw = await env.POSTBOT_KV.get(`rs:done:${targetId}`);
+    const rec = raw ? JSON.parse(raw) : null;
+    if (rec?.upTo) {
+      sess.data.rsTarget = targetId;
+      await saveSession(env, userId, sess);
+      return send(env, chatId,
+        `📌 قبلاً <b>${rec.done}</b> پست به این کانال منتقل شده (تا پست ${rec.upTo}).\n` +
+        'ادامه بدم از همون‌جا (بدون تکراری) یا از اول شروع کنم؟',
+        { inline_keyboard: [
+          [btn('▶️ ادامه از همون‌جا', 'rs_resume_target', 'success')],
+          [btn('🔄 از اول (تکراری میاد)', 'rs_restart_target', 'danger')],
+          [btn('🔙 منوی بازیابی', 'rs_menu')],
+        ] });
+    }
+    await clearSession(env, userId);
+    return startRestore(env, origin, ctx, chatId, targetId, false);
+  }
+}
+
+async function handleCallback(env, origin, cq, ctx) {
   const userId = cq.from.id;
   const chatId = cq.message?.chat?.id;
   const data = cq.data || '';
   await tg(env, 'answerCallbackQuery', { callback_query_id: cq.id }).catch(() => {});
 
   if (data === 'help') return send(env, chatId, HELP, panelKeyboard());
+  if (data === 'panel' || data.startsWith('bk_') || data.startsWith('rs_')) {
+    return handleBackupCallback(env, origin, ctx, cq);
+  }
 
   if (data === 'new' || data === 'restart') {
     const sess = { step: 'cover', chatId, data: freshData() };
@@ -609,6 +1292,9 @@ async function handleCallback(env, origin, cq) {
               parse_mode: 'HTML',
               reply_markup: buttons,
             });
+        await storeSnapshot(env, snapshotFromMessage(
+          { ...msg, reply_markup: buttons, has_media_spoiler: spoiler }, msg.message_id,
+        )).catch((e) => console.error(`backup snapshot: ${e.message}`));
         await clearSession(env, userId);
         const link = String(env.CHANNEL_ID).startsWith('@')
           ? `\n🔗 https://t.me/${String(env.CHANNEL_ID).slice(1)}/${msg.message_id}` : '';
@@ -635,7 +1321,7 @@ async function afterTeaser(env, userId, sess) {
   return goDlFile(env, userId, sess);
 }
 
-async function handleMessage(env, origin, msg) {
+async function handleMessage(env, origin, msg, ctx) {
   const userId = msg.from.id;
   const chatId = msg.chat.id;
   const text = (msg.text || '').trim();
@@ -645,6 +1331,8 @@ async function handleMessage(env, origin, msg) {
     return showPanel(env, chatId);
   }
   if (text === '/help') return send(env, chatId, HELP, panelKeyboard());
+  if (text === '/backup') return showBackupMenu(env, chatId, origin);
+  if (text === '/restore') return showRestoreMenu(env, chatId, origin);
   if (text === '/cancel') {
     await clearSession(env, userId);
     await send(env, chatId, '❌ ساخت پست لغو شد.');
@@ -655,6 +1343,9 @@ async function handleMessage(env, origin, msg) {
   if (!sess) return showPanel(env, chatId);
   sess.chatId = chatId;
   const d = sess.data;
+  if (sess.step === 'bk_end' || sess.step === 'rs_target') {
+    return handleBackupMessage(env, origin, ctx, msg, sess);
+  }
 
   const badUrl = (skipCb) => ask(env, sess,
     '⚠️ لینک معتبر نیست؛ یه لینک کامل با <code>https://</code> بفرست یا «رد کن» رو بزن.', skipKeyboard(skipCb));
@@ -761,7 +1452,7 @@ async function handleMessage(env, origin, msg) {
   }
 }
 
-export const ALLOWED_UPDATES = ['message', 'callback_query', 'my_chat_member', 'channel_post'];
+export const ALLOWED_UPDATES = ['message', 'callback_query', 'my_chat_member', 'channel_post', 'edited_channel_post'];
 
 // Private channels have no @username, so CHANNEL_ID must be the numeric
 // -100... chat id. When the bot is added as admin to a channel (or sees a
@@ -790,7 +1481,7 @@ async function notifyChannelId(env, chat) {
   if (sent) await env.POSTBOT_KV.put(key, '1', { expirationTtl: 365 * 24 * 3600 });
 }
 
-export async function handleUpdate(update, env, origin) {
+export async function handleUpdate(update, env, origin, ctx) {
   if (update.my_chat_member) {
     const mcm = update.my_chat_member;
     if (mcm.new_chat_member?.status === 'administrator') {
@@ -798,8 +1489,10 @@ export async function handleUpdate(update, env, origin) {
     }
     return;
   }
-  if (update.channel_post) {
-    await notifyChannelId(env, update.channel_post.chat);
+  if (update.channel_post || update.edited_channel_post) {
+    const post = update.channel_post || update.edited_channel_post;
+    await captureChannelPost(env, post).catch((e) => console.error(`capture: ${e.message}`));
+    await notifyChannelId(env, post.chat);
     return;
   }
   const from = update.callback_query?.from || update.message?.from;
@@ -813,8 +1506,8 @@ export async function handleUpdate(update, env, origin) {
     }
     return;
   }
-  if (update.callback_query) return handleCallback(env, origin, update.callback_query);
-  if (update.message) return handleMessage(env, origin, update.message);
+  if (update.callback_query) return handleCallback(env, origin, update.callback_query, ctx);
+  if (update.message) return handleMessage(env, origin, update.message, ctx);
 }
 
 // Runner (GitHub Actions) reports the processed preview photo file_id here.
@@ -846,6 +1539,8 @@ async function handleSetup(request, env, origin) {
   await tg(env, 'setMyCommands', {
     commands: [
       { command: 'start', description: '➕ پنل ساخت پست' },
+      { command: 'backup', description: '💾 بکاپ کانال' },
+      { command: 'restore', description: '♻️ بازیابی کانال' },
       { command: 'help', description: 'ℹ️ راهنما' },
       { command: 'cancel', description: '❌ لغو ساخت پست' },
     ],
@@ -860,6 +1555,9 @@ export default {
     try {
       if (url.pathname === '/health') return new Response('ok');
       if (url.pathname === '/setup') return await handleSetup(request, env, origin);
+      if (url.pathname === '/internal/job' && request.method === 'POST') {
+        return await handleInternalJob(request, env, origin, ctx);
+      }
       if (url.pathname === '/runner/done' && request.method === 'POST') {
         return await handleRunnerDone(request, env);
       }
@@ -869,7 +1567,7 @@ export default {
           return new Response('forbidden', { status: 403 });
         }
         const update = await request.json().catch(() => null);
-        if (update) ctx.waitUntil(handleUpdate(update, env, origin).catch((e) => console.error(e)));
+        if (update) ctx.waitUntil(handleUpdate(update, env, origin, ctx).catch((e) => console.error(e)));
         return Response.json({ ok: true });
       }
       return new Response('janfada-post-bot', { status: 200 });
