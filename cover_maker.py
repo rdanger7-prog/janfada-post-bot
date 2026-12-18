@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Janfada cover-maker (GitHub Actions runner, kind=cover_maker).
+"""Album finder (GitHub Actions runner, kind=cover_maker).
 
 Carter sends a NaughtyBlog link in the bot; the Worker dispatches here.
-We parse studio/models/title (page title first, slug fallback), search FOUR
-gallery sites for the film album, take the earliest album photos (usually
-clothed), compose up to 4 covers 1280x720 (fill-crop, studio+title bottom
-bar, tiny Janfada watermark top-left; NO bottom-right text) and send them with pick
-buttons. Per-site diagnostic is always reported honestly:
-found / not found / blocked(HTTP x) / error. No guessing.
+We parse studio/models/title (page title first, slug fallback) and search
+FOUR gallery sites for the film album. Carter 2026-12-19 simplified this:
+NO cover photos are composed or sent anymore — one message reports per
+site found (with clickable album-page link) / not found / blocked, and
+Carter opens the album and downloads photos himself.
 
 If nothing is found and this is not a watch re-check, Carter gets a
-«زیر نظر بگیر» button; watch re-checks stay silent until found.
+«زیر نظر بگیر» button; watch re-checks stay silent until an album appears,
+then notify with the links.
 
 Env: BOT_TOKEN, RUNNER_KEY. Payload: repository_dispatch client_payload.
 Local test: python3 cover_maker.py --compose in.jpg --studio X --title Y --out out.jpg
@@ -1235,6 +1235,36 @@ def cover_caption(n, total, studio, title, site):
     return caption
 
 
+def album_links_message(studio, title, stars, results):
+    """One concise HTML message: film + per-site album link/status.
+    No photos (Carter 2026-12-19). Returns (text, found_count)."""
+    lines = ["🔎 <b>پیدا کردن آلبوم عکس</b>",
+             f"🏢 <code>{esc_html(studio or '—')}</code> • 🎬 <code>{esc_html(title or '—')}</code>"]
+    if stars:
+        lines.append("⭐ " + esc_html("، ".join(stars)))
+    lines.append("")
+    found = 0
+    for site in SITES:
+        st, url, imgs, _note = results.get(site, ("notfound", "", [], ""))
+        if st == "found" and url:
+            found += 1
+            href = esc_html(url).replace('"', "&quot;")
+            count = f" ({len(imgs)} عکس)" if imgs else ""
+            lines.append(f"✅ {site}: عکس هست{count}")
+            lines.append(f'🔗 <a href="{href}">باز کردن صفحه آلبوم</a>')
+        elif st in ("blocked", "error"):
+            lines.append(f"⛔ {site}: مسدود")
+        else:
+            lines.append(f"➖ {site}: پیدا نشد")
+    lines.append("")
+    if found:
+        lines.append(f"در {found} از {len(SITES)} سایت آلبوم پیدا شد؛ لینک رو باز کن و عکس دلخواهت رو دانلود کن 👆")
+    else:
+        lines.append("آلبوم این فیلم هنوز توی هیچ‌کدوم از ۴ سایت نیومده؛ احتمالاً با تأخیر میاد. "
+                     "اگه خواستی زیر نظرش بگیرم تا به محض اومدن لینکش رو بفرستم 👇")
+    return "\n".join(lines), found
+
+
 def run_cover_maker(payload):
     token = os.environ["BOT_TOKEN"]
     chat_id = payload["chat_id"]
@@ -1262,94 +1292,23 @@ def run_cover_maker(payload):
         results = search_all(film, session)
         diag = diag_text(results, nb_lines)
         print(diag)
-        source, picks = pick_photos(results)
-        # Wider early-album candidate pool: quality selection below
-        # downloads, verifies dimensions and keeps the best 4 (>=800px
-        # preferred) instead of blindly taking the first thumbs.
-        if source:
-            _st, _u, _imgs, _n = results[source[0]]
-            picks = _imgs[:12]
-
-        if not picks:
-            if watch:
-                print("watch: album still not found, staying silent")
-                return
-            send_text_chunks(token, chat_id,
-                ("🎨 <b>کاورساز</b>\n"
-                 f"🏢 <code>{esc_html(studio or '—')}</code> • 🎬 <code>{esc_html(title)}</code>\n\n"
-                 "آلبوم این فیلم هنوز توی هیچ‌کدوم از منابع نیومده:\n"
-                 f"<code>{esc_html(diag)}</code>\n\n"
-                 "احتمالاً فیلم تازه منتشر شده و آلبومش با تأخیر میاد. "
-                 "اگه خواستی زیر نظرش بگیرم تا به محض اومدن کاورها رو بفرستم 👇"),
-                reply_markup=json.dumps({"inline_keyboard": [
-                    [{"text": "👀 زیر نظر بگیر؛ آلبوم اومد خبرم کن",
-                      "callback_data": f"cover_watch_{job_id}", "style": "primary"}],
-                    [{"text": "🏠 پنل", "callback_data": "panel"}],
-                ]}))
+        text, found = album_links_message(studio, title, stars, results)
+        if watch and not found:
+            print("watch: album still not found, staying silent")
             return
-
-        # 3) Compose + send options.
-        site, album_url = source
-        watermark = load_watermark()
-        downloaded = []
-        for img_url in picks:
-            try:
-                im, used = download_image_best(img_url, session)
-                print(f"candidate {im.width}x{im.height} {used}")
-                downloaded.append((im, used))
-            except Exception as e:
-                print(f"candidate failed {img_url}: {e}")
-            if len([d for d in downloaded if d[0].width >= 800]) >= MAX_OPTIONS:
-                break
-        # Best resolution first among early (clothed) photos; keep
-        # album order for equal quality. Tiny thumbs only if nothing else.
-        order = {u: i for i, u in enumerate(picks)}
-        downloaded.sort(key=lambda d: (-(d[0].width >= 800),
-                                       -d[0].width * d[0].height))
-        chosen = sorted(downloaded[:MAX_OPTIONS],
-                        key=lambda d: order.get(d[1], 99))
-        picks = [u for _im, u in chosen]
-        dims = "، ".join(f"{im.width}x{im.height}" for im, _u in chosen)
-        diag += f"\n📐 ابعاد عکس‌های انتخابی: {dims}"
-        if chosen and max(im.width for im, _u in chosen) < 800:
-            diag += "\n⚠️ نسخه بزرگ عکس پیدا نشد؛ بندانگشتی با شارپن بزرگ شده"
-        sent = 0
-        for i, (src_img, img_url) in enumerate(chosen):
-            try:
-                cover = compose_cover(src_img, studio, title, watermark)
-            except Exception as e:
-                print(f"option {i + 1} failed: {e}")
-                continue
-            buf = io.BytesIO()
-            save_jpeg(cover, buf)
-            buf.seek(0)
-            if sent == 0:
-                # Full diagnostics first, as chunked text — photo captions
-                # cap at 1024 and the 8-source report blows past it.
-                send_text_chunks(token, chat_id,
-                    "🔎 <b>گزارش منابع کاورساز</b>\n"
-                    f"🏢 <code>{esc_html(studio or '—')}</code> • 🎬 <code>{esc_html(title)}</code>\n\n"
-                    f"<code>{esc_html(diag)}</code>")
-            caption = cover_caption(sent + 1, len(picks), studio, title, site)
-            tg_api(token, "sendPhoto", data={
-                "chat_id": chat_id, "caption": caption,
-                "reply_markup": json.dumps({"inline_keyboard": [
-                    [{"text": "✅ همین کاور، ساخت پست",
-                      "callback_data": f"cover_pick_{job_id}_{sent}", "style": "success"}],
-                    [{"text": "📁 ارسال به‌صورت فایل",
-                      "callback_data": f"cover_file_{job_id}_{sent}", "style": "primary"}],
-                ]}),
-            }, files={"photo": (f"cover-{sent + 1}.jpg", buf, "image/jpeg")})
-            sent += 1
-        if sent == 0:
-            raise RuntimeError("عکس‌های آلبوم دانلود نشدند")
-        if watch:
+        rows = []
+        if not found and not watch:
+            rows.append([{"text": "👀 زیر نظر بگیر؛ آلبوم اومد خبرم کن",
+                          "callback_data": f"cover_watch_{job_id}", "style": "primary"}])
+        rows.append([{"text": "🏠 پنل", "callback_data": "panel"}])
+        tg_api(token, "sendMessage", data={
+            "chat_id": chat_id, "parse_mode": "HTML", "text": text,
+            "disable_web_page_preview": True,
+            "reply_markup": json.dumps({"inline_keyboard": rows}),
+        })
+        if watch and found:
             report_worker(payload, {"kind": "cover_found", "job_id": job_id})
-            tg_api(token, "sendMessage", data={
-                "chat_id": chat_id, "parse_mode": "HTML",
-                "text": "👀 آلبومی که زیر نظر بود پیدا شد و کاورها بالا اومدن 🎨",
-            })
-        print(f"sent {sent} cover options from {site}")
+        print(f"album links sent: found in {found}/{len(SITES)} sites")
     except Exception as e:
         traceback.print_exc()
         if watch:
@@ -1357,7 +1316,7 @@ def run_cover_maker(payload):
         try:
             tg_api(token, "sendMessage", data={
                 "chat_id": chat_id, "parse_mode": "HTML",
-                "text": ("❌ کاورساز ناموفق بود.\n🔍 خطا: <code>"
+                "text": ("❌ پیدا کردن آلبوم ناموفق بود.\n🔍 خطا: <code>"
                          + str(e).replace("&", "&amp;").replace("<", "&lt;")[:300] + "</code>"),
                 "reply_markup": json.dumps({"inline_keyboard": [
                     [{"text": "🏠 پنل", "callback_data": "panel", "style": "primary"}],

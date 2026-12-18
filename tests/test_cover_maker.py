@@ -447,8 +447,26 @@ def test_final_fix():
     }.items():
         assert want in upgrade_image_urls(src), src
 
+def test_album_links_message():
+    from cover_maker import album_links_message, SITES
+    results = {
+        "sweet-pornstars.com": ("found", "https://sweet-pornstars.com/lika-lovelle/lika-lovelle-onlytarts-santas-little-slut/", ["a"]*42, ""),
+        "auntmia.com": ("notfound", "", [], ""),
+        "babesandgirls.com": ("found", "https://www.babesandgirls.com/some-gallery", ["a"]*10, ""),
+        "pornpics.com": ("blocked", "", [], ""),
+    }
+    text, found = album_links_message("Only Tarts", "Santa's Little Slut", ["Lika Lovelle"], results)
+    assert found == 2
+    assert "✅ sweet-pornstars.com: عکس هست (42 عکس)" in text
+    assert 'href="https://sweet-pornstars.com/lika-lovelle/lika-lovelle-onlytarts-santas-little-slut/"' in text
+    assert "➖ auntmia.com: پیدا نشد" in text
+    assert "⛔ pornpics.com: مسدود" in text
+    assert "در 2 از 4 سایت" in text
+    text2, found2 = album_links_message("Fake College", "", [], {s: ("notfound", "", [], "") for s in SITES})
+    assert found2 == 0 and "زیر نظرش بگیرم" in text2
+
 if __name__ == "__main__":
-    test_parse(); test_extract(); test_compose(); test_pick_and_diag(); test_strict_and_parse2(); test_sweet_lika(); test_diag_detail(); test_final_fix(); test_caption_and_chunks(); test_principled_fix(); test_gallery_links_and_jina(); test_worker_fetch_first(); test_quality_fix()
+    test_parse(); test_extract(); test_compose(); test_pick_and_diag(); test_strict_and_parse2(); test_sweet_lika(); test_diag_detail(); test_final_fix(); test_caption_and_chunks(); test_principled_fix(); test_gallery_links_and_jina(); test_worker_fetch_first(); test_quality_fix(); test_album_links_message()
     print("cover_maker tests OK")
 
 

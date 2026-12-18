@@ -123,7 +123,7 @@ export function panelKeyboard() {
   return {
     inline_keyboard: [
       [btn('➕ ساخت پست جدید', 'new', 'primary')],
-      [btn('🎨 کاورساز /cover', 'cover_maker', 'primary')],
+      [btn('🔎 پیدا کردن آلبوم عکس /cover', 'cover_maker', 'primary')],
       [btn('💾 بکاپ گرفتن', 'bk_go', 'success')],
       [btn('♻️ بازیابی کانال', 'rs_menu', 'primary'), btn('💾 وضعیت بکاپ', 'bk_menu')],
       [btn('ℹ️ راهنما', 'help')],
@@ -177,9 +177,10 @@ export function previewKeyboard() {
 }
 
 // ---------------------------------------------------------------- cover maker
-// Carter 2026-12-19: /cover -> send NaughtyBlog link -> bot searches FOUR
-// gallery sites for the film album and builds cover options (runner does
-// the fetching/composing; Worker dispatches + handles pick/watch).
+// Carter 2026-12-19 simplified: /cover -> send NaughtyBlog link -> bot
+// searches FOUR gallery sites and replies album-page links only (NO cover
+// photos composed/sent; Carter downloads himself). Runner does fetching;
+// Worker dispatches + handles watch.
 export const COVER_SITES = ['sweet-pornstars.com', 'auntmia.com', 'babesandgirls.com', 'pornpics.com'];
 const KNOWN_STUDIOS = [
   'fake-college', 'fake-taxi', 'fake-hostel', 'fake-driving-school', 'fake-agent',
@@ -223,12 +224,6 @@ export function sweetAlbumUrl(model, studioSlug, titleSlug) {
   const t = String(titleSlug || '').toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/-+/g, '-');
   if (!m || !st) return '';
   return `https://sweet-pornstars.com/${m}/${m}-${st}${t ? '-' + t : ''}/`;
-}
-export function coverPickKeyboard(jobId, idx) {
-  return { inline_keyboard: [
-    [btn('✅ همین کاور، ساخت پست', `cover_pick_${jobId}_${idx}`, 'success')],
-    [btn('📁 ارسال به‌صورت فایل', `cover_file_${jobId}_${idx}`, 'primary')],
-  ] };
 }
 export function coverWatchKeyboard(jobId) {
   return { inline_keyboard: [
@@ -367,15 +362,15 @@ async function startCoverMaker(env, origin, userId, chatId, url) {
   });
   if (!res.ok) {
     return send(env, chatId,
-      `❌ کاورساز شروع نشد.\n🔍 خطا: <code>${escapeHtml(res.error)}</code>`, panelKeyboard());
+      `❌ پیدا کردن آلبوم شروع نشد.\n🔍 خطا: <code>${escapeHtml(res.error)}</code>`, panelKeyboard());
   }
   return send(env, chatId,
-    `🎨 <b>کاورساز</b> شروع شد\n🏢 استودیو (از لینک): <code>${escapeHtml(parsed.studio || 'نامشخص')}</code>\n🎬 <code>${escapeHtml(parsed.restText)}</code>\n\n🔎 دارم توی ۴ سایت گالری دنبال آلبوم فیلم می‌گردم:\n${COVER_SITES.map((x) => '• ' + x).join('\n')}\n\nچند لحظه صبر کن؛ کاورها با گزارش هر سایت میان 👀`,
+    `🔎 <b>پیدا کردن آلبوم عکس</b> شروع شد\n🏢 استودیو (از لینک): <code>${escapeHtml(parsed.studio || 'نامشخص')}</code>\n🎬 <code>${escapeHtml(parsed.restText)}</code>\n\nدارم توی ۴ سایت گالری دنبال آلبوم فیلم می‌گردم:\n${COVER_SITES.map((x) => '• ' + x).join('\n')}\n\nچند لحظه صبر کن؛ لینک آلبوم هر سایت رو می‌فرستم 👀`,
     cancelKeyboard());
 }
 
 // Watch list: albums not published yet; per-minute cron re-dispatches due
-// watches (every 6h), runner DMs covers + reports found -> watch removed.
+// watches (every 6h), runner DMs album links + reports found -> watch removed.
 const WATCH_KEY = 'cover:watch';
 const WATCH_INTERVAL = 6 * 3600 * 1000;
 async function loadWatches(env) {
@@ -445,7 +440,7 @@ const HELP =
   '⏭ هر مرحله دکمه «رد کن» داره؛ کاور رو رد کنی پست متنی می‌شه.\n' +
   '👀 آخرش پیش‌نمایش پست رو می‌بینی و با دکمه 📢 انتشار، مستقیم توی کانال منتشر می‌شه.\n' +
   '❌ هر لحظه با دکمه لغو می‌تونی ساخت پست رو متوقف کنی.\n\n' +
-  '🎨 «کاورساز» (/cover): لینک ناتی‌بلاگ فیلم رو بفرست؛ ربات توی ۴ سایت گالری دنبال آلبومش می‌گرده و کاور آماده می‌سازه.\n' +
+  '🔎 «پیدا کردن آلبوم عکس» (/cover): لینک ناتی‌بلاگ فیلم رو بفرست؛ ربات توی ۴ سایت گالری دنبال آلبومش می‌گرده و لینک صفحه آلبوم رو می‌فرسته تا خودت دانلود کنی.\n' +
   '💾 «بکاپ گرفتن»: فایل بکاپ همه پست‌های ذخیره‌شده کانال اصلی رو همون لحظه برات می‌فرسته.\n' +
   '♻️ «بازیابی کانال»: اگه کانال اصلی مسدود شد، همه پست‌ها به همون ترتیب میرن توی کانال جدید.';
 
@@ -455,13 +450,13 @@ const HELP =
 // ensureCommands() refreshes automatically on any admin interaction.
 export const COMMANDS = [
   { command: 'start', description: '➕ پنل ساخت پست' },
-  { command: 'cover', description: '🎨 کاورساز از لینک ناتی‌بلاگ' },
+  { command: 'cover', description: '🔎 پیدا کردن آلبوم عکس /cover' },
   { command: 'backup', description: '💾 بکاپ کانال' },
   { command: 'restore', description: '♻️ بازیابی کانال' },
   { command: 'help', description: 'ℹ️ راهنما' },
   { command: 'cancel', description: '❌ لغو ساخت پست' },
 ];
-export const COMMANDS_VERSION = 'v3-cover-menu';
+export const COMMANDS_VERSION = 'v4-album-links';
 export async function ensureCommands(env) {
   const key = `cmds:${COMMANDS_VERSION}`;
   try {
@@ -1505,33 +1500,8 @@ async function handleCallback(env, origin, cq, ctx) {
     const sess = { step: 'cover_link', chatId, data: freshData() };
     await saveSession(env, userId, sess);
     return ask(env, sess,
-      '🎨 <b>کاورساز</b>\nلینک پست فیلم رو از ناتی‌بلاگ بفرست:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>\n\nربات توی ۴ سایت گالری (sweet-pornstars، auntmia، babesandgirls، pornpics) دنبال آلبوم فیلم می‌گرده و کاور آماده می‌سازه.',
+      '🔎 <b>پیدا کردن آلبوم عکس</b>\nلینک پست فیلم رو از ناتی‌بلاگ بفرست:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>\n\nربات توی ۴ سایت گالری (sweet-pornstars، auntmia، babesandgirls، pornpics) دنبال آلبوم فیلم می‌گرده و لینک صفحه آلبوم رو می‌فرسته؛ عکس نمی‌فرسته، خودت دانلود می‌کنی.',
       cancelKeyboard());
-  }
-
-  const pickMatch = data.match(/^cover_(pick|file)_(\w+)_(\d+)$/);
-  if (pickMatch) {
-    const [, mode, jobId] = pickMatch;
-    const photoId = cq.message?.photo?.at(-1)?.file_id || '';
-    if (!photoId) return send(env, chatId, '⚠️ عکس این کاور پیدا نشد؛ دوباره /cover رو بزن.', panelKeyboard());
-    if (mode === 'file') {
-      await tg(env, 'sendDocument', { chat_id: chatId, document: photoId, caption: '🎨 کاور جانفدا' });
-      return send(env, chatId, '📁 فایل کاور ارسال شد.', panelKeyboard());
-    }
-    const raw = await env.POSTBOT_KV.get(coverJobKey(jobId));
-    const job = raw ? JSON.parse(raw) : {};
-    const sess = { step: 'cover_opts', chatId, data: freshData() };
-    sess.data.coverFileId = photoId;
-    if (job.studio) sess.data.studio = job.studio;
-    if (job.title) sess.data.title = job.title;
-    if (Array.isArray(job.stars)) sess.data.stars = job.stars;
-    await saveSession(env, userId, sess);
-    return ask(env, sess,
-      '✅ کاور انتخاب شد و ساخت پست باهاش شروع شد.' +
-      (job.studio ? `\n🏢 شرکت: <code>${escapeHtml(job.studio)}</code>` : '') +
-      (job.title ? `\n🎬 عنوان: <code>${escapeHtml(job.title)}</code>` : '') +
-      '\n\n🙈 سانسور اسپویلری رو اگه می‌خوای روشن کن، بعد «ادامه» رو بزن.',
-      coverOptionsKeyboard(sess.data.spoiler));
   }
 
   const watchMatch = data.match(/^cover_watch_(\w+)$/);
@@ -1545,7 +1515,7 @@ async function handleCallback(env, origin, cq, ctx) {
       await saveWatches(env, list);
     }
     return send(env, chatId,
-      '👀 چشم؛ این فیلم رو زیر نظر گرفتم. هر ۶ ساعت همه منابع رو چک می‌کنم و به محض اومدن آلبوم، کاورها رو همین‌جا برات می‌فرستم.',
+      '👀 چشم؛ این فیلم رو زیر نظر گرفتم. هر ۶ ساعت هر ۴ سایت رو چک می‌کنم و به محض اومدن آلبوم، لینکش رو همین‌جا برات می‌فرستم.',
       panelKeyboard());
   }
 
@@ -1760,7 +1730,7 @@ async function handleMessage(env, origin, msg, ctx) {
     const sess = { step: 'cover_link', chatId, data: freshData() };
     await saveSession(env, userId, sess);
     return ask(env, sess,
-      '🎨 <b>کاورساز</b>\nلینک پست فیلم رو از ناتی‌بلاگ بفرست:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>',
+      '🔎 <b>پیدا کردن آلبوم عکس</b>\nلینک پست فیلم رو از ناتی‌بلاگ بفرست:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>',
       cancelKeyboard());
   }
   if (text === '/backup') return sendBackupFile(env, origin, ctx, chatId);
@@ -1797,7 +1767,7 @@ async function handleMessage(env, origin, msg, ctx) {
       return startCoverMaker(env, origin, userId, chatId, text);
     }
     case 'cover_making':
-      return ask(env, sess, '⏳ کاورساز در حال جستجو توی همه منابعه؛ چند لحظه صبر کن 👀', cancelKeyboard());
+      return ask(env, sess, '⏳ در حال جستجوی آلبوم توی ۴ سایت؛ چند لحظه صبر کن 👀', cancelKeyboard());
 
     case 'cover': {
       const photo = msg.photo?.[msg.photo.length - 1];

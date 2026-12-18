@@ -741,7 +741,7 @@ test('backup export/import roundtrip merges snapshots', async () => {
 });
 
 // ---- cover maker (Carter 2026-12-19) ----
-import { parseNaughtySlug, sweetAlbumUrl, coverPickKeyboard, COVER_SITES } from '../worker.js';
+import { parseNaughtySlug, sweetAlbumUrl, COVER_SITES } from '../worker.js';
 
 test('cover: parseNaughtySlug fake-college example', () => {
   const p = parseNaughtySlug('https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/');
@@ -768,17 +768,15 @@ test('cover: panel has blue /cover button, four sites listed', () => {
   const flat = panelKeyboard().inline_keyboard.flat();
   const coverBtn = flat.find((b) => b.callback_data === 'cover_maker');
   assert.ok(coverBtn && coverBtn.style === 'primary' && coverBtn.text.includes('/cover'));
+  assert.ok(coverBtn.text.includes('پیدا کردن آلبوم عکس'));
   assert.equal(COVER_SITES.length, 4); assert.ok(!COVER_SITES.some((x) => /Lens|Yandex|Bing|TinEye/.test(x)));
-  const kb = coverPickKeyboard('abc123', 2).inline_keyboard.flat();
-  assert.equal(kb[0].callback_data, 'cover_pick_abc123_2');
-  assert.equal(kb[1].callback_data, 'cover_file_abc123_2');
 });
 
 test('menu: COMMANDS has cover exactly once (blue menu button list)', () => {
   const names = COMMANDS.map((c) => c.command);
   assert.deepEqual(names, ['start', 'cover', 'backup', 'restore', 'help', 'cancel']);
   assert.equal(names.filter((n) => n === 'cover').length, 1);
-  assert.ok(COMMANDS.find((c) => c.command === 'cover').description.includes('کاورساز'));
+  assert.ok(COMMANDS.find((c) => c.command === 'cover').description.includes('پیدا کردن آلبوم عکس'));
   assert.ok(COMMANDS_VERSION.length > 0);
 });
 
