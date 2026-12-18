@@ -44,7 +44,10 @@ SITES = ["sweet-pornstars.com", "auntmia.com", "babesandgirls.com", "pornpics.co
 
 
 def slugify(s):
-    return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", str(s).lower())).strip("-")
+    # Apostrophes vanish, not hyphenate: "Santa's" -> "santas" (album slug),
+    # NOT "santa-s" (the live bug that hid the Lika Lovelle album).
+    s = re.sub(r"['’`]", "", str(s).lower())
+    return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", s)).strip("-")
 
 
 def fetch(url, session=None, referer=None):
@@ -201,34 +204,72 @@ def try_album(url, session=None, film=None):
     return status, imgs
 
 
-def search_sweet(film, session=None):
-    """Direct album URL pattern: /model/model-studio-title/ (+ variants)."""
-    studio_flat = re.sub(r"[^a-z0-9]", "", slugify(film["studio"]))
+def sweet_candidates(film):
+    """Direct album URL variants: studio flat AND hyphenated
+    (onlytarts / only-tarts, fakecollege / fake-college), title slug
+    variants (santas-little-slut / santa-little-slut)."""
+    studio_slug = slugify(film["studio"])
+    studio_flat = studio_slug.replace("-", "")
     title_slug = slugify(film["title"])
-    candidates = []
+    title_variants = [title_slug]
+    # possessive fallback: santas -> santa
+    alt = re.sub(r"(^|-)santas(-|$)", r"\1santa\2", title_slug)
+    if alt != title_slug:
+        title_variants.append(alt)
+    out = []
     for star in film["stars"] or [""]:
         m = slugify(star)
-        if not m or not studio_flat:
+        if not m:
             continue
-        candidates.append(f"https://sweet-pornstars.com/{m}/{m}-{studio_flat}-{title_slug}/")
-        candidates.append(f"https://sweet-pornstars.com/{m}/{m}-{studio_flat}/")
+        for studio in dict.fromkeys([studio_flat, studio_slug]):
+            if not studio:
+                continue
+            for t in title_variants:
+                if t:
+                    out.append(f"https://sweet-pornstars.com/{m}/{m}-{studio}-{t}/")
+        out.append(f"https://sweet-pornstars.com/{m}/{m}-{studio_flat}/")
+    return list(dict.fromkeys(out))
+
+
+def search_sweet(film, session=None):
+    """1) direct album URL variants 2) model page link scan (most
+    reliable) 3) site search."""
     last_status = 0
-    for url in candidates:
+    for url in sweet_candidates(film):
         status, imgs = try_album(url, session, film)
         last_status = status
         if status == 200 and len(imgs) >= 2:
             return ("found", url, imgs, f"HTTP 200، {len(imgs)} عکس")
+    # Model page: /<model-slug>/ lists her albums; scan links for
+    # studio/title words, strict-match each candidate.
+    studio_flat = slugify(film["studio"]).replace("-", "")
+    needles = [studio_flat, slugify(film["studio"]),
+               slugify(film["title"])[:24]] + \
+              [w for w in slugify(film["title"]).split("-") if len(w) > 3]
+    for star in film["stars"]:
+        m = slugify(star)
+        if not m:
+            continue
+        status, html, final = fetch(f"https://sweet-pornstars.com/{m}/", session)
+        last_status = status
+        if status != 200:
+            continue
+        links = [l for l in album_links(html, final, needles)
+                 if f"/{m}/" in l.lower() and l.rstrip("/").lower() != final.rstrip("/").lower()]
+        for link in links[:5]:
+            st, imgs = try_album(link, session, film)
+            if st == 200 and len(imgs) >= 2:
+                return ("found", link, imgs, f"از صفحه مدل، {len(imgs)} عکس")
     # Fallback: site search by model name.
     if film["stars"]:
         q = quote_plus(film["stars"][0])
         status, html, final = fetch(f"https://sweet-pornstars.com/?s={q}", session)
         if status == 200:
-            needles = [slugify(film["title"])[:24], studio_flat]
             for link in album_links(html, final, needles)[:3]:
                 st, imgs = try_album(link, session, film)
                 if st == 200 and len(imgs) >= 2:
                     return ("found", link, imgs, f"از جستجوی سایت، {len(imgs)} عکس")
-            return ("notfound", "", [], "جستجوی سایت نتیجه‌ای برای این فیلم نداشت")
+            return ("notfound", "", [], "صفحه مدل و جستجوی سایت آلبوم این فیلم را نداشتند")
         return ("blocked" if status in (403, 429, 503) else "error", "", [],
                 f"HTTP {status}")
     return ("notfound" if last_status == 404 else "blocked" if last_status in (403, 429, 503) else "error",
@@ -267,13 +308,20 @@ def search_all(film, session=None):
         f"https://www.auntmia.com/search/?q={q_model}",
         f"https://www.auntmia.com/?q={q_full}",
     ], film, session)
+    # babesandgirls: canonical host is www; galleries live at root slugs,
+    # /models index exists. Search patterns are best-effort; 404s are
+    # reported honestly in the diagnostic.
     results["babesandgirls.com"] = search_generic("babesandgirls.com", [
-        f"https://babesandgirls.com/?s={q_model}",
-        f"https://babesandgirls.com/search/{q_model}",
+        f"https://www.babesandgirls.com/search?q={q_model}",
+        f"https://www.babesandgirls.com/?q={q_model}",
+        f"https://www.babesandgirls.com/models/{slugify(film['stars'][0])}" if film["stars"] else "https://www.babesandgirls.com/models",
     ], film, session)
+    # pornpics: documented search is /?q=phrase; channels at
+    # /channels/<name>/, galleries at /galleries/<title>-<id>/.
     results["pornpics.com"] = search_generic("pornpics.com", [
-        f"https://www.pornpics.com/search/?q={q_model}",
         f"https://www.pornpics.com/?q={q_full}",
+        f"https://www.pornpics.com/?q={q_model}",
+        f"https://www.pornpics.com/channels/{slugify(film['studio'])}/",
         f"https://www.pornpics.com/pornstars/{slugify(film['stars'][0])}/" if film["stars"] else "https://www.pornpics.com/",
     ], film, session)
     return results
