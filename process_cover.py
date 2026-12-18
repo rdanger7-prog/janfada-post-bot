@@ -10,12 +10,18 @@ can re-send it to the channel.
 Env: BOT_TOKEN, RUNNER_KEY (secrets). Payload comes from the
 repository_dispatch client_payload in GITHUB_EVENT_PATH.
 Local test: python3 process_cover.py --input in.jpg --output out.jpg [--wm-pos tl|tr|bl|br]
+
+Phase 2: payload may carry cover_url (NaughtyBlog first image) instead of
+cover_file_id (Carter's own photo), plus reply_markup (editable-preview
+keyboard). Either way output is Full HD 1920, JPEG q96 4:4:4, tiny
+watermark (default top-left), always on.
 """
 import argparse
 import base64
 import io
 import json
 import os
+import re
 import sys
 import traceback
 from pathlib import Path
@@ -92,21 +98,106 @@ def preview_keyboard():
     ]}
 
 
-def run_job(payload: dict) -> None:
-    token = os.environ["BOT_TOKEN"]
-    chat_id = payload["chat_id"]
+def choose_reply_markup(payload):
+    """Worker-supplied keyboard (Phase 2 edit preview) wins; manual flow
+    keeps the classic publish keyboard."""
+    kb = payload.get("reply_markup")
+    if isinstance(kb, dict) and isinstance(kb.get("inline_keyboard"), list) \
+            and kb["inline_keyboard"]:
+        return kb
+    return preview_keyboard()
+
+
+BROWSER_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/124.0 Safari/537.36"),
+    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.naughtyblog.st/",
+}
+
+
+def download_cover_url(payload):
+    """Download the NaughtyBlog cover: direct with browser headers first
+    (largest upgraded variant wins, for Full HD), then the Worker
+    /runner/fetch binary proxy via cover_maker (CDN may block runner IP).
+    Lazy cover_maker import: it imports this module, so a top-level
+    import here would be circular.
+    Returns (image, source_size_str)."""
+    url = payload["cover_url"]
+    candidates = [url]
+    cm = None
     try:
+        import cover_maker as cm
+        cm.WORKER_BASE = payload.get("base") or ""
+        candidates = cm.upgrade_image_urls(url) or [url]
+    except Exception as e:
+        print(f"cover_maker import failed, direct only: {e}")
+    errors = []
+    best = None
+    for cand in candidates[:6]:
+        try:
+            r = requests.get(cand, headers=BROWSER_HEADERS, timeout=60)
+            r.raise_for_status()
+            img = Image.open(io.BytesIO(r.content))
+            img.load()
+            if img.width < 50 or img.height < 50:
+                errors.append(f"{cand[:80]}: tiny {img.size}")
+                continue
+            if best is None or img.width * img.height > best.width * best.height:
+                best = img
+            if best.width >= TARGET_WIDTH:
+                break
+        except Exception as e:
+            errors.append(f"{cand[:80]}: {type(e).__name__} {str(e)[:100]}")
+    if best is None and cm is not None:
+        for cand in candidates[:6]:
+            img = cm.worker_fetch_image(cand)
+            if img is None:
+                continue
+            try:
+                img.load()
+            except Exception:
+                continue
+            if img.width < 50 or img.height < 50:
+                continue
+            if best is None or img.width * img.height > best.width * best.height:
+                best = img
+            if best.width >= TARGET_WIDTH:
+                break
+    if best is None:
+        raise RuntimeError("کاور از لینک ناتی‌بلاگ دانلود نشد: "
+                           + " | ".join(errors[:3]))
+    return best, f"{best.width}x{best.height}"
+
+
+def load_cover(payload, token):
+    """(image, source_size) from Carter's photo file_id or cover_url."""
+    if payload.get("cover_file_id"):
         info = tg_api(token, "getFile", data={"file_id": payload["cover_file_id"]})
         url = f"https://api.telegram.org/file/bot{token}/{info['file_path']}"
         raw = requests.get(url, timeout=120)
         raw.raise_for_status()
-        cover = Image.open(io.BytesIO(raw.content))
+        img = Image.open(io.BytesIO(raw.content))
+        img.load()
+        return img, f"{img.width}x{img.height}"
+    if payload.get("cover_url"):
+        return download_cover_url(payload)
+    raise RuntimeError("نه cover_file_id هست نه cover_url")
+
+
+def run_job(payload: dict) -> None:
+    token = os.environ["BOT_TOKEN"]
+    chat_id = payload["chat_id"]
+    try:
+        cover, source_size = load_cover(payload, token)
+        print(f"cover source {source_size} -> Full HD {TARGET_WIDTH}px")
         out = process_cover(cover, watermark=load_watermark(), wm_pos=payload.get("wm_pos") or "tl")
         buf = io.BytesIO()
         save_jpeg(out, buf)
         buf.seek(0)
         # Preview header only if it cannot push the caption past Telegram's 1024 cap.
-        import re
         visible = len(re.sub(r"<[^>]+>", "", payload["caption"]))
         caption = ("👀 <b>پیش‌نمایش پست</b>\n\n" + payload["caption"]) if visible <= 990 else payload["caption"]
         photo_data = {
@@ -131,7 +222,9 @@ def run_job(payload: dict) -> None:
         try:
             r = requests.post(
                 payload["base"].rstrip("/") + "/runner/done",
-                json={"user_id": payload["user_id"], "file_id": file_id},
+                json={"kind": "cover", "user_id": payload["user_id"],
+                      "file_id": file_id, "message_id": msg["message_id"],
+                      "source_size": source_size},
                 headers={"X-Runner-Key": os.environ.get("RUNNER_KEY", "")},
                 timeout=30,
             )
@@ -141,7 +234,7 @@ def run_job(payload: dict) -> None:
         tg_api(token, "editMessageReplyMarkup", data={
             "chat_id": chat_id,
             "message_id": msg["message_id"],
-            "reply_markup": json.dumps(preview_keyboard()),
+            "reply_markup": json.dumps(choose_reply_markup(payload)),
         })
         print("preview sent + buttons attached OK")
     except Exception as e:  # diagnostic to admin, never fake success
@@ -175,11 +268,27 @@ def main() -> None:
         return
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     payload = event["client_payload"]
-    if payload.get("kind") == "cover_maker":
+    kind = payload.get("kind")
+    if kind == "cover_maker":
         from cover_maker import run_cover_maker
         run_cover_maker(payload)
         return
-    run_job(payload)
+    if kind in (None, "", "cover"):
+        run_job(payload)
+        return
+    # Unknown kind: diagnostic, never guess-run the cover job.
+    print(f"unknown job kind: {kind!r}")
+    try:
+        tg_api(os.environ["BOT_TOKEN"], "sendMessage", data={
+            "chat_id": payload["chat_id"],
+            "text": "❌ نوع کار رانر شناخته نشد.\n🔍 kind: <code>"
+                    + str(kind).replace("&", "&amp;").replace("<", "&lt;")[:100]
+                    + "</code>",
+            "parse_mode": "HTML",
+        })
+    except Exception:
+        traceback.print_exc()
+    sys.exit(1)
 
 
 if __name__ == "__main__":

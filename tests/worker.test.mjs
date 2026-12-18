@@ -775,7 +775,7 @@ test('cover: panel has blue /cover button, four sites listed', () => {
 
 test('menu: COMMANDS has cover exactly once (blue menu button list)', () => {
   const names = COMMANDS.map((c) => c.command);
-  assert.deepEqual(names, ['start', 'cover', 'backup', 'restore', 'help', 'cancel']);
+  assert.deepEqual(names, ['start', 'auto', 'cover', 'backup', 'restore', 'help', 'cancel']);
   assert.equal(names.filter((n) => n === 'cover').length, 1);
   assert.ok(COMMANDS.find((c) => c.command === 'cover').description.includes('پیدا کردن آلبوم عکس'));
   assert.ok(COMMANDS_VERSION.length > 0);
@@ -799,7 +799,7 @@ test('menu: ensureCommands sets commands+menu button once per version (KV flag)'
   assert.equal(calls.length, 2);
   assert.ok(calls[0].url.endsWith('/setMyCommands'));
   assert.deepEqual(calls[0].body.commands.map((c) => c.command),
-    ['start', 'cover', 'backup', 'restore', 'help', 'cancel']);
+    ['start', 'auto', 'cover', 'backup', 'restore', 'help', 'cancel']);
   assert.ok(calls[1].url.endsWith('/setChatMenuButton'));
   assert.deepEqual(calls[1].body.menu_button, { type: 'commands' });
 });
@@ -894,4 +894,526 @@ test('draft: resume does not clobber an active manual session without force', as
     sess = JSON.parse(env._store.get(`sess:${U}`));
     assert.equal(sess.draftJobId, 'job2');
   } finally { restore(); }
+});
+
+// ---- Phase 2: NaughtyBlog extraction + editable preview + merge ----
+import {
+  parseNaughtyBlogPage, joinSiteName, parseReleasedDate, filmKeyFromNbUrl,
+  slugFromNbUrl, isNaughtyBlogUrl, handleInternalExtract, editPreviewKeyboard,
+  linksComplete, metaKey, sanitizeMetadata,
+} from '../worker.js';
+
+const EVIL_HTML = `<html><head>
+<meta property="og:title" content="Evil Angel - Breiny Zoe - Hardcore Reverse Orgy 4on6">
+<meta property="og:image" content="https://www.naughtyblog.st/wp-content/uploads/og.jpg">
+</head><body>
+<header><img src="https://www.naughtyblog.st/logo.png" alt="site logo"></header>
+<article>
+<img src="https://www.naughtyblog.st/wp-content/uploads/2026/12/cover-800x450.jpg"
+     srcset="https://www.naughtyblog.st/wp-content/uploads/2026/12/cover-400x225.jpg 400w, https://www.naughtyblog.st/wp-content/uploads/2026/12/cover-1600x900.jpg 1600w">
+<p>Breiny Zoe, Jasminy Villar, Molly Smith, Rebeca Villar, Sofia Smith &amp; Yessica Bunny - Hardcore Reverse Orgy 4on6</p>
+<p>Site: <a href="https://www.naughtyblog.st/site/evil-angel/">Evil Angel</a></p>
+<p>Cast: Molly Smith, Breiny Zoe, Jasminy Villar, Rebeca Villar, Sofia Smith, Yessica Bunny</p>
+<p>Released: December 16, 2026</p>
+<p>Posted: December 18, 2026</p>
+<p>Categories: Anal, Group</p>
+</article></body></html>`;
+
+const CUM_HTML = `<html><head>
+<meta property="og:title" content="PornPros - Juniper Ren - Wild Ride">
+</head><body><article>
+<img src="https://www.naughtyblog.st/wp-content/uploads/juniper.jpg">
+<p>Juniper Ren - Wild Ride</p>
+<p>Site: Cum 4K, PornPros</p>
+<p>Cast: Juniper Ren</p>
+<p>Released: December 17, 2026</p>
+<p>Categories: POV</p>
+</article></body></html>`;
+
+test('phase2 parser: EvilAngel 6 stars, under-cover order, exact filename', () => {
+  const m = parseNaughtyBlogPage(EVIL_HTML, 'https://www.naughtyblog.st/evil-angel-hardcore/');
+  assert.equal(m.studio, 'EvilAngel');
+  assert.equal(m.series, '');
+  assert.equal(m.title, 'Hardcore Reverse Orgy 4on6');
+  assert.deepEqual(m.stars, ['Breiny Zoe', 'Jasminy Villar', 'Molly Smith',
+    'Rebeca Villar', 'Sofia Smith', 'Yessica Bunny'], 'under-cover order, not Cast order');
+  assert.equal(m.date, '2026-12-16', 'Released, not Posted');
+  assert.equal(m.coverUrl,
+    'https://www.naughtyblog.st/wp-content/uploads/2026/12/cover-1600x900.jpg',
+    'largest srcset variant, logo skipped');
+  assert.equal(m.filename,
+    '@Janfadaxxx Breiny Zoe, Jasminy Villar, Molly Smith, Rebeca Villar, Sofia Smith & Yessica Bunny - Hardcore Reverse Orgy 4on6.mp4');
+  assert.deepEqual(m.missing, []);
+  const cap = buildCaption({ ...m, newRelease: true, note: '' });
+  assert.match(cap, /<code>EvilAngel<\/code>/);
+  assert.match(cap, /#EvilAngel #BreinyZoe/);
+  assert.ok(!cap.includes('Anal'), 'Categories ignored');
+});
+
+test('phase2 parser: Cum 4K sub-series + PornPros main, Juniper Ren', () => {
+  const m = parseNaughtyBlogPage(CUM_HTML, 'https://www.naughtyblog.st/cum4k-juniper-ren-wild-ride/');
+  assert.equal(m.studio, 'PornPros');
+  assert.equal(m.series, 'Cum4k');
+  assert.equal(m.title, 'Wild Ride');
+  assert.deepEqual(m.stars, ['Juniper Ren']);
+  assert.equal(m.date, '2026-12-17');
+  assert.equal(m.filename, '@Janfadaxxx Juniper Ren - Wild Ride.mp4');
+  const cap = buildCaption({ ...m, newRelease: true, note: '' });
+  assert.match(cap, /<code>PornPros<\/code> • <code>Cum4k<\/code>/, 'main first, joined');
+  assert.match(cap, /#PornPros #Cum4k #JuniperRen/);
+});
+
+test('phase2 parser: missing fields reported, filename reconstructed', () => {
+  const html = `<html><head><meta property="og:title" content="Brazzers - Just A Title"></head>
+<body><article><p>Site: Brazzers</p></article></body></html>`;
+  const m = parseNaughtyBlogPage(html, 'https://naughtyblog.me/brazzers-just-a-title/');
+  assert.equal(m.studio, 'Brazzers');
+  assert.equal(m.title, 'Just A Title');
+  assert.deepEqual(m.stars, []);
+  assert.equal(m.date, '');
+  assert.equal(m.coverUrl, '');
+  assert.ok(m.missing.includes('stars'));
+  assert.ok(m.missing.includes('date'));
+  assert.ok(m.missing.includes('coverUrl'));
+  assert.ok(m.missing.includes('underCoverLine'));
+  assert.equal(m.filename, '@Janfadaxxx Just A Title.mp4');
+});
+
+test('phase2 parser: r.jina.ai markdown', () => {
+  const md = [
+    'Title: PornPros - Juniper Ren - Wild Ride',
+    'URL Source: https://www.naughtyblog.st/cum4k-juniper-ren-wild-ride/',
+    'Markdown Content:',
+    '![Image 1](https://www.naughtyblog.st/wp-content/uploads/logo.png)',
+    '![Image 2](https://cdn.example.com/wp-content/uploads/cover.jpg)',
+    'Juniper Ren - Wild Ride',
+    '**Site:** [Cum 4K](https://www.naughtyblog.st/site/cum-4k/), [PornPros](https://www.naughtyblog.st/site/pornpros/)',
+    '**Cast:** Juniper Ren',
+    '**Released:** December 17, 2026',
+    '**Categories:** POV',
+  ].join('\n');
+  const m = parseNaughtyBlogPage(md, 'https://www.naughtyblog.st/cum4k-juniper-ren-wild-ride/');
+  assert.equal(m.studio, 'PornPros');
+  assert.equal(m.series, 'Cum4k');
+  assert.equal(m.title, 'Wild Ride');
+  assert.deepEqual(m.stars, ['Juniper Ren']);
+  assert.equal(m.date, '2026-12-17');
+  assert.equal(m.coverUrl, 'https://cdn.example.com/wp-content/uploads/cover.jpg');
+  assert.equal(m.filename, '@Janfadaxxx Juniper Ren - Wild Ride.mp4');
+  assert.deepEqual(m.missing, []);
+});
+
+test('phase2: joinSiteName + parseReleasedDate + filmKey normalization', async () => {
+  assert.equal(joinSiteName('Evil Angel'), 'EvilAngel');
+  assert.equal(joinSiteName('Cum 4K'), 'Cum4k');
+  assert.equal(joinSiteName('PornPros'), 'PornPros');
+  assert.equal(joinSiteName('cum 4k'), 'Cum4k');
+  assert.equal(joinSiteName('ZZSeries'), 'ZZSeries');
+  assert.equal(parseReleasedDate('December 16, 2026'), '2026-12-16');
+  assert.equal(parseReleasedDate('16 December 2026'), '2026-12-16');
+  assert.equal(parseReleasedDate('Dec 2, 2026'), '2026-12-02');
+  assert.equal(parseReleasedDate('2026-12-16'), '2026-12-16');
+  assert.equal(parseReleasedDate('garbage'), '');
+  const k1 = await filmKeyFromNbUrl('https://www.naughtyblog.st/evil-angel-hardcore/');
+  const k2 = await filmKeyFromNbUrl('https://naughtyblog.me/evil-angel-hardcore');
+  const k3 = await filmKeyFromNbUrl('https://www.naughtyblog.st/other-film/');
+  assert.match(k1, /^[0-9a-f]{16}$/);
+  assert.equal(k1, k2, 'same slug across domains/www');
+  assert.notEqual(k1, k3);
+  assert.equal(slugFromNbUrl('https://evil.com/evil-angel-hardcore/'), '');
+  assert.equal(isNaughtyBlogUrl('https://naughtyblog.st.evil.com/x-y/'), false);
+  assert.equal(isNaughtyBlogUrl('http://www.naughtyblog.st/x-y/'), false);
+  assert.equal(isNaughtyBlogUrl('https://www.naughtyblog.st/category/evil-angel/'), false);
+});
+
+function mockFetchNb(calls, html, { nbStatus = 200 } = {}) {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    const body = init.body ? JSON.parse(init.body) : {};
+    calls.push({ url: u, body });
+    if (u.includes('api.github.com')) {
+      return { status: 204, text: async () => '', json: async () => ({}) };
+    }
+    if (u.includes('api.telegram.org')) {
+      return { status: 200, text: async () => '',
+        json: async () => ({ ok: true, result: { message_id: 777 } }) };
+    }
+    // NaughtyBlog variants + r.jina.ai
+    return { status: nbStatus, url: u, text: async () => html,
+      json: async () => ({}) };
+  };
+  return () => { globalThis.fetch = realFetch; };
+}
+
+test('phase2 extract endpoint: auth, allowlist, dedupe, edited preserved', async () => {
+  const env = mockEnv(); env.AUTO_KEY = 'autokey';
+  const calls = [];
+  const restore = mockFetchNb(calls, EVIL_HTML);
+  const post = (body, key = 'autokey') => handleInternalExtract(
+    new Request('https://x/internal/extract', {
+      method: 'POST', headers: { 'x-auto-key': key, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }), env);
+  const nb = 'https://www.naughtyblog.st/evil-angel-hardcore-reverse-orgy/';
+  try {
+    assert.equal((await post({ nb_url: nb }, 'wrong')).status, 403);
+    assert.equal((await post({ nb_url: 'https://example.com/x-y/' })).status, 400);
+    assert.equal((await post({ nb_url: 'https://naughtyblog.st.evil.com/x-y/' })).status, 400);
+    const r1 = await post({ nb_url: nb });
+    assert.equal(r1.status, 200);
+    const j1 = await r1.json();
+    assert.equal(j1.ok, true);
+    assert.match(j1.film_key, /^[0-9a-f]{16}$/);
+    assert.equal(j1.meta.studio, 'EvilAngel');
+    assert.equal(j1.deduped, false);
+    const rec = JSON.parse(env._store.get(metaKey(j1.film_key)));
+    assert.equal(rec.status, 'ready');
+    assert.equal(rec.slug, 'evil-angel-hardcore-reverse-orgy');
+    const r2 = await post({ nb_url: 'https://naughtyblog.me/evil-angel-hardcore-reverse-orgy/' });
+    const j2 = await r2.json();
+    assert.equal(j2.film_key, j1.film_key);
+    assert.equal(j2.deduped, true);
+    // Carter edited the title: re-extract must not overwrite it.
+    rec.edited = true; rec.meta.title = 'Edited Title';
+    env._store.set(metaKey(j1.film_key), JSON.stringify(rec));
+    const j3 = await (await post({ nb_url: nb })).json();
+    assert.equal(j3.meta.title, 'Edited Title');
+    assert.equal(j3.deduped, true);
+  } finally { restore(); }
+});
+
+test('phase2 extract endpoint: total fetch failure -> 502 + diag', async () => {
+  const env = mockEnv(); env.AUTO_KEY = 'autokey';
+  const calls = [];
+  const restore = mockFetchNb(calls, '<html>Just a moment... captcha</html>', { nbStatus: 403 });
+  try {
+    const r = await handleInternalExtract(new Request('https://x/internal/extract', {
+      method: 'POST', headers: { 'x-auto-key': 'autokey', 'content-type': 'application/json' },
+      body: JSON.stringify({ nb_url: 'https://www.naughtyblog.st/evil-angel-x/' }),
+    }), env);
+    assert.equal(r.status, 502);
+    const j = await r.json();
+    assert.equal(j.ok, false);
+    assert.ok(j.diag.length >= 2, 'diagnostic per variant + jina');
+  } finally { restore(); }
+});
+
+test('phase2 intake: plain NB link -> editable preview dispatch with cover_url + edit keyboard', async () => {
+  const env = mockEnv(); env.AUTO_KEY = 'autokey';
+  const calls = [];
+  const restore = mockFetchNb(calls, CUM_HTML);
+  try {
+    assert.ok(panelKeyboard().inline_keyboard.flat()
+      .some((b) => b.callback_data === 'nb_new'));
+    await handleUpdate(msg({ text: 'https://www.naughtyblog.st/cum4k-juniper-ren-wild-ride/' }), env, ORIGIN);
+    const sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.step, 'edit_preview');
+    assert.equal(sess.data.studio, 'PornPros');
+    assert.equal(sess.data.series, 'Cum4k');
+    assert.equal(sess.data.newRelease, true);
+    assert.equal(sess.data.spoiler, false);
+    assert.equal(sess.data.wmPos, 'tl');
+    assert.equal(sess.auto.filename, '@Janfadaxxx Juniper Ren - Wild Ride.mp4');
+    const dispatch = calls.find((c) => c.url.includes('/dispatches'));
+    assert.ok(dispatch, 'cover dispatched to runner');
+    const payload = dispatch.body.client_payload;
+    assert.equal(payload.cover_url, 'https://www.naughtyblog.st/wp-content/uploads/juniper.jpg');
+    assert.equal(payload.cover_file_id, '');
+    const cbs = payload.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+    assert.deepEqual(cbs, ['edit_cover', 'edit_studio', 'edit_title', 'edit_stars',
+      'edit_date', 'edit_new', 'edit_spoiler', 'edit_note', 'edit_submit', 'cancel']);
+    assert.ok(Object.keys(payload).length <= 10, 'client_payload prop cap');
+  } finally { restore(); }
+});
+
+test('phase2 edit flow: field edits, spoiler toggle authoritative, ثبت without links saves meta', async () => {
+  const env = mockEnv(); env.AUTO_KEY = 'autokey';
+  const calls = [];
+  const restore = mockFetchNb(calls, CUM_HTML);
+  try {
+    await handleUpdate(msg({ text: 'https://www.naughtyblog.st/cum4k-juniper-ren-wild-ride/' }), env, ORIGIN);
+    // Simulate runner done: preview photo stored.
+    const sess0 = JSON.parse(env._store.get(`sess:${U}`));
+    sess0.previewFileId = 'PREVIEW1'; sess0.previewMsgId = 42;
+    sess0.previewIsPhoto = true; sess0.previewPending = false;
+    env._store.set(`sess:${U}`, JSON.stringify(sess0));
+    // Edit title
+    await handleUpdate(cb('edit_title'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'Wild Ride 2' }), env, ORIGIN);
+    let sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.step, 'edit_preview');
+    assert.equal(sess.data.title, 'Wild Ride 2');
+    assert.ok(calls.some((c) => c.url.endsWith('/editMessageCaption')
+      && c.body.caption.includes('Wild Ride 2')), 'caption edited in place');
+    // Edit studio (main • sub, joined)
+    await handleUpdate(cb('edit_studio'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'Evil Angel • Cum 4K' }), env, ORIGIN);
+    sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.data.studio, 'EvilAngel');
+    assert.equal(sess.data.series, 'Cum4k');
+    // Spoiler ON via editMessageMedia, then OFF again
+    await handleUpdate(cb('edit_spoiler'), env, ORIGIN);
+    let media = calls.filter((c) => c.url.endsWith('/editMessageMedia')).at(-1);
+    assert.equal(media.body.media.has_spoiler, true);
+    assert.equal(media.body.media.media, 'PREVIEW1');
+    await handleUpdate(cb('edit_spoiler'), env, ORIGIN);
+    media = calls.filter((c) => c.url.endsWith('/editMessageMedia')).at(-1);
+    assert.equal(media.body.media.has_spoiler, false);
+    sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.data.spoiler, false);
+    // New-release toggle + note edit/clear
+    await handleUpdate(cb('edit_new'), env, ORIGIN);
+    sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.data.newRelease, false);
+    await handleUpdate(cb('edit_note'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'نکته تست' }), env, ORIGIN);
+    await handleUpdate(cb('edit_note'), env, ORIGIN);
+    await handleUpdate(msg({ text: '-' }), env, ORIGIN);
+    sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.data.note, '');
+    // ثبت without links: meta saved edited, filename + next-step message, session alive
+    const before = calls.length;
+    await handleUpdate(cb('edit_submit'), env, ORIGIN);
+    sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.ok(sess, 'session kept alive');
+    assert.equal(sess.step, 'edit_preview');
+    const saved = calls.slice(before).find((c) => c.url.endsWith('/sendMessage')
+      && (c.body.text || '').includes('اطلاعات فیلم ذخیره شد'));
+    assert.ok(saved, 'saved message sent');
+    assert.ok(saved.body.text.includes('@Janfadaxxx Juniper Ren - Wild Ride 2.mp4'),
+      'filename reflects edited title');
+    assert.ok(saved.body.text.includes('دانلودر'), 'next step = downloader');
+    const rec = JSON.parse(env._store.get(metaKey(sess.auto.filmKey)));
+    assert.equal(rec.edited, true);
+    assert.equal(rec.meta.title, 'Wild Ride 2');
+    assert.equal(rec.status, 'ready');
+    assert.ok(!calls.some((c) => c.url.endsWith('/sendPhoto')
+      && c.body.chat_id === '-1005947719477'), 'not published without links');
+  } finally { restore(); }
+});
+
+const DRAFT_LINKS = {
+  screenshot: 'https://t.me/Janfadaxxxbot?start=f1_x',
+  teaser: 'https://t.me/Janfadaxxxbot?start=f2_x',
+  video: 'https://t.me/Janfadaxxxbot?start=f3_x',
+  direct: 'https://t.me/Janfadaxxxbot?start=d1_x',
+};
+const postDraft = (env, body) => handleInternalDraft(new Request('https://x/internal/draft', {
+  method: 'POST', headers: { 'x-auto-key': 'autokey', 'content-type': 'application/json' },
+  body: JSON.stringify(body),
+}), env);
+
+test('phase2 merge exact: extract then draft with film_key -> edit preview -> ثبت publishes unspoilered', async () => {
+  const env = mockEnv(); env.AUTO_KEY = 'autokey';
+  const calls = [];
+  const restore = mockFetchNb(calls, CUM_HTML);
+  try {
+    const nb = 'https://www.naughtyblog.st/cum4k-juniper-ren-wild-ride/';
+    const ex = await (await handleInternalExtract(new Request('https://x/internal/extract', {
+      method: 'POST', headers: { 'x-auto-key': 'autokey', 'content-type': 'application/json' },
+      body: JSON.stringify({ nb_url: nb }),
+    }), env)).json();
+    const r = await postDraft(env, {
+      job_id: 'jobx1', links: DRAFT_LINKS, film_key: ex.film_key, nb_url: nb,
+    });
+    const j = await r.json();
+    assert.equal(j.merged, true);
+    const dm = calls.filter((c) => c.url.endsWith('/sendMessage')).at(-1);
+    assert.ok(dm.body.text.includes('چسبیده'), 'DM says metadata+cover attached');
+    // Resume goes straight to editable preview with links + coverUrl
+    await handleUpdate(cb('draft_resume:jobx1'), env, ORIGIN);
+    const sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.step, 'edit_preview');
+    assert.equal(sess.data.title, 'Wild Ride');
+    assert.equal(sess.data.coverUrl, 'https://www.naughtyblog.st/wp-content/uploads/juniper.jpg');
+    assert.ok(linksComplete(sess.data));
+    // Runner preview arrives; spoiler toggled ON then OFF; ثبت publishes
+    // with data.spoiler=false even though preview msg has_media_spoiler.
+    sess.previewFileId = 'PREVIEW9'; sess.previewMsgId = 42;
+    sess.previewIsPhoto = true; sess.previewPending = false;
+    env._store.set(`sess:${U}`, JSON.stringify(sess));
+    await handleUpdate(cb('edit_spoiler'), env, ORIGIN);
+    await handleUpdate(cb('edit_spoiler'), env, ORIGIN);
+    await handleUpdate(cbPhoto('edit_submit', 'PREVIEW9', 'x'), env, ORIGIN);
+    const photo = calls.filter((c) => c.url.endsWith('/sendPhoto')
+      && c.body.chat_id === '-1005947719477').at(-1);
+    assert.ok(photo, 'published to channel');
+    assert.equal(photo.body.has_spoiler, undefined, 'authoritative spoiler OFF');
+    assert.ok(photo.body.caption.includes('Wild Ride'));
+    const styles = photo.body.reply_markup.inline_keyboard.map((b) => b[0].style);
+    assert.deepEqual(styles, ['success', 'success', 'primary', 'primary']);
+    const draft = JSON.parse(env._store.get(draftKey('jobx1')));
+    assert.equal(draft.status, 'published');
+    const rec = JSON.parse(env._store.get(metaKey(ex.film_key)));
+    assert.equal(rec.status, 'published');
+    assert.equal(env._store.get(`sess:${U}`), undefined, 'session cleared');
+  } finally { restore(); }
+});
+
+test('phase2 merge ambiguous: links-only draft + attach buttons; attach merges', async () => {
+  const env = mockEnv(); env.AUTO_KEY = 'autokey';
+  const calls = [];
+  const restore = mockFetchNb(calls, CUM_HTML);
+  try {
+    const nb = 'https://www.naughtyblog.st/cum4k-juniper-ren-wild-ride/';
+    const ex = await (await handleInternalExtract(new Request('https://x/internal/extract', {
+      method: 'POST', headers: { 'x-auto-key': 'autokey', 'content-type': 'application/json' },
+      body: JSON.stringify({ nb_url: nb }),
+    }), env)).json();
+    // Draft arrives WITHOUT film_key: ambiguous, must not guess.
+    const j = await (await postDraft(env, { job_id: 'jobamb', links: DRAFT_LINKS })).json();
+    assert.equal(j.merged, false);
+    assert.equal(j.attach_candidates, 1);
+    const dm = calls.filter((c) => c.url.endsWith('/sendMessage')).at(-1);
+    assert.ok(dm.body.text.includes('مشخص نیست'), 'diagnostic DM');
+    const attachBtn = dm.body.reply_markup.inline_keyboard.flat()
+      .find((b) => b.callback_data.startsWith('draft_attach:'));
+    assert.ok(attachBtn, 'attach button present');
+    assert.equal(attachBtn.callback_data, `draft_attach:jobamb:${ex.film_key}`);
+    // Carter taps attach, then resume -> edit preview with meta+links.
+    await handleUpdate(cb(attachBtn.callback_data), env, ORIGIN);
+    const draft = JSON.parse(env._store.get(draftKey('jobamb')));
+    assert.equal(draft.meta.title, 'Wild Ride');
+    assert.equal(draft.filmKey, ex.film_key);
+    await handleUpdate(cb('draft_resume:jobamb'), env, ORIGIN);
+    const sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.step, 'edit_preview');
+    assert.ok(linksComplete(sess.data));
+  } finally { restore(); }
+});
+
+test('phase2 merge: metadata snapshot creates meta; dedupe re-POST fills empty only', async () => {
+  const env = mockEnv(); env.AUTO_KEY = 'autokey';
+  const calls = [];
+  const restore = mockFetchNb(calls, CUM_HTML);
+  try {
+    const nb = 'https://www.naughtyblog.st/cum4k-juniper-ren-wild-ride/';
+    const filmKey = await filmKeyFromNbUrl(nb);
+    const snapshot = sanitizeMetadata({
+      studio: 'PornPros', series: 'Cum4k', title: 'Wild Ride',
+      stars: ['Juniper Ren'], date: '2026-12-17',
+      coverUrl: 'https://www.naughtyblog.st/wp-content/uploads/juniper.jpg',
+      filename: '@Janfadaxxx Juniper Ren - Wild Ride.mp4',
+    });
+    // No KV meta yet (invisible): snapshot alone must merge.
+    const j = await (await postDraft(env, {
+      job_id: 'jobsnap', links: DRAFT_LINKS, film_key: filmKey, nb_url: nb,
+      metadata: snapshot,
+    })).json();
+    assert.equal(j.merged, true);
+    assert.ok(env._store.get(metaKey(filmKey)), 'meta created from snapshot');
+    // Dedupe re-POST with different title must not overwrite merged meta.
+    const j2 = await (await postDraft(env, {
+      job_id: 'jobsnap', links: DRAFT_LINKS, film_key: filmKey,
+      metadata: { ...snapshot, title: 'Other Title' },
+    })).json();
+    assert.equal(j2.deduped, true);
+    const draft = JSON.parse(env._store.get(draftKey('jobsnap')));
+    assert.equal(draft.meta.title, 'Wild Ride', 'edits/existing meta kept');
+    // Links-only draft first, then re-POST with film_key fills meta.
+    await postDraft(env, { job_id: 'jobfill', links: DRAFT_LINKS });
+    let d2 = JSON.parse(env._store.get(draftKey('jobfill')));
+    assert.equal(d2.meta, null);
+    const j3 = await (await postDraft(env, {
+      job_id: 'jobfill', links: DRAFT_LINKS, film_key: filmKey, nb_url: nb,
+    })).json();
+    assert.equal(j3.deduped, true);
+    assert.equal(j3.merged, true);
+    d2 = JSON.parse(env._store.get(draftKey('jobfill')));
+    assert.equal(d2.meta.title, 'Wild Ride');
+  } finally { restore(); }
+});
+
+test('phase2 intake: active session not clobbered without confirm; nb_force proceeds', async () => {
+  const env = mockEnv(); env.AUTO_KEY = 'autokey';
+  const calls = [];
+  const restore = mockFetchNb(calls, CUM_HTML);
+  try {
+    await handleUpdate(cb('new'), env, ORIGIN); // manual session step cover
+    await handleUpdate(msg({ text: 'https://www.naughtyblog.st/cum4k-juniper-ren-wild-ride/' }), env, ORIGIN);
+    let sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.step, 'cover', 'manual session kept');
+    assert.ok(env._store.get(`nbpending:${U}`), 'pending link stored');
+    await handleUpdate(cb('nb_force'), env, ORIGIN);
+    sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.step, 'edit_preview');
+    assert.equal(sess.data.title, 'Wild Ride');
+  } finally { restore(); }
+});
+
+test('phase2 edit keyboard labels reflect toggles', () => {
+  const kb = editPreviewKeyboard({ newRelease: true, spoiler: true }, true)
+    .inline_keyboard.flat();
+  assert.match(kb.find((b) => b.callback_data === 'edit_new').text, /فیلم جدید: روشن/);
+  assert.match(kb.find((b) => b.callback_data === 'edit_spoiler').text, /سانسور: روشن/);
+  assert.equal(kb.find((b) => b.callback_data === 'edit_submit').style, 'success');
+  const kb2 = editPreviewKeyboard({ newRelease: false, spoiler: false }, false)
+    .inline_keyboard.flat();
+  assert.match(kb2.find((b) => b.callback_data === 'edit_new').text, /خاموش/);
+  assert.match(kb2.find((b) => b.callback_data === 'edit_spoiler').text, /خاموش/);
+});
+
+test('phase2 preserve: /cover flow still dispatches cover_maker (not intake)', async () => {
+  const env = mockEnv(); env.AUTO_KEY = 'autokey';
+  const calls = [];
+  const restore = mockFetchNb(calls, CUM_HTML);
+  try {
+    await handleUpdate(msg({ text: '/cover' }), env, ORIGIN);
+    await handleUpdate(msg({ text: 'https://www.naughtyblog.st/cum4k-juniper-ren-wild-ride/' }), env, ORIGIN);
+    const sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.step, 'cover_making');
+    const dispatch = calls.find((c) => c.url.includes('/dispatches'));
+    assert.equal(dispatch.body.client_payload.kind, 'cover_maker');
+  } finally { restore(); }
+});
+
+test('phase2 edit_cover replace: own photo re-dispatches FullHD+watermark, coverUrl cleared', async () => {
+  const env = mockEnv(); env.AUTO_KEY = 'autokey';
+  const calls = [];
+  const restore = mockFetchNb(calls, CUM_HTML);
+  try {
+    await handleUpdate(msg({ text: 'https://www.naughtyblog.st/cum4k-juniper-ren-wild-ride/' }), env, ORIGIN);
+    await handleUpdate(cb('edit_cover'), env, ORIGIN);
+    const before = calls.filter((c) => c.url.includes('/dispatches')).length;
+    await handleUpdate(msg({ photo: [{ file_id: 'small' }, { file_id: 'MYCOVER' }] }), env, ORIGIN);
+    const sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.step, 'edit_preview');
+    assert.equal(sess.data.coverFileId, 'MYCOVER');
+    assert.equal(sess.data.coverUrl, '');
+    const dispatches = calls.filter((c) => c.url.includes('/dispatches'));
+    assert.equal(dispatches.length, before + 1);
+    const payload = dispatches.at(-1).body.client_payload;
+    assert.equal(payload.cover_file_id, 'MYCOVER');
+    assert.equal(payload.cover_url, '');
+    assert.equal(payload.wm_pos, 'tl');
+    const rec = JSON.parse(env._store.get(metaKey(sess.auto.filmKey)));
+    assert.equal(rec.edited, true);
+    assert.equal(rec.meta.coverFileId, 'MYCOVER');
+  } finally { restore(); }
+});
+
+import workerDefault from '../worker.js';
+test('phase2 runner/done: stores preview ids + source_size, returns to edit_preview', async () => {
+  const env = mockEnv(); env.AUTO_KEY = 'autokey';
+  env._store.set(`sess:${U}`, JSON.stringify({
+    step: 'edit_preview', chatId: CHAT, editFlow: true, previewPending: true,
+    auto: { filmKey: 'abc', nbUrl: '', filename: '', missing: [] },
+    data: { studio: 'PornPros', stars: [], downloads: [] },
+  }));
+  const ctx = { waitUntil() {} };
+  const res = await workerDefault.fetch(new Request('https://x/runner/done', {
+    method: 'POST', headers: { 'x-runner-key': 'rk', 'content-type': 'application/json' },
+    body: JSON.stringify({
+      kind: 'cover', user_id: String(U), file_id: 'PV1',
+      message_id: 4242, source_size: '1600x900',
+    }),
+  }), env, ctx);
+  assert.equal(res.status, 200);
+  const sess = JSON.parse(env._store.get(`sess:${U}`));
+  assert.equal(sess.step, 'edit_preview');
+  assert.equal(sess.previewFileId, 'PV1');
+  assert.equal(sess.previewMsgId, 4242);
+  assert.equal(sess.previewSourceSize, '1600x900');
+  assert.equal(sess.previewPending, false);
 });

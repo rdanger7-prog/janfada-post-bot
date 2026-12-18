@@ -124,6 +124,7 @@ export function panelKeyboard() {
   return {
     inline_keyboard: [
       [btn('➕ ساخت پست جدید', 'new', 'primary')],
+      [btn('🤖 ساخت خودکار از ناتی‌بلاگ', 'nb_new', 'success')],
       [btn('🔎 پیدا کردن آلبوم عکس /cover', 'cover_maker', 'primary')],
       [btn('💾 بکاپ گرفتن', 'bk_go', 'success')],
       [btn('♻️ بازیابی کانال', 'rs_menu', 'primary'), btn('💾 وضعیت بکاپ', 'bk_menu')],
@@ -173,6 +174,27 @@ export function previewKeyboard() {
     inline_keyboard: [
       [btn('📢 انتشار در کانال', 'publish', 'success')],
       [btn('✏️ ساخت از اول', 'restart', 'primary'), btn('❌ لغو', 'cancel', 'danger')],
+    ],
+  };
+}
+
+// Phase 2 editable preview (Carter rule 8): one glass button per film
+// field + final «ثبت». Spoiler toggle included (cover censor).
+export function editPreviewKeyboard(data = {}, hasLinks = false) {
+  const newOn = data.newRelease !== false;
+  const spoilerOn = !!data.spoiler;
+  return {
+    inline_keyboard: [
+      [btn('🖼 تعویض کاور', 'edit_cover', 'primary')],
+      [btn('🏢 شرکت', 'edit_studio')],
+      [btn('🎬 عنوان', 'edit_title')],
+      [btn('⭐ بازیگرها', 'edit_stars')],
+      [btn('📅 تاریخ', 'edit_date')],
+      [btn(`🔥 فیلم جدید: ${newOn ? 'روشن ✅' : 'خاموش ⬜'}`, 'edit_new', newOn ? 'success' : undefined)],
+      [btn(`🙈 سانسور: ${spoilerOn ? 'روشن ✅' : 'خاموش ⬜'}`, 'edit_spoiler', spoilerOn ? 'success' : undefined)],
+      [btn('📌 پی‌نوشت', 'edit_note')],
+      [btn('✅ ثبت', 'edit_submit', 'success')],
+      cancelRow(),
     ],
   };
 }
@@ -236,6 +258,393 @@ export function coverWatchKeyboard(jobId) {
 const skipKeyboard = (cb) => ({ inline_keyboard: [[btn('⏭ رد کن', cb)], cancelRow()] });
 const cancelKeyboard = () => ({ inline_keyboard: [cancelRow()] });
 
+// ================================================================ Phase 2
+// NaughtyBlog extraction, Worker-side (synchronous) so the downloader can
+// prefill the film filename from the /internal/extract response. Cover
+// processing stays in the runner (process_cover.py, Full HD + watermark).
+// Carter rules 1-9: Site 1 name = main studio, 2 names = first sub-series
+// + second main, site names written joined everywhere; stars keep spaces
+// and under-cover-line order; date from Released; cover = first content
+// image; title after stars + ' - ' under the cover; Categories ignored;
+// filename '@Janfadaxxx ' + under-cover line verbatim + '.mp4'.
+
+// Evil Angel -> EvilAngel, Cum 4K -> Cum4k, PornPros -> PornPros.
+export function joinSiteName(name) {
+  const tokens = String(name ?? '').replace(/['’`]/g, '')
+    .split(/[^A-Za-z0-9]+/).filter(Boolean);
+  return tokens.map((t) => {
+    if (/^\d+[A-Za-z]+$/.test(t)) return t.toLowerCase(); // 4K -> 4k
+    if (/^[a-z]/.test(t)) return t.charAt(0).toUpperCase() + t.slice(1);
+    return t;
+  }).join('');
+}
+
+const NB_HOSTS = new Set([
+  'naughtyblog.st', 'www.naughtyblog.st',
+  'naughtyblog.me', 'www.naughtyblog.me',
+]);
+const NB_RESERVED = new Set(['category', 'tag', 'page', 'search', 'author', 'site', 'cast', 'wp-admin', 'wp-content', 'feed']);
+
+// Normalized film slug from a NaughtyBlog URL, '' for anything else
+// (SSRF allowlist: only the two NB domains, optional www).
+export function slugFromNbUrl(url) {
+  try {
+    const u = new URL(String(url ?? '').trim());
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return '';
+    if (!NB_HOSTS.has(u.hostname.toLowerCase())) return '';
+    const seg = u.pathname.split('/').filter(Boolean);
+    if (!seg.length || seg.some((s) => NB_RESERVED.has(s.toLowerCase()))) return '';
+    const slug = decodeURIComponent(seg.at(-1)).toLowerCase().replace(/\.html?$/, '');
+    return /^[a-z0-9][a-z0-9-]*$/.test(slug) ? slug : '';
+  } catch { return ''; }
+}
+
+export function isNaughtyBlogUrl(url) {
+  return isHttpsUrl(url) && !!slugFromNbUrl(url);
+}
+
+// film_key: sha256 hex, first 16 chars, of the normalized slug. The
+// downloader never computes this; it receives it from /internal/extract.
+export async function filmKeyFromNbUrl(url) {
+  const slug = slugFromNbUrl(url);
+  if (!slug) return '';
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(slug));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
+}
+
+function decodeEntities(s) {
+  return String(s ?? '')
+    .replace(/&amp;/gi, '&')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>');
+}
+
+const cleanLine = (s) => decodeEntities(s).replace(/\s+/g, ' ').trim();
+
+function htmlToLines(html) {
+  let h = String(html ?? '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '\n')
+    .replace(/<style[\s\S]*?<\/style>/gi, '\n')
+    .replace(/<!--[\s\S]*?-->/g, ' ');
+  h = h.replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|h[1-6]|tr|article|section|header|footer)>/gi, '\n')
+    .replace(/<img\b[^>]*>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ');
+  return decodeEntities(h).split('\n')
+    .map((l) => l.replace(/\s+/g, ' ').trim()).filter(Boolean);
+}
+
+function markdownToLines(md) {
+  let t = String(md ?? '');
+  t = t.replace(/!\[[^\]]*\]\([^)]*\)/g, '\n');            // images out
+  t = t.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');           // links -> text
+  t = t.replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/^\s*>\s?/gm, '');
+  return decodeEntities(t).split('\n')
+    .map((l) => l.replace(/\s+/g, ' ').trim()).filter(Boolean);
+}
+
+function metaTag(html, attr, val) {
+  const esc = val.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  for (const re of [
+    new RegExp(`<meta[^>]+${attr}=["']${esc}["'][^>]+content=["']([^"']+)`, 'i'),
+    new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]+${attr}=["']${esc}["']`, 'i'),
+  ]) {
+    const m = String(html).match(re);
+    if (m) return cleanLine(m[1]);
+  }
+  return '';
+}
+
+const JUNK_IMG = /(logo|avatar|icon|favicon|banner|sprite|placeholder|emoji|gravatar|spinner|loading)/i;
+
+function resolveImg(src, baseUrl) {
+  if (!String(src ?? '').trim()) return '';
+  try {
+    const u = new URL(decodeEntities(src).trim(), baseUrl || undefined);
+    return (u.protocol === 'https:' || u.protocol === 'http:') ? u.href : '';
+  } catch { return ''; }
+}
+
+function pickCover(candidates, fallback) {
+  const clean = candidates.filter(Boolean);
+  return clean.find((u) => /wp-content\/uploads/i.test(u)) || clean[0] || fallback || '';
+}
+
+function coverFromHtml(html, baseUrl) {
+  const article = String(html).match(/<article[\s\S]*?<\/article>/i)?.[0] || String(html);
+  const candidates = [];
+  for (const m of article.matchAll(/<img\b[^>]*>/gi)) {
+    const tag = m[0];
+    const attr = (name) => tag.match(new RegExp(`${name}=["']([^"']+)["']`, 'i'))?.[1] || '';
+    let src = attr('data-src') || attr('data-lazy-src') || attr('data-original') || attr('src');
+    const srcset = attr('srcset') || attr('data-srcset');
+    if (srcset) {
+      // Largest srcset variant wins (Full HD cover source).
+      let bestW = -1;
+      for (const part of srcset.split(',')) {
+        const [u, w] = part.trim().split(/\s+/);
+        const width = parseInt(w) || 0;
+        if (u && width > bestW) { bestW = width; src = u; }
+      }
+    }
+    if (!src || src.startsWith('data:')) continue;
+    if (JUNK_IMG.test(`${src} ${attr('alt')} ${attr('class')}`)) continue;
+    const resolved = resolveImg(src, baseUrl);
+    if (resolved) candidates.push(resolved);
+  }
+  const og = resolveImg(metaTag(html, 'property', 'og:image'), baseUrl)
+    || resolveImg(metaTag(html, 'name', 'twitter:image'), baseUrl);
+  return pickCover(candidates, og);
+}
+
+function coverFromMarkdown(md, baseUrl) {
+  const candidates = [];
+  for (const m of String(md).matchAll(/!\[[^\]]*\]\(([^)\s]+)[^)]*\)/g)) {
+    if (JUNK_IMG.test(m[1])) continue;
+    const resolved = resolveImg(m[1], baseUrl);
+    if (resolved) candidates.push(resolved);
+  }
+  return pickCover(candidates, '');
+}
+
+const MONTHS = {
+  january: 1, jan: 1, february: 2, feb: 2, march: 3, mar: 3, april: 4, apr: 4,
+  may: 5, june: 6, jun: 6, july: 7, jul: 7, august: 8, aug: 8,
+  september: 9, sep: 9, sept: 9, october: 10, oct: 10, november: 11, nov: 11,
+  december: 12, dec: 12,
+};
+
+// 'December 16, 2026' / '16 December 2026' / ISO -> 'YYYY-MM-DD' or ''.
+export function parseReleasedDate(s) {
+  const t = cleanLine(s);
+  let m = t.match(/([A-Za-z]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})/);
+  if (m && MONTHS[m[1].toLowerCase()]) {
+    return parseDate(`${m[3]}-${MONTHS[m[1].toLowerCase()]}-${m[2]}`) || '';
+  }
+  m = t.match(/(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+)\.?,?\s+(\d{4})/);
+  if (m && MONTHS[m[2].toLowerCase()]) {
+    return parseDate(`${m[3]}-${MONTHS[m[2].toLowerCase()]}-${m[1]}`) || '';
+  }
+  return parseDate(t) || '';
+}
+
+const NB_LABELS = 'Site|Studio|Cast|Released|Categories|Posted|Director|Duration';
+function trimAtNextLabel(v) {
+  return String(v ?? '').split(new RegExp(`\\b(?:${NB_LABELS})\\s*:`, 'i'))[0].trim();
+}
+
+function labelValue(lines, labels) {
+  const re = new RegExp(`^(?:${labels})\\s*:\\s*(.*)$`, 'i');
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(re);
+    if (!m) continue;
+    if (m[1].trim()) return trimAtNextLabel(m[1]);
+    const next = lines[i + 1] || '';
+    if (next && !new RegExp(`^(?:${NB_LABELS})\\s*:`, 'i').test(next)) return trimAtNextLabel(next);
+    return '';
+  }
+  // Inline fallback: '... Site: Evil Angel Cast: ...' on one line.
+  const m = lines.join('\n').match(new RegExp(`(?:^|\\s)(?:${labels})\\s*:\\s*([^\\n]+)`, 'i'));
+  return m ? trimAtNextLabel(m[1]) : '';
+}
+
+const splitStars = (s) => String(s ?? '')
+  .split(/\s*,\s*|\s+&\s+/)
+  .map((x) => x.trim().replace(/\.$/, '')).filter(Boolean);
+
+// Under-cover line: 'Star A, Star B & Star C - Title'. When the Cast line
+// is known, the left side must contain at least one cast name (rejects
+// nav/related-post lines); star order = this line's order (rule 9).
+function findUnderCoverLine(lines, castStars) {
+  let best = null;
+  for (const line of lines) {
+    if (new RegExp(`^(?:${NB_LABELS}|Title|URL Source|Markdown Content)\\s*:`, 'i').test(line)) continue;
+    const m = line.match(/^(.+?)\s+[-–—]\s+(.+)$/);
+    if (!m) continue;
+    const left = m[1].trim();
+    const right = m[2].trim();
+    if (left.length > 220 || right.length < 2 || right.length > 160) continue;
+    const matched = castStars.filter((s) => left.toLowerCase().includes(s.toLowerCase())).length;
+    const leftStars = splitStars(left);
+    const nameShape = leftStars.length >= 1 && leftStars.every((s) =>
+      /^[A-Z][A-Za-z'’.-]*( [A-Z0-9][A-Za-z'’.-]*)*$/.test(s) && s.split(' ').length <= 4);
+    if (castStars.length ? matched === 0 : !nameShape) continue;
+    const score = matched * 10 + (nameShape ? 1 : 0);
+    if (!best || score > best.score) {
+      best = { score, line, stars: leftStars, title: right };
+    }
+  }
+  return best;
+}
+
+// Fallback title/studio from og:title / h1 / jina 'Title:' line:
+// 'Studio - Stars - Title' or 'Stars - Title' or 'Studio - Title'.
+function parseTitleFallback(raw, castStars) {
+  const t = cleanLine(raw)
+    .replace(/\s*[-|]\s*(naughty\s*blog.*|nablog.*)$/i, '').trim();
+  if (!t) return { studio: '', title: '' };
+  const parts = t.split(/\s+[-–—|]\s+/).map((p) => p.trim()).filter(Boolean);
+  const hasStar = (p) => castStars.some((s) => p.toLowerCase().includes(s.toLowerCase()));
+  if (parts.length >= 3) {
+    return { studio: parts[0], title: parts.slice(2).join(' - ') };
+  }
+  if (parts.length === 2) {
+    return hasStar(parts[0])
+      ? { studio: '', title: parts[1] }
+      : { studio: parts[0], title: parts[1] };
+  }
+  return { studio: '', title: hasStar(t) ? '' : t };
+}
+
+export function computeMissing(meta, { underCover = true } = {}) {
+  const missing = [];
+  if (!meta?.studio) missing.push('studio');
+  if (!meta?.title) missing.push('title');
+  if (!meta?.stars?.length) missing.push('stars');
+  if (!meta?.date) missing.push('date');
+  if (!meta?.coverUrl && !meta?.coverFileId) missing.push('coverUrl');
+  if (underCover && !meta?.underCoverLine) missing.push('underCoverLine');
+  return missing;
+}
+
+export function filmFilename(stars, title, underCoverLine) {
+  let line = String(underCoverLine ?? '').trim();
+  if (!line) {
+    const names = (stars || []).map((s) => String(s).trim()).filter(Boolean);
+    const starPart = names.length > 1
+      ? `${names.slice(0, -1).join(', ')} & ${names.at(-1)}`
+      : (names[0] || '');
+    line = [starPart, String(title ?? '').trim()].filter(Boolean).join(' - ');
+  }
+  if (!line) return '';
+  const safe = line.replace(/[\\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim();
+  return safe ? `@Janfadaxxx ${safe}.mp4` : '';
+}
+
+// Pure parser: NaughtyBlog page HTML or r.jina.ai markdown -> film meta.
+export function parseNaughtyBlogPage(input, url = '') {
+  const raw = String(input ?? '');
+  const isHtml = /<\s*(html|body|article|div|p|img|meta|h1|title)\b/i.test(raw);
+  const lines = isHtml ? htmlToLines(raw) : markdownToLines(raw);
+
+  const siteRaw = labelValue(lines, 'Site|Studio');
+  const siteNames = siteRaw.split(',').map((s) => s.trim()).filter(Boolean);
+  let studio = '';
+  let series = '';
+  if (siteNames.length === 1) studio = joinSiteName(siteNames[0]);
+  else if (siteNames.length >= 2) {
+    series = joinSiteName(siteNames[0]);   // first = sub-series
+    studio = joinSiteName(siteNames[1]);   // second = main studio
+  }
+
+  const castStars = splitStars(labelValue(lines, 'Cast'));
+  const date = parseReleasedDate(labelValue(lines, 'Released'));
+  // Categories: deliberately ignored (rule 6).
+
+  const under = findUnderCoverLine(lines, castStars);
+  const titleRaw = isHtml
+    ? (metaTag(raw, 'property', 'og:title')
+      || cleanLine(raw.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1]?.replace(/<[^>]+>/g, ' ') || '')
+      || cleanLine(raw.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] || ''))
+    : (lines.find((l) => /^Title\s*:/i.test(l))?.replace(/^Title\s*:\s*/i, '') || '');
+  const fallback = parseTitleFallback(titleRaw, castStars);
+
+  const title = under?.title || fallback.title || '';
+  if (!studio && fallback.studio) studio = joinSiteName(fallback.studio);
+  const stars = under?.stars?.length ? under.stars : castStars;
+  const coverUrl = isHtml ? coverFromHtml(raw, url) : coverFromMarkdown(raw, url);
+  const underCoverLine = under?.line || '';
+  const meta = {
+    studio, series, title, stars, date, coverUrl, underCoverLine,
+    filename: filmFilename(stars, title, underCoverLine),
+    missing: [],
+  };
+  meta.missing = computeMissing(meta);
+  return meta;
+}
+
+export function nbUrlVariants(url) {
+  let u;
+  try { u = new URL(String(url).trim()); } catch { return []; }
+  const hosts = [];
+  for (const h of [u.hostname.toLowerCase(), 'naughtyblog.st', 'www.naughtyblog.st',
+    'naughtyblog.me', 'www.naughtyblog.me']) {
+    if (!hosts.includes(h)) hosts.push(h);
+  }
+  return hosts.map((h) => `https://${h}${u.pathname}`);
+}
+
+function nbMarkerCount(text) {
+  const plain = /</.test(text) ? htmlToLines(text).join('\n') : String(text);
+  const found = new Set();
+  for (const m of plain.matchAll(/(?:^|\n|\s)(Site|Cast|Released)\s*:/gi)) {
+    found.add(m[1].toLowerCase());
+  }
+  return found.size;
+}
+
+const metaScore = (meta) => ['studio', 'title', 'date', 'coverUrl']
+  .filter((k) => meta?.[k]).length + (meta?.stars?.length ? 1 : 0);
+
+// Fetch + parse a NaughtyBlog page from the Worker: domain variants with
+// browser headers, marker validation (not just HTTP 200), r.jina.ai
+// markdown fallback. Returns { meta|null, diag[] }.
+export async function fetchNaughtyBlog(env, url) {
+  const diag = [];
+  const timeout = Number(env?.NB_TIMEOUT_MS) || 8000;
+  const headers = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Referer': 'https://www.google.com/',
+  };
+  let best = null;
+  const consider = (text, finalUrl) => {
+    const meta = parseNaughtyBlogPage(text, finalUrl);
+    const score = metaScore(meta);
+    if (!best || score > best.score) best = { meta, score };
+    return score;
+  };
+  for (const variant of nbUrlVariants(url)) {
+    const host = new URL(variant).hostname;
+    try {
+      const res = await fetch(variant, {
+        headers, redirect: 'follow', signal: AbortSignal.timeout(timeout),
+      });
+      const text = (await res.text()).slice(0, 2 * 1024 * 1024);
+      const markers = nbMarkerCount(text);
+      diag.push(`${host} → ${res.status}${markers >= 2 ? '، نشانگرها هست' : `، نشانگر کافی نیست (${markers})`}`);
+      if (res.status !== 200 || markers < 2) continue;
+      if (consider(text, res.url || variant) >= 5) break;
+    } catch (e) {
+      diag.push(`${host} → خطا: ${String(e.message || e).slice(0, 120)}`);
+    }
+  }
+  if (!best || best.score < 4) {
+    try {
+      const res = await fetch(`https://r.jina.ai/${url}`, {
+        headers: { ...headers, Accept: 'text/plain' },
+        redirect: 'follow', signal: AbortSignal.timeout(Math.max(timeout, 12000)),
+      });
+      const text = (await res.text()).slice(0, 2 * 1024 * 1024);
+      const markers = nbMarkerCount(text);
+      diag.push(`r.jina.ai → ${res.status}${markers >= 2 ? '، نشانگرها هست' : `، نشانگر کافی نیست (${markers})`}`);
+      if (res.status === 200 && markers >= 2) consider(text, url);
+    } catch (e) {
+      diag.push(`r.jina.ai → خطا: ${String(e.message || e).slice(0, 120)}`);
+    }
+  }
+  return { meta: best?.meta || null, diag };
+}
+
 // ---------------------------------------------------------------- telegram
 async function tg(env, method, payload) {
   if (!env.BOT_TOKEN) throw new Error('BOT_TOKEN تنظیم نشده است');
@@ -287,14 +696,14 @@ function admins(env) {
 
 function freshData() {
   return {
-    coverFileId: '', spoiler: false, wmPos: 'tl', newRelease: true,
+    coverFileId: '', coverUrl: '', spoiler: false, wmPos: 'tl', newRelease: true,
     studio: '', series: '', title: '', date: '', stars: [],
     qualityMode: '', screenshots: '', teaser: '', downloads: [], note: '',
   };
 }
 
 // ---------------------------------------------------------------- dispatch
-async function dispatchCover(env, origin, userId, sess) {
+async function dispatchCover(env, origin, userId, sess, opts = {}) {
   if (!env.GH_TOKEN || !env.GH_REPO) {
     return { ok: false, error: 'GH_TOKEN یا GH_REPO روی ورکر تنظیم نشده است.' };
   }
@@ -313,10 +722,15 @@ async function dispatchCover(env, origin, userId, sess) {
         kind: 'cover',
         user_id: String(userId),
         chat_id: String(sess.chatId),
-        cover_file_id: sess.data.coverFileId,
+        cover_file_id: sess.data.coverFileId || '',
+        // Phase 2: NaughtyBlog cover URL when Carter has not replaced the
+        // cover with his own photo. NOTE: GitHub client_payload allows at
+        // most 10 top-level properties — this payload is exactly 10.
+        cover_url: sess.data.coverFileId ? '' : (opts.coverUrl ?? sess.data.coverUrl ?? ''),
         spoiler: sess.data.spoiler ? '1' : '0',
         wm_pos: WM_POSITIONS.includes(sess.data.wmPos) ? sess.data.wmPos : 'tl',
         caption: sess.caption,
+        reply_markup: opts.replyMarkup || null,
         base: origin,
       },
     }),
@@ -441,6 +855,7 @@ const HELP =
   '⏭ هر مرحله دکمه «رد کن» داره؛ کاور رو رد کنی پست متنی می‌شه.\n' +
   '👀 آخرش پیش‌نمایش پست رو می‌بینی و با دکمه 📢 انتشار، مستقیم توی کانال منتشر می‌شه.\n' +
   '❌ هر لحظه با دکمه لغو می‌تونی ساخت پست رو متوقف کنی.\n\n' +
+  '🤖 «ساخت خودکار از ناتی‌بلاگ» (/auto): فقط لینک ناتی‌بلاگ رو بفرست؛ شرکت، عنوان، بازیگرها، تاریخ و کاور خودکار خونده می‌شن و پیش‌نمایش قابل ویرایش میاد. لینک ناتی‌بلاگ رو مستقیم هم بفرستی همین کار رو می‌کنه.\n' +
   '🔎 «پیدا کردن آلبوم عکس» (/cover): لینک ناتی‌بلاگ فیلم رو بفرست؛ ربات توی ۴ سایت گالری دنبال آلبومش می‌گرده و لینک صفحه آلبوم رو می‌فرسته تا خودت دانلود کنی.\n' +
   '💾 «بکاپ گرفتن»: فایل بکاپ همه پست‌های ذخیره‌شده کانال اصلی رو همون لحظه برات می‌فرسته.\n' +
   '♻️ «بازیابی کانال»: اگه کانال اصلی مسدود شد، همه پست‌ها به همون ترتیب میرن توی کانال جدید.';
@@ -451,13 +866,14 @@ const HELP =
 // ensureCommands() refreshes automatically on any admin interaction.
 export const COMMANDS = [
   { command: 'start', description: '➕ پنل ساخت پست' },
+  { command: 'auto', description: '🤖 ساخت خودکار از ناتی‌بلاگ' },
   { command: 'cover', description: '🔎 پیدا کردن آلبوم عکس /cover' },
   { command: 'backup', description: '💾 بکاپ کانال' },
   { command: 'restore', description: '♻️ بازیابی کانال' },
   { command: 'help', description: 'ℹ️ راهنما' },
   { command: 'cancel', description: '❌ لغو ساخت پست' },
 ];
-export const COMMANDS_VERSION = 'v4-album-links';
+export const COMMANDS_VERSION = 'v5-auto-nb';
 export async function ensureCommands(env) {
   const key = `cmds:${COMMANDS_VERSION}`;
   try {
@@ -1150,19 +1566,32 @@ async function saveDraft(env, draft) {
 }
 
 async function notifyDraft(env, draft) {
+  const hasMeta = !!draft.meta;
+  const candidates = draft.attachCandidates || [];
   const lines = [
     '🤖 <b>پیش‌نویس پست جدید آماده‌ست</b>',
     draft.title ? `🎬 <code>${escapeHtml(draft.title)}</code>` : '',
     '',
     '✅ اسکرین‌شات، تیزر، ویدیو و لینک مستقیم توی آرشیو ثبت و لینک‌هاشون ساخته شد.',
-    'برای ادامه (کاور و اطلاعات فیلم) دکمه زیر رو بزن 👇',
+    hasMeta
+      ? '✅ اطلاعات فیلم و کاور از ناتی‌بلاگ به پیش‌نویس چسبیده؛ مستقیم پیش‌نمایش قابل ویرایش میاد.'
+      : 'برای ادامه (کاور و اطلاعات فیلم) دکمه زیر رو بزن 👇',
+    (!hasMeta && candidates.length)
+      ? '⚠️ مشخص نیست این لینک‌ها مال کدوم فیلم استخراج‌شده‌ست؛ اگه یکیشونه، دکمه‌ش رو بزن تا اطلاعات و کاورش بچسبه 👇'
+      : '',
   ].filter(Boolean).join('\n');
+  const rows = [[btn('✏️ ادامه ساخت پست', `draft_resume:${draft.jobId}`, 'primary')]];
+  if (!hasMeta) {
+    for (const c of candidates.slice(0, 5)) {
+      const label = [c.studio, c.title].filter(Boolean).join(' • ') || c.filmKey;
+      rows.push([btn(`📌 بچسبون: ${label.slice(0, 48)}`,
+        attachCallback(draft.jobId, c.filmKey), 'success')]);
+    }
+  }
   let sent = 0;
   for (const admin of admins(env)) {
     try {
-      await send(env, admin, lines, { inline_keyboard: [
-        [btn('✏️ ادامه ساخت پست', `draft_resume:${draft.jobId}`, 'primary')],
-      ] });
+      await send(env, admin, lines, { inline_keyboard: rows });
       sent++;
     } catch (e) { console.error(`draft notify ${admin}: ${e.message}`); }
   }
@@ -1184,14 +1613,72 @@ export async function handleInternalDraft(request, env) {
       return Response.json({ ok: false, error: `bad_link_${k}` }, { status: 400 });
     }
   }
+  // Phase 2 merge inputs (all optional; Phase 1 payloads unchanged).
+  let filmKey = String(body.film_key || '').trim();
+  if (filmKey && !/^[A-Za-z0-9_-]{1,64}$/.test(filmKey)) {
+    return Response.json({ ok: false, error: 'bad_film_key' }, { status: 400 });
+  }
+  const nbUrl = String(body.nb_url || '').trim();
+  if (nbUrl && !isNaughtyBlogUrl(nbUrl)) {
+    return Response.json({ ok: false, error: 'bad_nb_url' }, { status: 400 });
+  }
+  if (!filmKey && nbUrl) filmKey = await filmKeyFromNbUrl(nbUrl);
+  const snapshot = sanitizeMetadata(body.metadata);
+
+  // Resolve metadata: exact film_key match with a ready meta record, or
+  // the payload snapshot (KV meta may not be visible yet — eventual
+  // consistency — so the snapshot creates/refreshes the record).
+  let resolvedMeta = null;
+  let resolvedRec = filmKey ? await loadMetaRec(env, filmKey) : null;
+  if (resolvedRec?.status === 'ready') {
+    resolvedMeta = resolvedRec.meta;
+  } else if (snapshot && resolvedRec?.status !== 'published') {
+    if (filmKey) {
+      const { rec } = await upsertMeta(env, {
+        filmKey, slug: nbUrl ? slugFromNbUrl(nbUrl) : '', nbUrl, meta: snapshot,
+      });
+      resolvedRec = rec;
+      resolvedMeta = rec.meta;
+    } else {
+      resolvedMeta = snapshot;
+    }
+  }
+
   const existing = await loadDraft(env, jobId);
   if (existing) {
-    if (!existing.notified && existing.status !== 'published') {
+    // Dedupe re-POST: fill empty fields only; never overwrite Carter's
+    // edits or an active session.
+    let changed = false;
+    let newlyAttached = false;
+    if (!existing.filmKey && filmKey) { existing.filmKey = filmKey; changed = true; }
+    if (!existing.nbUrl && nbUrl) { existing.nbUrl = nbUrl; changed = true; }
+    if (!existing.meta && resolvedMeta && existing.status !== 'published') {
+      existing.meta = resolvedMeta;
+      existing.attachCandidates = [];
+      if (!existing.title && resolvedMeta.title) existing.title = resolvedMeta.title;
+      changed = true;
+      newlyAttached = true;
+    }
+    if (!existing.title && body.title) {
+      existing.title = String(body.title).trim().slice(0, 120);
+      changed = true;
+    }
+    if (changed) await saveDraft(env, existing);
+    if (newlyAttached && resolvedRec && !resolvedRec.draftJobId) {
+      resolvedRec.draftJobId = jobId;
+      await saveMetaRec(env, resolvedRec).catch(() => {});
+    }
+    if ((!existing.notified || newlyAttached) && existing.status !== 'published') {
       const sent = await notifyDraft(env, existing);
       if (sent) { existing.notified = true; await saveDraft(env, existing); }
-      else return Response.json({ ok: false, error: 'notify_failed', deduped: true }, { status: 502 });
+      else if (!existing.notified) {
+        return Response.json({ ok: false, error: 'notify_failed', deduped: true }, { status: 502 });
+      }
     }
-    return Response.json({ ok: true, deduped: true, status: existing.status });
+    return Response.json({
+      ok: true, deduped: true, status: existing.status,
+      merged: !!existing.meta,
+    });
   }
   const draft = {
     jobId,
@@ -1199,19 +1686,61 @@ export async function handleInternalDraft(request, env) {
       screenshot: String(links.screenshot).trim(), teaser: String(links.teaser).trim(),
       video: String(links.video).trim(), direct: String(links.direct).trim(),
     },
-    title: String(body.title || '').trim().slice(0, 120),
+    title: String(body.title || '').trim().slice(0, 120) || resolvedMeta?.title || '',
     label: String(body.label || '').trim().slice(0, 20),
+    filmKey: filmKey || null,
+    nbUrl: nbUrl || resolvedRec?.nbUrl || '',
+    meta: resolvedMeta,
+    attachCandidates: [],
     status: 'pending', notified: false, claimedBy: null, createdAt: Date.now(),
   };
+  if (resolvedMeta && resolvedRec && !resolvedRec.draftJobId) {
+    resolvedRec.draftJobId = jobId;
+    await saveMetaRec(env, resolvedRec).catch(() => {});
+  }
+  if (!resolvedMeta) {
+    // Ambiguous: links arrived with no film_key but ready extractions
+    // exist — offer attach buttons instead of guessing.
+    const ready = await listReadyMetas(env, jobId);
+    draft.attachCandidates = ready.map((r) => ({
+      filmKey: r.filmKey, studio: r.meta?.studio || '', title: r.meta?.title || '',
+    }));
+  }
   await saveDraft(env, draft);
   const sent = await notifyDraft(env, draft);
   if (!sent) return Response.json({ ok: false, error: 'notify_failed' }, { status: 502 });
   draft.notified = true;
   await saveDraft(env, draft);
-  return Response.json({ ok: true, deduped: false, status: draft.status });
+  return Response.json({
+    ok: true, deduped: false, status: draft.status, merged: !!draft.meta,
+    attach_candidates: (draft.attachCandidates || []).length,
+  });
 }
 
-async function activateDraft(env, userId, chatId, draft) {
+async function activateDraft(env, userId, chatId, draft, origin) {
+  if (draft.meta) {
+    // Merged Phase 2 draft: metadata + cover + links all present, so go
+    // straight to the editable preview (no cover/metadata stages).
+    const sess = {
+      step: 'edit_preview', chatId, draftJobId: draft.jobId, editFlow: true,
+      auto: {
+        filmKey: draft.filmKey || '',
+        nbUrl: draft.nbUrl || '',
+        filename: draft.meta.filename || '',
+        missing: draft.meta.missing || [],
+      },
+      data: dataFromMeta(draft.meta, { ...draft.links, label: draft.label || '' }),
+    };
+    await saveSession(env, userId, sess);
+    draft.status = 'active';
+    draft.claimedBy = String(userId);
+    await saveDraft(env, draft);
+    if (draft.meta.missing?.length) {
+      await send(env, chatId,
+        `⚠️ این مشخصات پیدا نشد: <b>${escapeHtml(missingText(draft.meta.missing))}</b>\nبا دکمه‌های زیر پیش‌نمایش می‌تونی کاملشون کنی 👇`);
+    }
+    return renderEditPreview(env, origin, userId, sess, { forceNew: true });
+  }
   const sess = {
     step: 'cover', chatId, draftJobId: draft.jobId,
     data: {
@@ -1232,6 +1761,418 @@ async function activateDraft(env, userId, chatId, draft) {
     '🖼 <b>مرحله ۱:</b> عکس کاور فیلم رو بفرست.\nاگه کاور نمی‌خوای «رد کن» رو بزن تا پست متنی بشه.',
     skipKeyboard('skip_cover'));
 }
+
+// ---- Phase 2: film metadata store + editable preview + merge ----
+// meta:<film_key> records extraction results (TTL 7d) so the downloader
+// draft (links) and Carter's intake (metadata+cover) can merge in either
+// order. Carter's edits (edited:true) are never overwritten by re-extract.
+export const metaKey = (filmKey) => `meta:${filmKey}`;
+const META_TTL = 7 * 24 * 3600;
+
+async function loadMetaRec(env, filmKey) {
+  if (!filmKey) return null;
+  try {
+    const raw = await env.POSTBOT_KV.get(metaKey(filmKey));
+    return raw ? JSON.parse(raw) : null;
+  } catch { return null; }
+}
+
+async function saveMetaRec(env, rec) {
+  rec.updatedAt = Date.now();
+  await env.POSTBOT_KV.put(metaKey(rec.filmKey), JSON.stringify(rec), { expirationTtl: META_TTL });
+}
+
+const META_SCALARS = ['studio', 'series', 'title', 'date', 'coverUrl', 'coverFileId',
+  'underCoverLine', 'filename', 'note', 'wmPos'];
+function mergeMetaFields(base = {}, incoming = {}) {
+  const merged = { ...base };
+  for (const k of META_SCALARS) if (incoming[k]) merged[k] = incoming[k];
+  if (incoming.stars?.length) merged.stars = incoming.stars;
+  if (incoming.newRelease !== undefined) merged.newRelease = incoming.newRelease;
+  if (incoming.spoiler !== undefined) merged.spoiler = incoming.spoiler;
+  merged.missing = computeMissing(merged);
+  return merged;
+}
+
+async function upsertMeta(env, { filmKey, slug, nbUrl, meta }) {
+  const existing = await loadMetaRec(env, filmKey);
+  if (existing?.edited) {
+    // Carter's edits win; only refresh the source link/timestamp.
+    if (nbUrl) existing.nbUrl = nbUrl;
+    await saveMetaRec(env, existing);
+    return { rec: existing, deduped: true };
+  }
+  const rec = {
+    filmKey,
+    slug: slug || existing?.slug || '',
+    nbUrl: nbUrl || existing?.nbUrl || '',
+    meta: mergeMetaFields(existing?.meta || {}, meta || {}),
+    status: existing?.status === 'published' ? 'published' : 'ready',
+    edited: false,
+    draftJobId: existing?.draftJobId || null,
+    createdAt: existing?.createdAt || Date.now(),
+    updatedAt: Date.now(),
+  };
+  await saveMetaRec(env, rec);
+  return { rec, deduped: !!existing };
+}
+
+export function sanitizeMetadata(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const m = (raw.meta && typeof raw.meta === 'object') ? raw.meta : raw;
+  const meta = {
+    studio: joinSiteName(String(m.studio || '').slice(0, 80)),
+    series: joinSiteName(String(m.series || '').slice(0, 80)),
+    title: String(m.title || '').trim().slice(0, 200),
+    stars: Array.isArray(m.stars)
+      ? m.stars.map((s) => String(s).trim()).filter(Boolean).slice(0, 20) : [],
+    date: parseReleasedDate(m.date || ''),
+    coverUrl: isHttpsUrl(m.coverUrl || m.cover_url || '') ? String(m.coverUrl || m.cover_url).trim() : '',
+    coverFileId: String(m.coverFileId || ''),
+    underCoverLine: String(m.underCoverLine || '').trim().slice(0, 300),
+    filename: String(m.filename || '').trim().slice(0, 300),
+    note: String(m.note || '').slice(0, 500),
+    newRelease: m.newRelease !== false,
+    spoiler: !!m.spoiler,
+    wmPos: WM_POSITIONS.includes(m.wmPos) ? m.wmPos : 'tl',
+  };
+  if (!meta.filename) meta.filename = filmFilename(meta.stars, meta.title, meta.underCoverLine);
+  meta.missing = computeMissing(meta);
+  const empty = !meta.studio && !meta.title && !meta.stars.length && !meta.date && !meta.coverUrl;
+  return empty ? null : meta;
+}
+
+export function linksComplete(data) {
+  const d0 = (data?.downloads || [])[0] || {};
+  return !!(data?.screenshots && data?.teaser && (d0.fileUrl || d0.url) && d0.directUrl);
+}
+
+const MISSING_FA = {
+  studio: 'شرکت', title: 'عنوان', stars: 'بازیگرها', date: 'تاریخ',
+  coverUrl: 'کاور', underCoverLine: 'خط زیر کاور (اسم فایل بازسازی شد)',
+};
+const missingText = (missing) => (missing || [])
+  .map((k) => MISSING_FA[k] || k).join('، ');
+
+function dataFromMeta(meta, links) {
+  const data = {
+    ...freshData(),
+    studio: meta.studio || '', series: meta.series || '',
+    title: meta.title || '', stars: meta.stars || [], date: meta.date || '',
+    coverUrl: meta.coverUrl || '', coverFileId: meta.coverFileId || '',
+    newRelease: meta.newRelease !== false, note: meta.note || '',
+    spoiler: !!meta.spoiler, wmPos: meta.wmPos || 'tl',
+  };
+  if (links) {
+    data.screenshots = links.screenshot || '';
+    data.teaser = links.teaser || '';
+    data.qualityMode = 'single';
+    data.downloads = [{ label: links.label || '', fileUrl: links.video || '', directUrl: links.direct || '' }];
+  }
+  return data;
+}
+
+// Persist Carter's edits back to meta:<film_key> (+ draft copy) so a
+// later merge uses his version, never the raw extraction.
+async function syncMetaFromSession(env, userId, sess) {
+  const d = sess.data;
+  const filename = filmFilename(d.stars, d.title, '');
+  if (sess.auto) {
+    sess.auto.filename = filename || sess.auto.filename || '';
+    sess.auto.missing = computeMissing(d, { underCover: false });
+  }
+  const filmKey = sess.auto?.filmKey;
+  if (filmKey) {
+    const rec = await loadMetaRec(env, filmKey);
+    if (rec) {
+      rec.meta = {
+        ...rec.meta,
+        studio: d.studio, series: d.series, title: d.title, stars: d.stars,
+        date: d.date, coverUrl: d.coverUrl || '', coverFileId: d.coverFileId || '',
+        note: d.note || '', newRelease: d.newRelease !== false,
+        spoiler: !!d.spoiler, wmPos: d.wmPos || 'tl',
+        filename: sess.auto.filename,
+        missing: computeMissing(d, { underCover: false }),
+      };
+      rec.edited = true;
+      if (rec.status !== 'published') rec.status = 'ready';
+      await saveMetaRec(env, rec).catch((e) => console.error(`meta sync: ${e.message}`));
+    }
+  }
+  if (sess.draftJobId) {
+    const draft = await loadDraft(env, sess.draftJobId).catch(() => null);
+    if (draft && draft.status !== 'published') {
+      draft.meta = {
+        ...(draft.meta || {}),
+        studio: d.studio, series: d.series, title: d.title, stars: d.stars,
+        date: d.date, coverUrl: d.coverUrl || '', coverFileId: d.coverFileId || '',
+        note: d.note || '', newRelease: d.newRelease !== false,
+        spoiler: !!d.spoiler, wmPos: d.wmPos || 'tl',
+        filename: sess.auto?.filename || draft.meta?.filename || '',
+        missing: computeMissing(d, { underCover: false }),
+      };
+      draft.title = d.title || draft.title;
+      await saveDraft(env, draft).catch(() => {});
+    }
+  }
+}
+
+// Render (or re-render) the editable preview. With a cover, the runner
+// processes it (Full HD + tiny watermark top-left, always on) and sends
+// the photo with the edit keyboard attached; text-only renders inline.
+async function renderEditPreview(env, origin, userId, sess, opts = {}) {
+  const d = sess.data;
+  sess.step = 'edit_preview';
+  sess.editFlow = true;
+  sess.caption = buildCaption(d);
+  const kb = editPreviewKeyboard(d, linksComplete(d));
+  const hasCover = !!(d.coverFileId || d.coverUrl);
+  if (hasCover && captionVisibleLength(sess.caption) <= CAPTION_LIMIT) {
+    if (sess.previewFileId && sess.previewMsgId && !opts.forceNew) {
+      try {
+        await tg(env, 'editMessageCaption', {
+          chat_id: sess.chatId, message_id: sess.previewMsgId,
+          caption: sess.caption, parse_mode: 'HTML', reply_markup: kb,
+        });
+        await saveSession(env, userId, sess);
+        return;
+      } catch (e) {
+        if (/not modified/i.test(e.message)) { await saveSession(env, userId, sess); return; }
+        // fall through: fresh runner preview below
+      }
+    }
+    sess.previewPending = true;
+    await saveSession(env, userId, sess);
+    const res = await dispatchCover(env, origin, userId, sess, { replyMarkup: kb });
+    if (res.ok) {
+      await send(env, sess.chatId,
+        '⏳ کاور فول‌اچ‌دی با واترمارک کوچیک جانفدا در حال پردازشه؛ پیش‌نمایش قابل ویرایش تا چند لحظه دیگه میاد 👀');
+      return;
+    }
+    sess.previewPending = false;
+    await send(env, sess.chatId,
+      `⚠️ پردازش کاور شروع نشد؛ پیش‌نمایش متنی رو می‌فرستم.\n🔍 خطا: <code>${escapeHtml(res.error)}</code>`);
+  } else if (hasCover) {
+    await send(env, sess.chatId,
+      '⚠️ کپشن از سقف کپشن عکس تلگرام بلندتره؛ پی‌نوشت رو کوتاه کن. فعلاً پیش‌نمایش متنیه.');
+  }
+  const msg = await send(env, sess.chatId,
+    `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}`, kb);
+  sess.previewMsgId = msg?.message_id || null;
+  sess.previewFileId = '';
+  sess.previewIsPhoto = false;
+  sess.previewPending = false;
+  await saveSession(env, userId, sess);
+}
+
+// Caption-only edit: update the existing preview message in place;
+// fall back to a fresh preview if Telegram refuses.
+async function updateEditPreviewCaption(env, origin, userId, sess) {
+  const d = sess.data;
+  sess.step = 'edit_preview';
+  sess.caption = buildCaption(d);
+  const kb = editPreviewKeyboard(d, linksComplete(d));
+  if (sess.previewMsgId && !sess.previewPending) {
+    try {
+      if (sess.previewIsPhoto) {
+        await tg(env, 'editMessageCaption', {
+          chat_id: sess.chatId, message_id: sess.previewMsgId,
+          caption: sess.caption, parse_mode: 'HTML', reply_markup: kb,
+        });
+      } else {
+        await tg(env, 'editMessageText', {
+          chat_id: sess.chatId, message_id: sess.previewMsgId,
+          text: `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}`,
+          parse_mode: 'HTML', reply_markup: kb,
+        });
+      }
+      await saveSession(env, userId, sess);
+      return;
+    } catch (e) {
+      if (/not modified/i.test(e.message)) { await saveSession(env, userId, sess); return; }
+    }
+  }
+  return renderEditPreview(env, origin, userId, sess, { forceNew: !!sess.previewMsgId });
+}
+
+// Shared publish path (manual preview + edit-flow «ثبت»).
+// authoritative=true (edit flow): caption + spoiler come from session
+// data only — toggling spoiler OFF must publish unspoilered even though
+// the preview message still carries has_media_spoiler.
+async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts = {}) {
+  const d = sess.data;
+  if (sess.draftJobId) {
+    const draft = await loadDraft(env, sess.draftJobId).catch(() => null);
+    if (draft?.status === 'published') {
+      await send(env, chatId, '✅ این فیلم قبلاً منتشر شده؛ دوباره منتشر نمی‌شه.', panelKeyboard());
+      return false;
+    }
+  }
+  const msgPhotoId = cqMessage?.photo?.at(-1)?.file_id || '';
+  const photoId = sess.previewFileId || msgPhotoId;
+  const caption = opts.authoritative
+    ? buildCaption(d)
+    : (sess.caption || captionFromMessage(cqMessage));
+  const spoiler = opts.authoritative ? !!d.spoiler : (d.spoiler || !!cqMessage?.has_media_spoiler);
+  const retryCb = opts.authoritative ? 'edit_submit' : 'publish';
+  if ((d.coverFileId || d.coverUrl) && !photoId) {
+    const now = Date.now();
+    if (sess.recoverAt && now - sess.recoverAt < 120000) {
+      await send(env, chatId, '⏳ پیش‌نمایش در حال ساخته شدنه؛ چند لحظه صبر کن و دوباره بزن.',
+        { inline_keyboard: [[btn('✅ ثبت', retryCb, 'success')], cancelRow()] });
+      return false;
+    }
+    sess.recoverAt = now;
+    await saveSession(env, userId, sess);
+    await send(env, chatId, '⏳ عکس پیش‌نمایش پیدا نشد؛ خودکار دوباره پردازشش می‌کنم، پیش‌نمایش جدید که اومد دوباره بزن.');
+    if (opts.authoritative) await renderEditPreview(env, origin, userId, sess, { forceNew: true });
+    else await startProcessing(env, origin, userId, sess);
+    return false;
+  }
+  if (!caption) {
+    await send(env, chatId, '⚠️ متن پست پیدا نشد؛ ساخت پست رو از اول انجام بده.',
+      { inline_keyboard: [[btn('✏️ ساخت از اول', 'restart', 'primary')], cancelRow()] });
+    return false;
+  }
+  try {
+    const buttons = channelButtons(d);
+    const msg = photoId
+      ? await tg(env, 'sendPhoto', {
+          chat_id: env.CHANNEL_ID, photo: photoId, caption, parse_mode: 'HTML',
+          ...(spoiler ? { has_spoiler: true } : {}), reply_markup: buttons,
+        })
+      : await tg(env, 'sendMessage', {
+          chat_id: env.CHANNEL_ID, text: caption, parse_mode: 'HTML', reply_markup: buttons,
+        });
+    await storeSnapshot(env, snapshotFromMessage(
+      { ...msg, reply_markup: buttons, has_media_spoiler: spoiler }, msg.message_id,
+    )).catch((e) => console.error(`backup snapshot: ${e.message}`));
+    await clearSession(env, userId);
+    if (sess.draftJobId) {
+      const draft = await loadDraft(env, sess.draftJobId).catch(() => null);
+      if (draft) { draft.status = 'published'; await saveDraft(env, draft).catch(() => {}); }
+    }
+    const filmKey = sess.auto?.filmKey;
+    if (filmKey) {
+      const rec = await loadMetaRec(env, filmKey).catch(() => null);
+      if (rec) { rec.status = 'published'; await saveMetaRec(env, rec).catch(() => {}); }
+    }
+    const link = String(env.CHANNEL_ID).startsWith('@')
+      ? `\n🔗 https://t.me/${String(env.CHANNEL_ID).slice(1)}/${msg.message_id}` : '';
+    await send(env, chatId, `✅ پست توی کانال منتشر شد 🎉${link}`, panelKeyboard());
+    return true;
+  } catch (e) {
+    await send(env, chatId,
+      `❌ انتشار انجام نشد.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>\n` +
+      'مطمئن شو ربات ادمین کاناله و اجازه ارسال پست داره.',
+      { inline_keyboard: [[btn('📢 تلاش دوباره برای انتشار', retryCb, 'success')], cancelRow()] });
+    return false;
+  }
+}
+
+// POST /internal/extract { nb_url } — downloader (or intake) gets meta +
+// filename synchronously; meta:<film_key> is upserted for the merge.
+export async function handleInternalExtract(request, env) {
+  if (!env.AUTO_KEY || request.headers.get('x-auto-key') !== env.AUTO_KEY) {
+    return Response.json({ ok: false, error: 'forbidden' }, { status: 403 });
+  }
+  const body = await request.json().catch(() => ({}));
+  const nbUrl = String(body.nb_url || body.url || '').trim();
+  if (!isNaughtyBlogUrl(nbUrl)) {
+    return Response.json({ ok: false, error: 'bad_nb_url' }, { status: 400 });
+  }
+  const { meta, diag } = await fetchNaughtyBlog(env, nbUrl);
+  if (!meta) {
+    return Response.json({ ok: false, error: 'extract_failed', diag }, { status: 502 });
+  }
+  const filmKey = await filmKeyFromNbUrl(nbUrl);
+  const { rec, deduped } = await upsertMeta(env, {
+    filmKey, slug: slugFromNbUrl(nbUrl), nbUrl, meta,
+  });
+  return Response.json({
+    ok: true, film_key: filmKey, meta: rec.meta,
+    missing: rec.meta.missing || [], deduped, diag,
+  });
+}
+
+async function promptNbLink(env, userId, chatId) {
+  const sess = { step: 'nb_link', chatId, data: freshData() };
+  await saveSession(env, userId, sess);
+  return ask(env, sess,
+    '🤖 <b>ساخت خودکار از ناتی‌بلاگ</b>\nلینک پست فیلم رو از ناتی‌بلاگ بفرست:\n<code>https://www.naughtyblog.st/evil-angel-...</code>\n\nشرکت، عنوان، بازیگرها، تاریخ و کاور خودکار خونده می‌شن و پیش‌نمایش قابل ویرایش میاد 👀',
+    cancelKeyboard());
+}
+
+// Intake: NB link -> extract -> editable preview session. An active
+// different session is never clobbered without Carter's confirm tap.
+async function startNbIntake(env, origin, userId, chatId, url, opts = {}) {
+  const cur = await loadSession(env, userId);
+  if (cur && !opts.force && cur.step !== 'nb_link') {
+    await env.POSTBOT_KV.put(`nbpending:${userId}`,
+      JSON.stringify({ url, chatId, at: Date.now() }), { expirationTtl: 3600 });
+    return send(env, chatId,
+      '⚠️ الان یه ساخت پست دیگه در جریانه. اگه ساخت خودکار از ناتی‌بلاگ رو شروع کنی، اون ساخت نیمه‌کاره پاک می‌شه. مطمئنی؟',
+      { inline_keyboard: [
+        [btn('✅ آره، ساخت خودکار رو شروع کن', 'nb_force', 'danger')],
+        [btn('🏠 پنل', 'panel')],
+      ] });
+  }
+  await send(env, chatId, '⏳ دارم اطلاعات فیلم رو از ناتی‌بلاگ می‌خونم…');
+  const { meta, diag } = await fetchNaughtyBlog(env, url);
+  if (!meta) {
+    const sess = { step: 'nb_link', chatId, data: freshData() };
+    await saveSession(env, userId, sess);
+    return send(env, chatId,
+      '❌ اطلاعات فیلم از ناتی‌بلاگ خونده نشد.\n🔍 تشخیص:\n' +
+      diag.map((x) => `• <code>${escapeHtml(x)}</code>`).join('\n') +
+      '\n\nیه لینک دیگه بفرست یا لغو کن.',
+      cancelKeyboard());
+  }
+  const filmKey = await filmKeyFromNbUrl(url);
+  const { rec } = await upsertMeta(env, {
+    filmKey, slug: slugFromNbUrl(url), nbUrl: url, meta,
+  });
+  const effective = rec.meta;
+  const sess = {
+    step: 'edit_preview', chatId, editFlow: true,
+    auto: {
+      filmKey, nbUrl: url,
+      filename: effective.filename || '',
+      missing: effective.missing || [],
+    },
+    data: dataFromMeta(effective),
+  };
+  await saveSession(env, userId, sess);
+  if (effective.missing?.length) {
+    await send(env, chatId,
+      `⚠️ این مشخصات از ناتی‌بلاگ پیدا نشد: <b>${escapeHtml(missingText(effective.missing))}</b>\nبا دکمه‌های زیر پیش‌نمایش می‌تونی خودت کاملشون کنی 👇`);
+  }
+  return renderEditPreview(env, origin, userId, sess, { forceNew: true });
+}
+
+// Ready metas that could belong to a links-only draft (ambiguous merge).
+async function listReadyMetas(env, excludeDraftJobId) {
+  if (!env.POSTBOT_KV.list) return [];
+  try {
+    const { keys } = await env.POSTBOT_KV.list({ prefix: 'meta:' });
+    const recs = [];
+    for (const k of keys.slice(0, 50)) {
+      const rec = await loadMetaRec(env, k.name.slice('meta:'.length));
+      if (rec?.status === 'ready' && rec.draftJobId !== excludeDraftJobId
+        && !rec.draftJobId) recs.push(rec);
+    }
+    return recs.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 5);
+  } catch (e) {
+    console.error(`listReadyMetas: ${e.message}`);
+    return [];
+  }
+}
+
+const attachCallback = (jobId, filmKey) => {
+  const cb = `draft_attach:${jobId}:${filmKey}`;
+  // Telegram callback_data cap is 64 bytes; long job ids use the short form.
+  return cb.length <= 64 ? cb : `da:${jobId}:${filmKey}`;
+};
 
 async function handleInternalJob(request, env, origin, ctx) {
   if (!env.RUNNER_KEY || request.headers.get('x-runner-key') !== env.RUNNER_KEY) {
@@ -1608,6 +2549,56 @@ async function handleCallback(env, origin, cq, ctx) {
       cancelKeyboard());
   }
 
+  if (data === 'nb_new' || data === 'nb_new_force') {
+    const cur = await loadSession(env, userId);
+    if (cur && data !== 'nb_new_force' && cur.step !== 'nb_link') {
+      return send(env, chatId,
+        '⚠️ الان یه ساخت پست دیگه در جریانه. اگه ساخت خودکار از ناتی‌بلاگ رو شروع کنی، اون ساخت نیمه‌کاره پاک می‌شه. مطمئنی؟',
+        { inline_keyboard: [
+          [btn('✅ آره، ساخت خودکار رو شروع کن', 'nb_new_force', 'danger')],
+          [btn('🏠 پنل', 'panel')],
+        ] });
+    }
+    return promptNbLink(env, userId, chatId);
+  }
+
+  if (data === 'nb_force') {
+    const raw = await env.POSTBOT_KV.get(`nbpending:${userId}`);
+    if (!raw) return send(env, chatId, '⚠️ این درخواست قدیمی شده؛ دوباره لینک ناتی‌بلاگ رو بفرست.', panelKeyboard());
+    await env.POSTBOT_KV.delete(`nbpending:${userId}`);
+    const pending = JSON.parse(raw);
+    return startNbIntake(env, origin, userId, chatId, pending.url, { force: true });
+  }
+
+  const attachMatch = data.match(/^(?:draft_attach|da):([A-Za-z0-9_-]{1,40}):([A-Za-z0-9_-]{1,64})$/);
+  if (attachMatch) {
+    const draft = await loadDraft(env, attachMatch[1]);
+    const rec = await loadMetaRec(env, attachMatch[2]);
+    if (!draft || !rec) {
+      return send(env, chatId, '⚠️ پیش‌نویس یا اطلاعات فیلم پیدا نشد؛ شاید منقضی شده.', panelKeyboard());
+    }
+    if (draft.status === 'published') {
+      return send(env, chatId, '✅ این فیلم قبلاً منتشر شده؛ پیش‌نویسش دوباره باز نمی‌شه.', panelKeyboard());
+    }
+    draft.meta = rec.meta;
+    draft.filmKey = rec.filmKey;
+    draft.nbUrl = draft.nbUrl || rec.nbUrl || '';
+    draft.attachCandidates = [];
+    if (!draft.title && rec.meta?.title) draft.title = rec.meta.title;
+    await saveDraft(env, draft);
+    if (!rec.draftJobId) { rec.draftJobId = draft.jobId; await saveMetaRec(env, rec).catch(() => {}); }
+    const cur = await loadSession(env, userId);
+    if (cur && cur.draftJobId === draft.jobId) {
+      await send(env, chatId, '📌 اطلاعات و کاور فیلم به پیش‌نویس چسبید ✅');
+      return activateDraft(env, userId, chatId, draft, origin);
+    }
+    return send(env, chatId,
+      '📌 اطلاعات و کاور فیلم به پیش‌نویس چسبید ✅\nبرای دیدن پیش‌نمایش قابل ویرایش دکمه زیر رو بزن 👇',
+      { inline_keyboard: [
+        [btn('✏️ ادامه ساخت پست', `draft_resume:${draft.jobId}`, 'primary')],
+      ] });
+  }
+
   const watchMatch = data.match(/^cover_watch_(\w+)$/);
   if (watchMatch) {
     const raw = await env.POSTBOT_KV.get(coverJobKey(watchMatch[1]));
@@ -1646,14 +2637,14 @@ async function handleCallback(env, origin, cq, ctx) {
           [btn('🏠 پنل', 'panel')],
         ] });
     }
-    return activateDraft(env, userId, chatId, draft);
+    return activateDraft(env, userId, chatId, draft, origin);
   }
 
   if (data === 'restart') {
     const cur = await loadSession(env, userId);
     if (cur && cur.draftJobId) {
       const draft = await loadDraft(env, cur.draftJobId);
-      if (draft && draft.status !== 'published') return activateDraft(env, userId, chatId, draft);
+      if (draft && draft.status !== 'published') return activateDraft(env, userId, chatId, draft, origin);
     }
   }
   if (data === 'new' || data === 'restart') {
@@ -1671,11 +2662,108 @@ async function handleCallback(env, origin, cq, ctx) {
     chat_id: chatId, message_id: cq.message.message_id, reply_markup: kb,
   }).catch(() => {});
 
+  const editBackKb = { inline_keyboard: [
+    [btn('↩️ برگشت به پیش‌نمایش', 'edit_back', 'primary')], cancelRow(),
+  ] };
+  const goEditStep = async (step, text) => {
+    sess.step = step;
+    await saveSession(env, userId, sess);
+    return ask(env, sess, text, editBackKb);
+  };
+
   switch (data) {
     case 'cancel':
       await clearSession(env, userId);
       await send(env, chatId, '❌ ساخت پست لغو شد.');
       return showPanel(env, chatId);
+
+    // ---- Phase 2 editable preview buttons ----
+    case 'edit_back':
+      return updateEditPreviewCaption(env, origin, userId, sess);
+
+    case 'edit_cover':
+      return goEditStep('edit_cover',
+        '🖼 عکس کاور جدید رو بفرست؛ فول‌اچ‌دی با واترمارک کوچیک جانفدا پردازش می‌شه.\nاگه کاور نمی‌خوای «-» بفرست تا پست متنی بشه.');
+
+    case 'edit_studio':
+      return goEditStep('edit_studio',
+        `🏢 شرکت رو این‌طوری بفرست: <code>شرکت اصلی • زیرمجموعه</code>\nمثلاً: <code>PornPros • Cum 4K</code> یا فقط <code>Evil Angel</code>\n(سرهم نوشته می‌شه: PornPros • Cum4k)\nالان: <code>${escapeHtml([d.studio, d.series].filter(Boolean).join(' • ') || '—')}</code>`);
+
+    case 'edit_title':
+      return goEditStep('edit_title',
+        `🎬 عنوان فیلم رو بفرست.\nالان: <code>${escapeHtml(d.title || '—')}</code>`);
+
+    case 'edit_stars':
+      return goEditStep('edit_stars',
+        `⭐ اسم بازیگرها رو با کاما جدا کن و بفرست.\nالان: <code>${escapeHtml((d.stars || []).join(', ') || '—')}</code>`);
+
+    case 'edit_date':
+      return goEditStep('edit_date',
+        `📅 تاریخ فیلم رو بفرست؛ مثلاً <code>2026-12-16</code> یا <code>26 12 16</code>\nالان: <code>${escapeHtml(d.date ? slashDate(d.date) : '—')}</code>`);
+
+    case 'edit_note':
+      return goEditStep('edit_note',
+        `📌 پی‌نوشت رو بفرست؛ برای پاک کردنش «-» بفرست.\nالان: <code>${escapeHtml(d.note || '—')}</code>`);
+
+    case 'edit_new':
+      d.newRelease = !(d.newRelease !== false);
+      await syncMetaFromSession(env, userId, sess);
+      return updateEditPreviewCaption(env, origin, userId, sess);
+
+    case 'edit_spoiler': {
+      d.spoiler = !d.spoiler;
+      sess.caption = buildCaption(d);
+      await syncMetaFromSession(env, userId, sess);
+      const kb = editPreviewKeyboard(d, linksComplete(d));
+      if (sess.previewIsPhoto && sess.previewFileId && sess.previewMsgId) {
+        try {
+          await tg(env, 'editMessageMedia', {
+            chat_id: chatId, message_id: sess.previewMsgId,
+            media: {
+              type: 'photo', media: sess.previewFileId,
+              caption: sess.caption, parse_mode: 'HTML',
+              has_spoiler: !!d.spoiler,
+            },
+            reply_markup: kb,
+          });
+          sess.step = 'edit_preview';
+          await saveSession(env, userId, sess);
+          return;
+        } catch (e) {
+          if (!/not modified/i.test(e.message)) {
+            await send(env, chatId,
+              `⚠️ سانسور پیش‌نمایش عوض نشد ولی برای انتشار ثبت شد: <b>${d.spoiler ? 'روشن 🙈' : 'خاموش'}</b>\n🔍 <code>${escapeHtml(e.message)}</code>`);
+          }
+          sess.step = 'edit_preview';
+          await saveSession(env, userId, sess);
+          return;
+        }
+      }
+      // Text-only preview: toggle is recorded; applies once a cover exists.
+      sess.step = 'edit_preview';
+      await saveSession(env, userId, sess);
+      if (sess.previewMsgId) await editKb(kb);
+      return send(env, chatId,
+        `🙈 سانسور کاور: <b>${d.spoiler ? 'روشن' : 'خاموش'}</b>${sess.previewIsPhoto ? '' : ' (پیش‌نمایش متنیه؛ وقتی کاور بیاد اعمال می‌شه)'}`);
+    }
+
+    case 'edit_submit': {
+      if (linksComplete(d)) {
+        return publishSession(env, origin, userId, chatId, sess, cq.message,
+          { authoritative: true });
+      }
+      // Links not here yet: metadata is saved; downloader step is next.
+      await syncMetaFromSession(env, userId, sess);
+      sess.step = 'edit_preview';
+      await saveSession(env, userId, sess);
+      const filename = sess.auto?.filename || filmFilename(d.stars, d.title, '');
+      return send(env, chatId,
+        '✅ <b>اطلاعات فیلم ذخیره شد</b>\n' +
+        (filename ? `🎞 اسم فایل فیلم:\n<code>${escapeHtml(filename)}</code>\n\n` : '') +
+        'قدم بعدی: مگنت فیلم رو همراه با <b>همون لینک ناتی‌بلاگ</b> به ربات دانلودر بده؛ ' +
+        'وقتی خروجی‌ها آماده شدن، لینک‌ها خودکار به همین پیش‌نمایش می‌چسبن و پیش‌نمایش نهایی برای انتشار میاد 👀\n' +
+        'تا اون موقع با دکمه‌های پیش‌نمایش می‌تونی هر مشخصاتی رو ویرایش کنی.');
+    }
 
     case 'skip_cover':
       d.coverFileId = '';
@@ -1778,71 +2866,13 @@ async function handleCallback(env, origin, cq, ctx) {
       return startProcessing(env, origin, userId, sess);
 
     case 'retry_preview':
+      if (sess.editFlow || sess.auto) {
+        return renderEditPreview(env, origin, userId, sess, { forceNew: true });
+      }
       return startProcessing(env, origin, userId, sess);
 
-    case 'publish': {
-      // Instant publish, no KV race: the preview message Carter clicked
-      // already carries the processed photo, so take its file_id straight
-      // from the callback. KV is only a fallback (it is eventually
-      // consistent: the runner callback write may not be visible yet when
-      // «انتشار» is pressed — that was the «پیش‌نمایش آماده نیست» bug).
-      const msgPhotoId = cq.message?.photo?.at(-1)?.file_id || '';
-      const photoId = sess.previewFileId || msgPhotoId;
-      const caption = sess.caption || captionFromMessage(cq.message);
-      const spoiler = d.spoiler || !!cq.message?.has_media_spoiler;
-      if (d.coverFileId && !photoId) {
-        // Session exists but no processed photo anywhere: auto-recover by
-        // re-dispatching cover processing once instead of a dead-end error.
-        const now = Date.now();
-        if (sess.recoverAt && now - sess.recoverAt < 120000) {
-          return send(env, chatId, '⏳ پیش‌نمایش در حال ساخته شدنه؛ چند لحظه صبر کن و دوباره «انتشار» رو بزن.',
-            { inline_keyboard: [[btn('📢 انتشار در کانال', 'publish', 'success')], cancelRow()] });
-        }
-        sess.recoverAt = now;
-        await saveSession(env, userId, sess);
-        await send(env, chatId, '⏳ عکس پیش‌نمایش پیدا نشد؛ خودکار دوباره پردازشش می‌کنم، پیش‌نمایش جدید که اومد «انتشار» رو بزن.');
-        return startProcessing(env, origin, userId, sess);
-      }
-      if (!caption) {
-        return send(env, chatId, '⚠️ متن پست پیدا نشد؛ ساخت پست رو از اول انجام بده.',
-          { inline_keyboard: [[btn('✏️ ساخت از اول', 'restart', 'primary')], cancelRow()] });
-      }
-      try {
-        const buttons = channelButtons(d);
-        const msg = photoId
-          ? await tg(env, 'sendPhoto', {
-              chat_id: env.CHANNEL_ID,
-              photo: photoId,
-              caption,
-              parse_mode: 'HTML',
-              ...(spoiler ? { has_spoiler: true } : {}),
-              reply_markup: buttons,
-            })
-          : await tg(env, 'sendMessage', {
-              chat_id: env.CHANNEL_ID,
-              text: caption,
-              parse_mode: 'HTML',
-              reply_markup: buttons,
-            });
-        await storeSnapshot(env, snapshotFromMessage(
-          { ...msg, reply_markup: buttons, has_media_spoiler: spoiler }, msg.message_id,
-        )).catch((e) => console.error(`backup snapshot: ${e.message}`));
-        await clearSession(env, userId);
-        if (sess.draftJobId) {
-          const draft = await loadDraft(env, sess.draftJobId).catch(() => null);
-          if (draft) { draft.status = 'published'; await saveDraft(env, draft).catch(() => {}); }
-        }
-        const link = String(env.CHANNEL_ID).startsWith('@')
-          ? `\n🔗 https://t.me/${String(env.CHANNEL_ID).slice(1)}/${msg.message_id}` : '';
-        await send(env, chatId, `✅ پست توی کانال منتشر شد 🎉${link}`, panelKeyboard());
-      } catch (e) {
-        await send(env, chatId,
-          `❌ انتشار انجام نشد.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>\n` +
-          'مطمئن شو ربات ادمین کاناله و اجازه ارسال پست داره.',
-          { inline_keyboard: [[btn('📢 تلاش دوباره برای انتشار', 'publish', 'success')], cancelRow()] });
-      }
-      return;
-    }
+    case 'publish':
+      return publishSession(env, origin, userId, chatId, sess, cq.message, {});
 
     default:
       return showPanel(env, chatId);
@@ -1874,6 +2904,18 @@ async function handleMessage(env, origin, msg, ctx) {
       '🔎 <b>پیدا کردن آلبوم عکس</b>\nلینک پست فیلم رو از ناتی‌بلاگ بفرست:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>',
       cancelKeyboard());
   }
+  if (text === '/auto') {
+    const cur = await loadSession(env, userId);
+    if (cur && cur.step !== 'nb_link') {
+      return send(env, chatId,
+        '⚠️ الان یه ساخت پست دیگه در جریانه. اگه ساخت خودکار از ناتی‌بلاگ رو شروع کنی، اون ساخت نیمه‌کاره پاک می‌شه. مطمئنی؟',
+        { inline_keyboard: [
+          [btn('✅ آره، ساخت خودکار رو شروع کن', 'nb_new_force', 'danger')],
+          [btn('🏠 پنل', 'panel')],
+        ] });
+    }
+    return promptNbLink(env, userId, chatId);
+  }
   if (text === '/backup') return sendBackupFile(env, origin, ctx, chatId);
   if (text === '/restore') return showRestoreMenu(env, chatId, origin);
   if (text === '/cancel') {
@@ -1888,9 +2930,23 @@ async function handleMessage(env, origin, msg, ctx) {
   }
 
   const sess = await loadSession(env, userId);
-  if (!sess) return showPanel(env, chatId);
+  if (!sess) {
+    // Plain NaughtyBlog link with no active session -> auto intake.
+    if (isNaughtyBlogUrl(text)) return startNbIntake(env, origin, userId, chatId, text);
+    return showPanel(env, chatId);
+  }
   sess.chatId = chatId;
   const d = sess.data;
+  if (isNaughtyBlogUrl(text) && sess.step !== 'cover_link') {
+    if (sess.auto?.nbUrl && slugFromNbUrl(sess.auto.nbUrl) === slugFromNbUrl(text)) {
+      await send(env, chatId, 'ℹ️ همین فیلم الان در حال ساخته؛ از پیش‌نمایش ادامه بده 👇');
+      return updateEditPreviewCaption(env, origin, userId, sess);
+    }
+    // nb_link step: proceed. Any other active session: confirm replace
+    // (startNbIntake stores the pending link + warn button).
+    return startNbIntake(env, origin, userId, chatId, text,
+      { force: sess.step === 'nb_link' });
+  }
   if (sess.step === 'bk_end' || sess.step === 'rs_target') {
     return handleBackupMessage(env, origin, ctx, msg, sess);
   }
@@ -1999,6 +3055,86 @@ async function handleMessage(env, origin, msg, ctx) {
       d.note = text;
       return startProcessing(env, origin, userId, sess);
 
+    case 'nb_link':
+      return ask(env, sess,
+        '⚠️ لینک ناتی‌بلاگ معتبر بفرست؛ مثلاً:\n<code>https://www.naughtyblog.st/evil-angel-...</code>',
+        cancelKeyboard());
+
+    // ---- Phase 2 field edits: apply, sync meta, back to edit preview ----
+    case 'edit_cover': {
+      if (text === '-') {
+        d.coverFileId = '';
+        d.coverUrl = '';
+        sess.previewFileId = '';
+        sess.previewMsgId = null;
+        sess.previewIsPhoto = false;
+        await syncMetaFromSession(env, userId, sess);
+        return renderEditPreview(env, origin, userId, sess, { forceNew: true });
+      }
+      const photo = msg.photo?.[msg.photo.length - 1];
+      const doc = msg.document?.mime_type?.startsWith('image/') ? msg.document : null;
+      const fileId = photo?.file_id || doc?.file_id;
+      if (!fileId) {
+        return ask(env, sess, '🖼 عکس کاور جدید رو بفرست یا برای پست متنی «-» بفرست.',
+          { inline_keyboard: [[btn('↩️ برگشت به پیش‌نمایش', 'edit_back', 'primary')], cancelRow()] });
+      }
+      d.coverFileId = fileId;
+      d.coverUrl = '';
+      sess.previewFileId = '';
+      sess.previewMsgId = null;
+      sess.previewIsPhoto = false;
+      await syncMetaFromSession(env, userId, sess);
+      return renderEditPreview(env, origin, userId, sess, { forceNew: true });
+    }
+
+    case 'edit_studio': {
+      if (!text) return ask(env, sess, '🏢 شرکت رو بفرست؛ مثلاً <code>PornPros • Cum 4K</code>');
+      if (text === '-') { d.studio = ''; d.series = ''; }
+      else {
+        const parts = text.split(/[•,،|]/).map((s) => s.trim()).filter(Boolean);
+        d.studio = joinSiteName(parts[0] || '');
+        d.series = joinSiteName(parts[1] || '');
+      }
+      await syncMetaFromSession(env, userId, sess);
+      return updateEditPreviewCaption(env, origin, userId, sess);
+    }
+
+    case 'edit_title':
+      if (!text) return ask(env, sess, '🎬 عنوان فیلم رو بفرست.');
+      d.title = text === '-' ? '' : text;
+      await syncMetaFromSession(env, userId, sess);
+      return updateEditPreviewCaption(env, origin, userId, sess);
+
+    case 'edit_stars':
+      if (!text) return ask(env, sess, '⭐ اسم بازیگرها رو با کاما جدا کن و بفرست.');
+      d.stars = text === '-' ? [] : splitStars(text);
+      await syncMetaFromSession(env, userId, sess);
+      return updateEditPreviewCaption(env, origin, userId, sess);
+
+    case 'edit_date': {
+      if (text === '-') {
+        d.date = '';
+      } else {
+        const parsed = parseDate(text) || parseReleasedDate(text);
+        if (!parsed) {
+          return ask(env, sess, '⚠️ تاریخ رو نفهمیدم؛ مثلاً <code>2026-12-16</code> بفرست یا «-» برای پاک کردن.');
+        }
+        d.date = parsed;
+      }
+      await syncMetaFromSession(env, userId, sess);
+      return updateEditPreviewCaption(env, origin, userId, sess);
+    }
+
+    case 'edit_note':
+      d.note = text === '-' ? '' : text;
+      await syncMetaFromSession(env, userId, sess);
+      return updateEditPreviewCaption(env, origin, userId, sess);
+
+    case 'edit_preview':
+      return ask(env, sess, sess.previewPending
+        ? '⏳ کاور هنوز در حال پردازشه؛ پیش‌نمایش که اومد از دکمه‌هاش ادامه بده 👀'
+        : '👆 از دکمه‌های زیر پیش‌نمایش ویرایش کن و آخرش «✅ ثبت» رو بزن.');
+
     case 'processing':
       return ask(env, sess, '⏳ کاور هنوز در حال پردازشه؛ چند لحظه صبر کن 👀');
 
@@ -2093,7 +3229,13 @@ async function handleRunnerDone(request, env) {
   const sess = await loadSession(env, body.user_id);
   if (!sess) return new Response('no session', { status: 404 });
   sess.previewFileId = body.file_id;
-  sess.step = 'preview';
+  if (body.message_id) sess.previewMsgId = body.message_id;
+  if (body.source_size) sess.previewSourceSize = String(body.source_size);
+  sess.previewIsPhoto = true;
+  sess.previewPending = false;
+  // Edit-flow previews return to edit_preview (buttons already attached
+  // by the runner); manual flow keeps the classic preview step.
+  sess.step = (sess.editFlow || sess.auto) ? 'edit_preview' : 'preview';
   await saveSession(env, body.user_id, sess);
   return Response.json({ ok: true });
 }
@@ -2222,6 +3364,9 @@ export default {
       if (url.pathname === '/setup') return await handleSetup(request, env, origin);
       if (url.pathname === '/internal/draft' && request.method === 'POST') {
         return await handleInternalDraft(request, env);
+      }
+      if (url.pathname === '/internal/extract' && request.method === 'POST') {
+        return await handleInternalExtract(request, env);
       }
       if (url.pathname === '/internal/health') {
         if (!env.AUTO_KEY || request.headers.get('x-auto-key') !== env.AUTO_KEY) {
