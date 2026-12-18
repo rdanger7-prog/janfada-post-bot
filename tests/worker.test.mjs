@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildCaption, parseDate, channelButtons, escapeHtml, isHttpsUrl,
   captionVisibleLength, CAPTION_LIMIT, coverOptionsKeyboard, panelKeyboard,
-  handleUpdate,
+  handleUpdate, ALLOWED_UPDATES, channelIdMessage,
 } from '../worker.js';
 
 const base = {
@@ -228,4 +228,46 @@ test('flow: non-admin rejected, skip series + skip note, dispatch failure diagno
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+
+test('allowed_updates includes channel id capture updates', () => {
+  assert.deepEqual(ALLOWED_UPDATES, ['message', 'callback_query', 'my_chat_member', 'channel_post']);
+});
+
+test('channel id capture: my_chat_member admin + channel_post DM both admins once', async () => {
+  const env = mockEnv();
+  const calls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), body: init.body ? JSON.parse(init.body) : {} });
+    return { status: 200, text: async () => '', json: async () => ({ ok: true, result: { message_id: 1 } }) };
+  };
+  const chat = { id: -1001234567890, type: 'channel', title: 'جانفدا <اصلی>' };
+  try {
+    // added as plain member -> no DM
+    await handleUpdate({ my_chat_member: { chat, new_chat_member: { status: 'member' } } }, env, 'https://x.dev');
+    assert.equal(calls.length, 0);
+    // promoted to admin -> DM both admins with title + copyable numeric id
+    await handleUpdate({ my_chat_member: { chat, new_chat_member: { status: 'administrator' } } }, env, 'https://x.dev');
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls.map((c) => String(c.body.chat_id)).sort(), ['644227124', '9286601013']);
+    assert.match(calls[0].body.text, /کانال شناسایی شد/);
+    assert.match(calls[0].body.text, /جانفدا &lt;اصلی&gt;/);
+    assert.match(calls[0].body.text, /<code>-1001234567890<\/code>/);
+    // channel posts afterwards -> deduped, no spam
+    await handleUpdate({ channel_post: { chat, text: 'post' } }, env, 'https://x.dev');
+    assert.equal(calls.length, 2);
+    // a different channel via channel_post -> DMs again
+    await handleUpdate({ channel_post: { chat: { id: -100999, type: 'channel', title: 'بکاپ', username: 'Janfadaxxx' } } }, env, 'https://x.dev');
+    assert.equal(calls.length, 4);
+    assert.match(calls[2].body.text, /<code>@Janfadaxxx<\/code>/);
+    assert.match(calls[2].body.text, /<code>-100999<\/code>/);
+    // group chats ignored
+    await handleUpdate({ channel_post: { chat: { id: -5, type: 'group', title: 'g' } } }, env, 'https://x.dev');
+    assert.equal(calls.length, 4);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  assert.match(channelIdMessage(chat), /آیدی عددی کانال/);
 });

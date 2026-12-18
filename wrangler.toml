@@ -6,7 +6,7 @@ workers_dev = true
 # Session storage (free tier)
 [[kv_namespaces]]
 binding = "POSTBOT_KV"
-id = "5aace7a96a604ad5b22d662820d74e42"
+id = "4b54d0cfe9b34e4b817cc4878956ce3a"
 
 [vars]
 ADMIN_IDS = "644227124,9286601013"

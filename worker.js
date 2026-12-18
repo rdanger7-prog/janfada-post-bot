@@ -3,7 +3,9 @@
 //
 // Worker Variables (Text):
 //   ADMIN_IDS    Comma-separated admin numeric Telegram IDs, e.g. "644227124,9286601013"
-//   CHANNEL_ID   Target channel, e.g. "@Janfadaxxx"
+//   CHANNEL_ID   Target channel: "@Janfadaxxx" (public) or numeric "-100..."
+//                id for the private main channel (bot DMs admins the id
+//                when added as admin to a channel / on first channel post)
 //   GH_REPO      "rdanger7-prog/janfada-post-bot"
 // Worker Secrets:
 //   BOT_TOKEN       Telegram bot token (never in chat / code)
@@ -484,7 +486,47 @@ async function handleMessage(env, origin, msg) {
   }
 }
 
+export const ALLOWED_UPDATES = ['message', 'callback_query', 'my_chat_member', 'channel_post'];
+
+// Private channels have no @username, so CHANNEL_ID must be the numeric
+// -100... chat id. When the bot is added as admin to a channel (or sees a
+// channel post), DM both admins the channel title + numeric id (copyable)
+// so it can be put into CHANNEL_ID. Deduped per channel via KV so normal
+// channel posts don't spam the admins.
+export function channelIdMessage(chat) {
+  const title = escapeHtml(chat.title || 'بدون عنوان');
+  const username = chat.username ? `\n👤 آیدی عمومی: <code>@${escapeHtml(chat.username)}</code>` : '';
+  return `📢 <b>کانال شناسایی شد</b>\n\n🏷 عنوان کانال: ${title}${username}\n🆔 آیدی عددی کانال:\n<code>${chat.id}</code>\n\nاین آیدی عددی رو برای تنظیم کانال اصلی بفرست 👆`;
+}
+
+async function notifyChannelId(env, chat) {
+  if (!chat || chat.type !== 'channel' || chat.id == null) return;
+  const key = `chanid:${chat.id}`;
+  if (await env.POSTBOT_KV.get(key)) return;
+  let sent = false;
+  for (const adminId of admins(env)) {
+    try {
+      await send(env, adminId, channelIdMessage(chat));
+      sent = true;
+    } catch (e) {
+      console.error(`channel id DM to ${adminId} failed: ${e.message}`);
+    }
+  }
+  if (sent) await env.POSTBOT_KV.put(key, '1', { expirationTtl: 365 * 24 * 3600 });
+}
+
 export async function handleUpdate(update, env, origin) {
+  if (update.my_chat_member) {
+    const mcm = update.my_chat_member;
+    if (mcm.new_chat_member?.status === 'administrator') {
+      await notifyChannelId(env, mcm.chat);
+    }
+    return;
+  }
+  if (update.channel_post) {
+    await notifyChannelId(env, update.channel_post.chat);
+    return;
+  }
   const from = update.callback_query?.from || update.message?.from;
   if (!from) return;
   if (!admins(env).includes(String(from.id))) {
@@ -524,7 +566,7 @@ async function handleSetup(request, env, origin) {
   await tg(env, 'setWebhook', {
     url: `${origin}/webhook`,
     secret_token: env.WEBHOOK_SECRET,
-    allowed_updates: ['message', 'callback_query'],
+    allowed_updates: ALLOWED_UPDATES,
   });
   await tg(env, 'setMyCommands', {
     commands: [
