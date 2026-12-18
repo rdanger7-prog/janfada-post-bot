@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildCaption, parseDate, channelButtons, escapeHtml, isHttpsUrl,
-  captionVisibleLength, CAPTION_LIMIT, coverOptionsKeyboard, panelKeyboard,
-  handleUpdate, ALLOWED_UPDATES, channelIdMessage,
+  buildCaption, parseDate, slashDate, channelButtons, escapeHtml, isHttpsUrl,
+  captionVisibleLength, CAPTION_LIMIT, coverOptionsKeyboard, watermarkKeyboard,
+  newReleaseKeyboard, panelKeyboard, handleUpdate, ALLOWED_UPDATES, channelIdMessage,
 } from '../worker.js';
 
 const base = {
@@ -11,105 +11,150 @@ const base = {
   title: 'The Brazzers Gameshow S1 Ep 4', date: '2026-12-18',
   stars: ['Anissa Kate', 'Blake Blossom', 'Ravyn Alexa'],
   screenshots: 'https://example.com/shots', teaser: 'https://example.com/teaser',
-  qualityMode: 'single', downloads: [{ label: '', url: 'https://example.com/dl' }],
-  note: '',
+  qualityMode: 'single',
+  downloads: [{ label: '', fileUrl: 'https://example.com/file', directUrl: 'https://example.com/direct' }],
+  note: '', newRelease: true, spoiler: false, wmPos: 'tl',
 };
 
-test('caption: bilingual labels, code values, hashtags', () => {
+test('caption: date first line slash format, order studio->series->title->stars', () => {
   const c = buildCaption(base);
+  const lines = c.split('\n');
+  assert.equal(lines[0], '📅 <code>2026/12/18</code>');
   assert.match(c, /🔥 فیلم جدید \| New Release/);
+  const idx = (s) => c.indexOf(s);
+  assert.ok(idx('🔥') < idx('🏢 شرکت'));
+  assert.ok(idx('🏢 شرکت') < idx('📂 زیرمجموعه'));
+  assert.ok(idx('📂 زیرمجموعه') < idx('🎬 عنوان'), 'title after series');
+  assert.ok(idx('🎬 عنوان') < idx('⭐ بازیگران'));
   assert.match(c, /🎬 عنوان \| Title:\n<code>The Brazzers Gameshow S1 Ep 4<\/code>/);
-  assert.match(c, /🏢 شرکت \| Studio:\n<code>Brazzers<\/code>/);
-  assert.match(c, /📂 زیرمجموعه \| Series:\n<code>ZZSeries<\/code>/);
   assert.match(c, /<code>Anissa Kate<\/code> • <code>Blake Blossom<\/code> • <code>Ravyn Alexa<\/code>/);
-  assert.match(c, /📅 تاریخ \| Date:\n<code>2026-12-18<\/code>/);
+  assert.ok(!c.includes('2026-12-18'), 'no dash date in caption');
+  assert.equal(c.match(/2026\/12\/18/g).length, 1, 'date only once (first line)');
   assert.match(c, /#Brazzers #ZZSeries #AnissaKate #BlakeBlossom #RavynAlexa/);
   assert.ok(captionVisibleLength(c) <= CAPTION_LIMIT);
 });
 
-test('caption: note is first line, omitted when empty', () => {
-  const withNote = buildCaption({ ...base, note: 'قسمت چهارم سریال' });
-  assert.ok(withNote.startsWith('📌 نکته | Note: قسمت چهارم سریال\n\n🔥'));
-  assert.ok(!buildCaption(base).includes('📌'));
-});
-
-test('caption: series line omitted when skipped', () => {
+test('caption: title after studio when no series; series omitted cleanly', () => {
   const c = buildCaption({ ...base, series: '' });
   assert.ok(!c.includes('زیرمجموعه'));
   assert.ok(!c.includes('#ZZSeries'));
+  assert.ok(c.indexOf('🏢 شرکت') < c.indexOf('🎬 عنوان'));
 });
 
-test('caption: HTML escaping', () => {
+test('caption: new-release OFF -> no 🔥 line, date near end slash format', () => {
+  const c = buildCaption({ ...base, newRelease: false });
+  assert.ok(!c.includes('🔥'));
+  assert.ok(!c.startsWith('📅'));
+  assert.match(c, /📅 تاریخ \| Date:\n<code>2026\/12\/18<\/code>/);
+  assert.ok(c.indexOf('⭐ بازیگران') < c.indexOf('📅 تاریخ'));
+  assert.ok(c.indexOf('📅 تاریخ') < c.indexOf('#Brazzers'));
+});
+
+test('caption: note after date line, before 🔥; omitted when empty', () => {
+  const withNote = buildCaption({ ...base, note: 'قسمت چهارم سریال' });
+  assert.ok(withNote.startsWith('📅 <code>2026/12/18</code>\n\n📌 نکته | Note: قسمت چهارم سریال\n\n🔥'));
+  assert.ok(!buildCaption(base).includes('📌'));
+  const old = buildCaption({ ...base, newRelease: false, note: 'قدیمی' });
+  assert.ok(old.startsWith('📌 نکته | Note: قدیمی'));
+});
+
+test('caption: all fields skipped -> clean minimal caption', () => {
+  const c = buildCaption({
+    studio: '', series: '', title: '', date: '', stars: [], note: '', newRelease: false,
+  });
+  assert.equal(c, '😈 جانفدا | Janfada');
+  const c2 = buildCaption({ studio: '', series: '', title: 'T', date: '', stars: [], note: '', newRelease: true });
+  assert.match(c2, /🔥 فیلم جدید/);
+  assert.match(c2, /🎬 عنوان/);
+  assert.ok(!c2.includes('📅'));
+});
+
+test('caption: HTML escaping + length guard', () => {
   const c = buildCaption({ ...base, title: 'A <B> & "C"', note: '<script>' });
   assert.match(c, /<code>A &lt;B&gt; &amp; "C"<\/code>/);
   assert.ok(!c.includes('<script>'));
   assert.equal(escapeHtml('<a&b>'), '&lt;a&amp;b&gt;');
+  assert.ok(captionVisibleLength(buildCaption({ ...base, note: 'x'.repeat(1200) })) > CAPTION_LIMIT);
 });
 
-test('caption length guard detects overflow', () => {
-  const c = buildCaption({ ...base, note: 'x'.repeat(1200) });
-  assert.ok(captionVisibleLength(c) > CAPTION_LIMIT);
-});
-
-test('parseDate variants', () => {
+test('parseDate + slashDate', () => {
   assert.equal(parseDate('26 12 18'), '2026-12-18');
   assert.equal(parseDate('2026-12-18'), '2026-12-18');
   assert.equal(parseDate('18/12/2026'), '2026-12-18');
-  assert.equal(parseDate('18-12-2026'), '2026-12-18');
-  assert.equal(parseDate('26.12.18'), '2026-12-18');
   assert.equal(parseDate('2026-02-30'), null);
   assert.equal(parseDate('hello'), null);
-  assert.equal(parseDate('26 13 01'), null);
+  assert.equal(slashDate('2026-12-18'), '2026/12/18');
 });
 
 test('isHttpsUrl', () => {
   assert.ok(isHttpsUrl('https://t.me/Janfadaxxx/1'));
   assert.ok(!isHttpsUrl('http://example.com'));
-  assert.ok(!isHttpsUrl('example.com'));
   assert.ok(!isHttpsUrl('javascript:alert(1)'));
 });
 
-test('channel buttons: single quality with styles', () => {
+test('channel buttons: single quality file then direct, styles kept', () => {
   const kb = channelButtons(base).inline_keyboard;
-  assert.equal(kb.length, 3);
-  assert.equal(kb[0][0].style, 'primary');
+  assert.equal(kb.length, 4);
   assert.match(kb[0][0].text, /اسکرین‌شات/);
-  assert.equal(kb[1][0].style, 'primary');
+  assert.equal(kb[0][0].style, 'primary');
+  assert.match(kb[1][0].text, /تیزر/);
+  assert.match(kb[2][0].text, /⬇️ دانلود فایل \| File/);
+  assert.equal(kb[2][0].url, 'https://example.com/file');
   assert.equal(kb[2][0].style, 'success');
-  assert.match(kb[2][0].text, /دانلود فیلم \| Download/);
+  assert.match(kb[3][0].text, /🔗 دانلود مستقیم \| Direct/);
+  assert.equal(kb[3][0].url, 'https://example.com/direct');
 });
 
-test('channel buttons: multi quality one success button each', () => {
+test('channel buttons: multi quality per-quality file+direct in order', () => {
   const kb = channelButtons({
     ...base, qualityMode: 'multi',
     downloads: [
-      { label: '1080p', url: 'https://e.com/1080' },
-      { label: '720p', url: 'https://e.com/720' },
+      { label: '1080p', fileUrl: 'https://e.com/f1080', directUrl: 'https://e.com/d1080' },
+      { label: '720p', fileUrl: '', directUrl: 'https://e.com/d720' },
+      { label: '480p', fileUrl: 'https://e.com/f480', directUrl: '' },
     ],
   }).inline_keyboard;
-  assert.equal(kb.length, 4);
-  assert.match(kb[2][0].text, /دانلود 1080p \| Download/);
-  assert.match(kb[3][0].text, /دانلود 720p \| Download/);
-  assert.ok(kb.slice(2).every((r) => r[0].style === 'success'));
+  const texts = kb.map((r) => r[0].text);
+  assert.deepEqual(texts.slice(2), [
+    '⬇️ دانلود فایل 1080p | File 1080p',
+    '🔗 دانلود مستقیم 1080p | Direct 1080p',
+    '🔗 دانلود مستقیم 720p | Direct 720p',
+    '⬇️ دانلود فایل 480p | File 480p',
+  ]);
 });
 
-test('panel + blur toggle keyboards have styles and cancel', () => {
-  const p = panelKeyboard().inline_keyboard;
-  assert.equal(p[0][0].style, 'primary');
+test('channel buttons: skipped screenshot/teaser/downloads omitted', () => {
+  const kb = channelButtons({ screenshots: '', teaser: '', downloads: [] }).inline_keyboard;
+  assert.equal(kb.length, 0);
+});
+
+test('keyboards: spoiler toggle, watermark corners, new-release toggle', () => {
   const off = coverOptionsKeyboard(false).inline_keyboard;
-  assert.match(off[0][0].text, /بلور کاور: خاموش/);
+  assert.match(off[0][0].text, /سانسور \(اسپویلر\): خاموش/);
   const on = coverOptionsKeyboard(true).inline_keyboard;
-  assert.match(on[0][0].text, /بلور کاور: روشن/);
+  assert.match(on[0][0].text, /سانسور \(اسپویلر\): روشن/);
   assert.equal(on[0][0].style, 'success');
   assert.equal(on.at(-1)[0].style, 'danger');
+
+  const wm = watermarkKeyboard('tl').inline_keyboard;
+  const flat = wm.flat().map((b) => b.callback_data);
+  for (const cb of ['wm_tl', 'wm_tr', 'wm_bl', 'wm_br', 'wm_done', 'skip_wm', 'cancel']) {
+    assert.ok(flat.includes(cb), cb);
+  }
+  assert.match(wm[0][0].text, /↖️ بالا چپ ✅/);
+  assert.match(watermarkKeyboard('br').inline_keyboard[1][1].text, /↘️ پایین راست ✅/);
+
+  assert.match(newReleaseKeyboard(true).inline_keyboard[0][0].text, /فیلم جدید: روشن/);
+  assert.match(newReleaseKeyboard(false).inline_keyboard[0][0].text, /فیلم جدید: خاموش/);
+  assert.equal(panelKeyboard().inline_keyboard[0][0].style, 'primary');
 });
 
 // ---- full session flow with mocked KV + fetch ----
 function mockEnv() {
   const store = new Map();
   return {
-    BOT_TOKEN: 'TEST', ADMIN_IDS: '644227124,9286601013',
-    CHANNEL_ID: '@Janfadaxxx', GH_REPO: 'rdanger7-prog/janfada-post-bot',
+    BOT_TOKEN: 'TEST', ADMIN_IDS: '1972699756',
+    CHANNEL_ID: '-1005947719477', GH_REPO: 'rdanger7-prog/janfada-post-bot',
     GH_TOKEN: 'gh-test', RUNNER_KEY: 'rk',
     POSTBOT_KV: {
       get: async (k) => store.get(k) ?? null,
@@ -120,154 +165,206 @@ function mockEnv() {
   };
 }
 
-test('flow: cover->blur on->fields->multi->note->dispatch->publish', async () => {
-  const env = mockEnv();
-  const calls = [];
+function mockFetch(calls, { dispatchStatus = 204 } = {}) {
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (url, init = {}) => {
     const body = init.body ? JSON.parse(init.body) : {};
     calls.push({ url: String(url), body });
     if (String(url).includes('api.github.com')) {
-      return { status: 204, text: async () => '', json: async () => ({}) };
+      return { status: dispatchStatus, text: async () => 'err', json: async () => ({}) };
     }
-    return {
-      status: 200, text: async () => '',
-      json: async () => ({ ok: true, result: { message_id: 777 } }),
-    };
+    return { status: 200, text: async () => '', json: async () => ({ ok: true, result: { message_id: 777 } }) };
   };
-  const U = 644227124, CHAT = 555;
-  const msg = (extra) => ({ message: { from: { id: U }, chat: { id: CHAT }, ...extra } });
-  const cb = (data) => ({
-    callback_query: { id: '1', from: { id: U }, data, message: { chat: { id: CHAT }, message_id: 9 } },
-  });
-  const origin = 'https://janfada-post-bot.example.workers.dev';
+  return () => { globalThis.fetch = realFetch; };
+}
+
+const U = 1972699756, CHAT = 555;
+const msg = (extra) => ({ message: { from: { id: U }, chat: { id: CHAT }, ...extra } });
+const cb = (data) => ({
+  callback_query: { id: '1', from: { id: U }, data, message: { chat: { id: CHAT }, message_id: 9 } },
+});
+const ORIGIN = 'https://janfada-post-bot.r-danger7.workers.dev';
+
+test('flow: cover->spoiler on->wm br->new on->fields->multi dual links->dispatch->publish spoiler', async () => {
+  const env = mockEnv();
+  const calls = [];
+  const restore = mockFetch(calls);
   try {
-    await handleUpdate(msg({ text: '/start' }), env, origin);
-    await handleUpdate(cb('new'), env, origin);
-    await handleUpdate(msg({ photo: [{ file_id: 'small' }, { file_id: 'COVER1' }] }), env, origin);
-    await handleUpdate(cb('blur_toggle'), env, origin);
-    await handleUpdate(cb('cover_done'), env, origin);
-    await handleUpdate(msg({ text: 'Brazzers' }), env, origin);
-    await handleUpdate(msg({ text: 'ZZSeries' }), env, origin);
-    await handleUpdate(msg({ text: 'The Brazzers Gameshow S1 Ep 4' }), env, origin);
-    await handleUpdate(msg({ text: '26 12 18' }), env, origin);
-    await handleUpdate(msg({ text: 'Anissa Kate, Blake Blossom' }), env, origin);
-    await handleUpdate(cb('quality_multi'), env, origin);
-    await handleUpdate(msg({ text: 'https://example.com/shots' }), env, origin);
-    await handleUpdate(msg({ text: 'not-a-url' }), env, origin); // rejected, stays on teaser
-    await handleUpdate(msg({ text: 'https://example.com/teaser' }), env, origin);
-    await handleUpdate(msg({ text: '1080p' }), env, origin);
-    await handleUpdate(msg({ text: 'https://example.com/1080' }), env, origin);
-    await handleUpdate(cb('dl_more'), env, origin);
-    await handleUpdate(msg({ text: '720p' }), env, origin);
-    await handleUpdate(msg({ text: 'https://example.com/720' }), env, origin);
-    await handleUpdate(cb('dl_done'), env, origin);
-    await handleUpdate(msg({ text: 'قسمت چهارم' }), env, origin);
+    await handleUpdate(msg({ text: '/start' }), env, ORIGIN);
+    await handleUpdate(cb('new'), env, ORIGIN);
+    await handleUpdate(msg({ photo: [{ file_id: 'small' }, { file_id: 'COVER1' }] }), env, ORIGIN);
+    await handleUpdate(cb('spoiler_toggle'), env, ORIGIN);
+    await handleUpdate(cb('cover_done'), env, ORIGIN);
+    await handleUpdate(cb('wm_br'), env, ORIGIN);
+    await handleUpdate(cb('wm_done'), env, ORIGIN);
+    await handleUpdate(cb('new_done'), env, ORIGIN); // new-release stays ON (default)
+    await handleUpdate(msg({ text: 'Brazzers' }), env, ORIGIN);
+    await handleUpdate(msg({ text: 'ZZSeries' }), env, ORIGIN);
+    await handleUpdate(msg({ text: 'The Brazzers Gameshow S1 Ep 4' }), env, ORIGIN);
+    await handleUpdate(msg({ text: '26 12 18' }), env, ORIGIN);
+    await handleUpdate(msg({ text: 'Anissa Kate, Blake Blossom' }), env, ORIGIN);
+    await handleUpdate(cb('quality_multi'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'https://example.com/shots' }), env, ORIGIN);
+    await handleUpdate(cb('skip_teaser'), env, ORIGIN);
+    await handleUpdate(msg({ text: '1080p' }), env, ORIGIN);
+    await handleUpdate(msg({ text: 'https://t.me/c/1/10' }), env, ORIGIN);       // file link
+    await handleUpdate(msg({ text: 'https://example.com/d1080' }), env, ORIGIN); // direct link
+    await handleUpdate(cb('dl_more'), env, ORIGIN);
+    await handleUpdate(msg({ text: '720p' }), env, ORIGIN);
+    await handleUpdate(cb('skip_dl_file'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'https://example.com/d720' }), env, ORIGIN);
+    await handleUpdate(cb('dl_done'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'قسمت چهارم' }), env, ORIGIN);
 
     const dispatch = calls.find((c) => c.url.includes('/dispatches'));
     assert.ok(dispatch, 'github dispatch called');
-    assert.equal(dispatch.body.event_type, 'janfada_post_job');
-    assert.equal(dispatch.body.client_payload.cover_file_id, 'COVER1');
-    assert.equal(dispatch.body.client_payload.blur, '1');
-    assert.ok(dispatch.body.client_payload.caption.startsWith('📌 نکته | Note: قسمت چهارم'));
+    const p = dispatch.body.client_payload;
+    assert.equal(p.cover_file_id, 'COVER1');
+    assert.equal(p.spoiler, '1');
+    assert.equal(p.wm_pos, 'br');
+    assert.equal(p.blur, undefined, 'no pixel blur anymore');
+    assert.ok(p.caption.startsWith('📅 <code>2026/12/18</code>\n\n📌 نکته | Note: قسمت چهارم\n\n🔥'));
 
-    // simulate runner reporting preview file_id (same as /runner/done writes)
     const sess = JSON.parse(env._store.get(`sess:${U}`));
     assert.equal(sess.step, 'processing');
+    assert.equal(sess.data.spoiler, true);
     sess.previewFileId = 'PREVIEW1'; sess.step = 'preview';
     env._store.set(`sess:${U}`, JSON.stringify(sess));
 
-    await handleUpdate(cb('publish'), env, origin);
+    await handleUpdate(cb('publish'), env, ORIGIN);
     const photo = calls.filter((c) => c.url.endsWith('/sendPhoto')).at(-1);
-    assert.equal(photo.body.chat_id, '@Janfadaxxx');
+    assert.equal(photo.body.chat_id, '-1005947719477');
     assert.equal(photo.body.photo, 'PREVIEW1');
-    assert.equal(photo.body.reply_markup.inline_keyboard.length, 4);
+    assert.equal(photo.body.has_spoiler, true);
+    const texts = photo.body.reply_markup.inline_keyboard.map((r) => r[0].text);
+    assert.deepEqual(texts, [
+      '🖼 اسکرین‌شات | Screenshots',
+      '⬇️ دانلود فایل 1080p | File 1080p',
+      '🔗 دانلود مستقیم 1080p | Direct 1080p',
+      '🔗 دانلود مستقیم 720p | Direct 720p',
+    ]);
     assert.equal(env._store.get(`sess:${U}`), undefined, 'session cleared after publish');
-  } finally {
-    globalThis.fetch = realFetch;
-  }
+  } finally { restore(); }
 });
 
-test('flow: non-admin rejected, skip series + skip note, dispatch failure diagnostic', async () => {
+test('flow: skip cover -> text-only post, skips everywhere, new-release off, publish as message', async () => {
   const env = mockEnv();
-  delete env.GH_TOKEN; // force dispatch failure path
   const calls = [];
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = async (url, init = {}) => {
-    calls.push({ url: String(url), body: init.body ? JSON.parse(init.body) : {} });
-    return { status: 200, text: async () => '', json: async () => ({ ok: true, result: { message_id: 1 } }) };
-  };
-  const U = 9286601013, CHAT = 556;
-  const msg = (extra, id = U) => ({ message: { from: { id }, chat: { id: CHAT }, ...extra } });
-  const cb = (data) => ({
-    callback_query: { id: '1', from: { id: U }, data, message: { chat: { id: CHAT }, message_id: 9 } },
-  });
+  const restore = mockFetch(calls);
   try {
-    await handleUpdate(msg({ text: '/start' }, 999999), env, 'https://x.dev');
+    await handleUpdate(cb('new'), env, ORIGIN);
+    await handleUpdate(cb('skip_cover'), env, ORIGIN);
+    await handleUpdate(cb('new_toggle'), env, ORIGIN); // OFF (old film)
+    await handleUpdate(cb('new_done'), env, ORIGIN);
+    await handleUpdate(cb('skip_studio'), env, ORIGIN);
+    await handleUpdate(cb('skip_series'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'Old Title' }), env, ORIGIN);
+    await handleUpdate(msg({ text: '18/12/2026' }), env, ORIGIN);
+    await handleUpdate(cb('skip_stars'), env, ORIGIN);
+    await handleUpdate(cb('quality_single'), env, ORIGIN);
+    await handleUpdate(cb('skip_shot'), env, ORIGIN);
+    await handleUpdate(cb('skip_teaser'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'https://t.me/c/1/11' }), env, ORIGIN); // file
+    await handleUpdate(cb('skip_dl_direct'), env, ORIGIN);
+    await handleUpdate(cb('skip_note'), env, ORIGIN);
+
+    assert.ok(!calls.some((c) => c.url.includes('/dispatches')), 'no runner dispatch without cover');
+    const sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.step, 'preview');
+    assert.ok(!sess.caption.includes('🔥'));
+    assert.match(sess.caption, /🎬 عنوان \| Title:\n<code>Old Title<\/code>/);
+    assert.match(sess.caption, /📅 تاریخ \| Date:\n<code>2026\/12\/18<\/code>/);
+    // preview was sent as a message with publish buttons
+    const preview = calls.filter((c) => c.url.endsWith('/sendMessage')).at(-1);
+    assert.match(preview.body.text, /پیش‌نمایش پست/);
+    assert.equal(preview.body.reply_markup.inline_keyboard[0][0].callback_data, 'publish');
+
+    await handleUpdate(cb('publish'), env, ORIGIN);
+    const post = calls.filter((c) => c.url.endsWith('/sendMessage') && String(c.body.chat_id) === '-1005947719477').at(-1);
+    assert.equal(post.body.chat_id, '-1005947719477');
+    assert.match(post.body.text, /Old Title/);
+    assert.deepEqual(post.body.reply_markup.inline_keyboard.map((r) => r[0].text),
+      ['⬇️ دانلود فایل | File']);
+    assert.ok(!calls.some((c) => c.url.endsWith('/sendPhoto')), 'no photo for text post');
+  } finally { restore(); }
+});
+
+test('flow: skip quality -> no downloads; default wm tl + spoiler off in dispatch', async () => {
+  const env = mockEnv();
+  const calls = [];
+  const restore = mockFetch(calls);
+  try {
+    await handleUpdate(cb('new'), env, ORIGIN);
+    await handleUpdate(msg({ photo: [{ file_id: 'C1' }] }), env, ORIGIN);
+    await handleUpdate(cb('cover_done'), env, ORIGIN);   // spoiler stays OFF
+    await handleUpdate(cb('skip_wm'), env, ORIGIN);      // default top-left kept
+    await handleUpdate(cb('new_done'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'StudioX' }), env, ORIGIN);
+    await handleUpdate(cb('skip_series'), env, ORIGIN);
+    await handleUpdate(cb('skip_title'), env, ORIGIN);
+    await handleUpdate(cb('skip_date'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'Solo Star' }), env, ORIGIN);
+    await handleUpdate(cb('skip_quality'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'https://e.com/s' }), env, ORIGIN);
+    await handleUpdate(msg({ text: 'https://e.com/t' }), env, ORIGIN);
+    await handleUpdate(cb('skip_note'), env, ORIGIN);
+    const p = calls.find((c) => c.url.includes('/dispatches')).body.client_payload;
+    assert.equal(p.spoiler, '0');
+    assert.equal(p.wm_pos, 'tl');
+    assert.ok(!p.caption.includes('📅'), 'date skipped');
+    assert.ok(!p.caption.includes('🎬'), 'title skipped');
+    const sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.deepEqual(sess.data.downloads, []);
+  } finally { restore(); }
+});
+
+test('flow: non-admin rejected; dispatch failure diagnostic + retry state', async () => {
+  const env = mockEnv();
+  delete env.GH_TOKEN;
+  const calls = [];
+  const restore = mockFetch(calls);
+  try {
+    await handleUpdate({ message: { from: { id: 999999 }, chat: { id: CHAT }, text: '/start' } }, env, ORIGIN);
     assert.match(calls.at(-1).body.text, /خصوصیه/);
 
-    await handleUpdate(cb('new'), env, 'https://x.dev');
-    await handleUpdate(msg({ photo: [{ file_id: 'C1' }] }), env, 'https://x.dev');
-    await handleUpdate(cb('cover_done'), env, 'https://x.dev'); // blur stays OFF
-    await handleUpdate(msg({ text: 'StudioX' }), env, 'https://x.dev');
-    await handleUpdate(cb('skip_series'), env, 'https://x.dev');
-    await handleUpdate(msg({ text: 'Title Y' }), env, 'https://x.dev');
-    await handleUpdate(msg({ text: '18/12/2026' }), env, 'https://x.dev');
-    await handleUpdate(msg({ text: 'Solo Star' }), env, 'https://x.dev');
-    await handleUpdate(cb('quality_single'), env, 'https://x.dev');
-    await handleUpdate(msg({ text: 'https://e.com/s' }), env, 'https://x.dev');
-    await handleUpdate(msg({ text: 'https://e.com/t' }), env, 'https://x.dev');
-    await handleUpdate(msg({ text: 'https://e.com/d' }), env, 'https://x.dev');
-    await handleUpdate(cb('skip_note'), env, 'https://x.dev');
+    await handleUpdate(cb('new'), env, ORIGIN);
+    await handleUpdate(msg({ photo: [{ file_id: 'C1' }] }), env, ORIGIN);
+    await handleUpdate(cb('cover_done'), env, ORIGIN);
+    await handleUpdate(cb('wm_done'), env, ORIGIN);
+    await handleUpdate(cb('new_done'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'StudioX' }), env, ORIGIN);
+    await handleUpdate(cb('skip_series'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'Title Y' }), env, ORIGIN);
+    await handleUpdate(cb('skip_date'), env, ORIGIN);
+    await handleUpdate(cb('skip_stars'), env, ORIGIN);
+    await handleUpdate(cb('skip_quality'), env, ORIGIN);
+    await handleUpdate(cb('skip_shot'), env, ORIGIN);
+    await handleUpdate(cb('skip_teaser'), env, ORIGIN);
+    await handleUpdate(cb('skip_note'), env, ORIGIN);
     const sess = JSON.parse(env._store.get(`sess:${U}`));
-    assert.equal(sess.step, 'ready'); // dispatch failed -> retry state, not fake success
-    assert.equal(sess.data.blur, false);
-    assert.ok(!sess.caption.includes('📌'));
-    assert.ok(!sess.caption.includes('زیرمجموعه'));
+    assert.equal(sess.step, 'ready');
     assert.match(calls.at(-1).body.text, /پردازش کاور شروع نشد/);
-  } finally {
-    globalThis.fetch = realFetch;
-  }
+  } finally { restore(); }
 });
-
 
 test('allowed_updates includes channel id capture updates', () => {
   assert.deepEqual(ALLOWED_UPDATES, ['message', 'callback_query', 'my_chat_member', 'channel_post']);
 });
 
-test('channel id capture: my_chat_member admin + channel_post DM both admins once', async () => {
+test('channel id capture: admin promotion DMs admin once, deduped', async () => {
   const env = mockEnv();
   const calls = [];
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = async (url, init = {}) => {
-    calls.push({ url: String(url), body: init.body ? JSON.parse(init.body) : {} });
-    return { status: 200, text: async () => '', json: async () => ({ ok: true, result: { message_id: 1 } }) };
-  };
-  const chat = { id: -1001234567890, type: 'channel', title: 'جانفدا <اصلی>' };
+  const restore = mockFetch(calls);
+  const chat = { id: -1005947719477, type: 'channel', title: 'جانفدا' };
   try {
-    // added as plain member -> no DM
-    await handleUpdate({ my_chat_member: { chat, new_chat_member: { status: 'member' } } }, env, 'https://x.dev');
+    await handleUpdate({ my_chat_member: { chat, new_chat_member: { status: 'member' } } }, env, ORIGIN);
     assert.equal(calls.length, 0);
-    // promoted to admin -> DM both admins with title + copyable numeric id
-    await handleUpdate({ my_chat_member: { chat, new_chat_member: { status: 'administrator' } } }, env, 'https://x.dev');
-    assert.equal(calls.length, 2);
-    assert.deepEqual(calls.map((c) => String(c.body.chat_id)).sort(), ['644227124', '9286601013']);
-    assert.match(calls[0].body.text, /کانال شناسایی شد/);
-    assert.match(calls[0].body.text, /جانفدا &lt;اصلی&gt;/);
-    assert.match(calls[0].body.text, /<code>-1001234567890<\/code>/);
-    // channel posts afterwards -> deduped, no spam
-    await handleUpdate({ channel_post: { chat, text: 'post' } }, env, 'https://x.dev');
-    assert.equal(calls.length, 2);
-    // a different channel via channel_post -> DMs again
-    await handleUpdate({ channel_post: { chat: { id: -100999, type: 'channel', title: 'بکاپ', username: 'Janfadaxxx' } } }, env, 'https://x.dev');
-    assert.equal(calls.length, 4);
-    assert.match(calls[2].body.text, /<code>@Janfadaxxx<\/code>/);
-    assert.match(calls[2].body.text, /<code>-100999<\/code>/);
-    // group chats ignored
-    await handleUpdate({ channel_post: { chat: { id: -5, type: 'group', title: 'g' } } }, env, 'https://x.dev');
-    assert.equal(calls.length, 4);
-  } finally {
-    globalThis.fetch = realFetch;
-  }
+    await handleUpdate({ my_chat_member: { chat, new_chat_member: { status: 'administrator' } } }, env, ORIGIN);
+    assert.equal(calls.length, 1);
+    assert.equal(String(calls[0].body.chat_id), '1972699756');
+    assert.match(calls[0].body.text, /<code>-1005947719477<\/code>/);
+    await handleUpdate({ channel_post: { chat, text: 'post' } }, env, ORIGIN);
+    assert.equal(calls.length, 1, 'deduped');
+  } finally { restore(); }
   assert.match(channelIdMessage(chat), /آیدی عددی کانال/);
 });

@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Janfada post-maker cover processor (GitHub Actions runner).
 
-Downloads the cover via Telegram getFile, optionally blurs it, overlays the
-approved Janfada watermark banner, sends the preview post (photo + caption +
-publish buttons) to the admin, then reports the preview file_id back to the
-Worker so the publish callback can re-send it to the channel.
+Downloads the cover via Telegram getFile, overlays the small Janfada
+watermark banner in the chosen corner, sends the preview post (photo +
+caption + publish buttons, Telegram spoiler when requested) to the admin,
+then reports the preview file_id back to the Worker so the publish callback
+can re-send it to the channel.
 
 Env: BOT_TOKEN, RUNNER_KEY (secrets). Payload comes from the
 repository_dispatch client_payload in GITHUB_EVENT_PATH.
-Local test: python3 process_cover.py --input in.jpg --output out.jpg [--blur]
+Local test: python3 process_cover.py --input in.jpg --output out.jpg [--wm-pos tl|tr|bl|br]
 """
 import argparse
 import base64
@@ -20,13 +21,14 @@ import traceback
 from pathlib import Path
 
 import requests
-from PIL import Image, ImageFilter
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parent
 MAX_SIDE = 1280
-BLUR_RADIUS = 18
-WM_WIDTH_RATIO = 0.34   # watermark width relative to cover width (small banner)
-WM_MARGIN_RATIO = 0.025
+WM_WIDTH_RATIO = 0.17   # tiny/minimal watermark (~half the old 0.34), still readable
+WM_MIN_WIDTH = 56
+WM_MARGIN_RATIO = 0.02
+WM_POSITIONS = ("tl", "tr", "bl", "br")  # default top-left
 
 
 def load_watermark() -> Image.Image:
@@ -36,19 +38,19 @@ def load_watermark() -> Image.Image:
     return Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGBA")
 
 
-def process_cover(img: Image.Image, blur: bool, watermark: Image.Image) -> Image.Image:
+def process_cover(img: Image.Image, watermark: Image.Image, wm_pos: str = "tl") -> Image.Image:
+    """Watermark only (censoring is Telegram has_spoiler, not pixel blur)."""
     img = img.convert("RGB")
     if max(img.size) > MAX_SIDE:
         img.thumbnail((MAX_SIDE, MAX_SIDE), Image.LANCZOS)
-    if blur:
-        img = img.filter(ImageFilter.GaussianBlur(BLUR_RADIUS))
-    # Watermark AFTER blur so the brand stays sharp and readable.
-    wm_w = max(80, int(img.width * WM_WIDTH_RATIO))
+    if wm_pos not in WM_POSITIONS:
+        wm_pos = "tl"
+    wm_w = max(WM_MIN_WIDTH, int(img.width * WM_WIDTH_RATIO))
     wm_h = int(watermark.height * wm_w / watermark.width)
     wm = watermark.resize((wm_w, wm_h), Image.LANCZOS)
     margin = int(img.width * WM_MARGIN_RATIO)
-    x = margin
-    y = img.height - wm_h - margin  # bottom-left corner, nothing cropped
+    x = margin if wm_pos in ("tl", "bl") else img.width - wm_w - margin
+    y = margin if wm_pos in ("tl", "tr") else img.height - wm_h - margin
     base = img.convert("RGBA")
     base.alpha_composite(wm, (x, y))
     return base.convert("RGB")
@@ -79,7 +81,7 @@ def run_job(payload: dict) -> None:
         raw = requests.get(url, timeout=120)
         raw.raise_for_status()
         cover = Image.open(io.BytesIO(raw.content))
-        out = process_cover(cover, blur=payload.get("blur") == "1", watermark=load_watermark())
+        out = process_cover(cover, watermark=load_watermark(), wm_pos=payload.get("wm_pos") or "tl")
         buf = io.BytesIO()
         out.save(buf, "JPEG", quality=90)
         buf.seek(0)
@@ -87,14 +89,17 @@ def run_job(payload: dict) -> None:
         import re
         visible = len(re.sub(r"<[^>]+>", "", payload["caption"]))
         caption = ("👀 <b>پیش‌نمایش پست</b>\n\n" + payload["caption"]) if visible <= 990 else payload["caption"]
+        photo_data = {
+            "chat_id": chat_id,
+            "caption": caption,
+            "parse_mode": "HTML",
+            "reply_markup": json.dumps(preview_keyboard()),
+        }
+        if payload.get("spoiler") == "1":
+            photo_data["has_spoiler"] = "true"  # tap-to-reveal censor, like Hot Kompani
         msg = tg_api(
             token, "sendPhoto",
-            data={
-                "chat_id": chat_id,
-                "caption": caption,
-                "parse_mode": "HTML",
-                "reply_markup": json.dumps(preview_keyboard()),
-            },
+            data=photo_data,
             files={"photo": ("cover.jpg", buf, "image/jpeg")},
         )
         file_id = msg["photo"][-1]["file_id"]
@@ -130,10 +135,10 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--input")
     ap.add_argument("--output")
-    ap.add_argument("--blur", action="store_true")
+    ap.add_argument("--wm-pos", choices=WM_POSITIONS, default="tl")
     args = ap.parse_args()
     if args.input:  # local test mode
-        out = process_cover(Image.open(args.input), blur=args.blur, watermark=load_watermark())
+        out = process_cover(Image.open(args.input), watermark=load_watermark(), wm_pos=args.wm_pos)
         out.save(args.output, "JPEG", quality=90)
         print(f"saved {args.output} {out.size}")
         return

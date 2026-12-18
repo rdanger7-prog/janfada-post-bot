@@ -2,7 +2,7 @@
 // Cloudflare Worker (webhook + KV session) + GitHub Actions (cover processing)
 //
 // Worker Variables (Text):
-//   ADMIN_IDS    Comma-separated admin numeric Telegram IDs, e.g. "644227124,9286601013"
+//   ADMIN_IDS    Comma-separated admin numeric Telegram IDs
 //   CHANNEL_ID   Target channel: "@Janfadaxxx" (public) or numeric "-100..."
 //                id for the private main channel (bot DMs admins the id
 //                when added as admin to a channel / on first channel post)
@@ -18,7 +18,8 @@
 const GH_API = 'https://api.github.com';
 const DISPATCH_EVENT = 'janfada_post_job';
 const SESSION_TTL = 24 * 3600;
-export const CAPTION_LIMIT = 1024;
+export const CAPTION_LIMIT = 1024; // photo caption cap
+export const TEXT_LIMIT = 4096;    // text-only post cap
 
 // ---------------------------------------------------------------- helpers
 export function escapeHtml(s) {
@@ -51,25 +52,39 @@ export function parseDate(input) {
   return `${y}-${pad(m)}-${pad(d)}`;
 }
 
+// Caption display format: 2026/12/18
+export function slashDate(date) {
+  return String(date || '').replace(/-/g, '/');
+}
+
 export function hashtag(s) {
   const t = String(s ?? '').replace(/[^\p{L}\p{N}]+/gu, '');
   return t ? `#${t}` : '';
 }
 
 // Bilingual caption, values in <code> (tap-to-copy), HTML parse mode.
+// Order: [date first line if new-release] -> note -> 🔥 new release ->
+// studio -> series? -> title -> stars -> [date if not new-release] -> hashtags.
+// Skipped (empty) fields are omitted cleanly.
 export function buildCaption(data) {
-  const lines = [];
-  if (data.note) lines.push(`📌 نکته | Note: ${escapeHtml(data.note)}`, '');
-  lines.push('🔥 فیلم جدید | New Release', '');
-  lines.push('🎬 عنوان | Title:', `<code>${escapeHtml(data.title)}</code>`, '');
-  lines.push('🏢 شرکت | Studio:', `<code>${escapeHtml(data.studio)}</code>`);
-  if (data.series) lines.push('', '📂 زیرمجموعه | Series:', `<code>${escapeHtml(data.series)}</code>`);
-  lines.push('', '⭐ بازیگران | Stars:');
-  lines.push(data.stars.map((s) => `<code>${escapeHtml(s)}</code>`).join(' • '));
-  lines.push('', '📅 تاریخ | Date:', `<code>${escapeHtml(data.date)}</code>`);
-  const tags = [data.studio, data.series, ...data.stars].map(hashtag).filter(Boolean);
-  if (tags.length) lines.push('', tags.join(' '));
-  return lines.join('\n');
+  const newRelease = data.newRelease !== false; // default ON
+  const blocks = [];
+  if (newRelease && data.date) blocks.push(`📅 <code>${escapeHtml(slashDate(data.date))}</code>`);
+  if (data.note) blocks.push(`📌 نکته | Note: ${escapeHtml(data.note)}`);
+  if (newRelease) blocks.push('🔥 فیلم جدید | New Release');
+  if (data.studio) blocks.push(`🏢 شرکت | Studio:\n<code>${escapeHtml(data.studio)}</code>`);
+  if (data.series) blocks.push(`📂 زیرمجموعه | Series:\n<code>${escapeHtml(data.series)}</code>`);
+  if (data.title) blocks.push(`🎬 عنوان | Title:\n<code>${escapeHtml(data.title)}</code>`);
+  const stars = (data.stars || []).filter(Boolean);
+  if (stars.length) {
+    blocks.push('⭐ بازیگران | Stars:\n' + stars.map((s) => `<code>${escapeHtml(s)}</code>`).join(' • '));
+  }
+  if (!newRelease && data.date) {
+    blocks.push(`📅 تاریخ | Date:\n<code>${escapeHtml(slashDate(data.date))}</code>`);
+  }
+  const tags = [data.studio, data.series, ...stars].map(hashtag).filter(Boolean);
+  if (tags.length) blocks.push(tags.join(' '));
+  return blocks.length ? blocks.join('\n\n') : '😈 جانفدا | Janfada';
 }
 
 export function captionVisibleLength(caption) {
@@ -77,17 +92,20 @@ export function captionVisibleLength(caption) {
 }
 
 // Colored glass buttons under the channel post (Bot API `style` field).
+// Per quality, in order: Telegram file link button, then direct link button.
 export function channelButtons(data) {
-  const rows = [
-    [{ text: '🖼 اسکرین‌شات | Screenshots', url: data.screenshots, style: 'primary' }],
-    [{ text: '🎞 تیزر | Teaser', url: data.teaser, style: 'primary' }],
-  ];
-  if (data.qualityMode === 'multi') {
-    for (const q of data.downloads) {
-      rows.push([{ text: `⬇️ دانلود ${q.label} | Download`, url: q.url, style: 'success' }]);
+  const rows = [];
+  if (data.screenshots) rows.push([{ text: '🖼 اسکرین‌شات | Screenshots', url: data.screenshots, style: 'primary' }]);
+  if (data.teaser) rows.push([{ text: '🎞 تیزر | Teaser', url: data.teaser, style: 'primary' }]);
+  for (const q of data.downloads || []) {
+    const label = q.label ? ` ${q.label}` : '';
+    const fileUrl = q.fileUrl || q.url; // legacy single-url entries
+    if (fileUrl) {
+      rows.push([{ text: `⬇️ دانلود فایل${label} | File${label}`, url: fileUrl, style: 'success' }]);
     }
-  } else {
-    rows.push([{ text: '⬇️ دانلود فیلم | Download', url: data.downloads[0].url, style: 'success' }]);
+    if (q.directUrl) {
+      rows.push([{ text: `🔗 دانلود مستقیم${label} | Direct${label}`, url: q.directUrl, style: 'primary' }]);
+    }
   }
   return { inline_keyboard: rows };
 }
@@ -104,12 +122,47 @@ export function panelKeyboard() {
   };
 }
 
-export function coverOptionsKeyboard(blur) {
+// Cover spoiler toggle: Telegram has_spoiler (tap to reveal), NOT pixel blur.
+export function coverOptionsKeyboard(spoiler) {
   return {
     inline_keyboard: [
-      [btn(blur ? '💧 بلور کاور: روشن ✅' : '💧 بلور کاور: خاموش ⬜', 'blur_toggle', blur ? 'success' : undefined)],
+      [btn(spoiler ? '🙈 سانسور (اسپویلر): روشن ✅' : '🙈 سانسور (اسپویلر): خاموش ⬜',
+        'spoiler_toggle', spoiler ? 'success' : undefined)],
       [btn('➡️ ادامه', 'cover_done', 'primary')],
       cancelRow(),
+    ],
+  };
+}
+
+export const WM_POSITIONS = ['tl', 'tr', 'bl', 'br'];
+export function watermarkKeyboard(pos = 'tl') {
+  const mark = (p, text) => btn(pos === p ? `${text} ✅` : text, `wm_${p}`, pos === p ? 'success' : undefined);
+  return {
+    inline_keyboard: [
+      [mark('tl', '↖️ بالا چپ'), mark('tr', '↗️ بالا راست')],
+      [mark('bl', '↙️ پایین چپ'), mark('br', '↘️ پایین راست')],
+      [btn('➡️ ادامه', 'wm_done', 'primary'), btn('⏭ رد کن', 'skip_wm')],
+      cancelRow(),
+    ],
+  };
+}
+
+export function newReleaseKeyboard(on = true) {
+  return {
+    inline_keyboard: [
+      [btn(on ? '🔥 فیلم جدید: روشن ✅' : '🔥 فیلم جدید: خاموش ⬜',
+        'new_toggle', on ? 'success' : undefined)],
+      [btn('➡️ ادامه', 'new_done', 'primary')],
+      cancelRow(),
+    ],
+  };
+}
+
+export function previewKeyboard() {
+  return {
+    inline_keyboard: [
+      [btn('📢 انتشار در کانال', 'publish', 'success')],
+      [btn('✏️ ساخت از اول', 'restart', 'primary'), btn('❌ لغو', 'cancel', 'danger')],
     ],
   };
 }
@@ -150,6 +203,14 @@ function admins(env) {
   return String(env.ADMIN_IDS || '').split(',').map((s) => s.trim()).filter(Boolean);
 }
 
+function freshData() {
+  return {
+    coverFileId: '', spoiler: false, wmPos: 'tl', newRelease: true,
+    studio: '', series: '', title: '', date: '', stars: [],
+    qualityMode: '', screenshots: '', teaser: '', downloads: [], note: '',
+  };
+}
+
 // ---------------------------------------------------------------- dispatch
 async function dispatchCover(env, origin, userId, sess) {
   if (!env.GH_TOKEN || !env.GH_REPO) {
@@ -171,7 +232,8 @@ async function dispatchCover(env, origin, userId, sess) {
         user_id: String(userId),
         chat_id: String(sess.chatId),
         cover_file_id: sess.data.coverFileId,
-        blur: sess.data.blur ? '1' : '0',
+        spoiler: sess.data.spoiler ? '1' : '0',
+        wm_pos: WM_POSITIONS.includes(sess.data.wmPos) ? sess.data.wmPos : 'tl',
         caption: sess.caption,
         base: origin,
       },
@@ -183,13 +245,23 @@ async function dispatchCover(env, origin, userId, sess) {
 
 async function startProcessing(env, origin, userId, sess) {
   sess.caption = buildCaption(sess.data);
+  const hasCover = !!sess.data.coverFileId;
+  const limit = hasCover ? CAPTION_LIMIT : TEXT_LIMIT;
   const len = captionVisibleLength(sess.caption);
-  if (len > CAPTION_LIMIT) {
+  if (len > limit) {
     sess.step = 'note';
     await saveSession(env, userId, sess);
     await send(env, sess.chatId,
-      `⚠️ کپشن ${len} کاراکتر شده و سقف کپشن عکس تلگرام ${CAPTION_LIMIT} کاراکتره.\nپی‌نوشت کوتاه‌تری بفرست یا بدون پی‌نوشت ادامه بده.`,
+      `⚠️ کپشن ${len} کاراکتر شده و سقف ${hasCover ? 'کپشن عکس' : 'پیام'} تلگرام ${limit} کاراکتره.\nپی‌نوشت کوتاه‌تری بفرست یا بدون پی‌نوشت ادامه بده.`,
       { inline_keyboard: [[btn('⏭ بدون پی‌نوشت', 'skip_note', 'primary')], cancelRow()] });
+    return;
+  }
+  if (!hasCover) {
+    // Text-only post: preview right here, no runner dispatch.
+    sess.step = 'preview';
+    sess.previewFileId = '';
+    await saveSession(env, userId, sess);
+    await send(env, sess.chatId, `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}`, previewKeyboard());
     return;
   }
   sess.step = 'processing';
@@ -203,15 +275,16 @@ async function startProcessing(env, origin, userId, sess) {
       { inline_keyboard: [[btn('🔁 تلاش دوباره', 'retry_preview', 'primary')], cancelRow()] });
     return;
   }
-  await send(env, sess.chatId, '⏳ کاور در حال پردازشه (واترمارک جانفدا' +
-    (sess.data.blur ? ' + بلور' : '') + ')…\nپیش‌نمایش پست تا چند لحظه دیگه میاد 👀');
+  await send(env, sess.chatId, '⏳ کاور در حال پردازشه (واترمارک کوچیک جانفدا' +
+    (sess.data.spoiler ? ' + سانسور اسپویلری 🙈' : '') + ')…\nپیش‌نمایش پست تا چند لحظه دیگه میاد 👀');
 }
 
 // ---------------------------------------------------------------- flow
 const HELP =
   'ℹ️ <b>راهنمای ربات پست‌ساز جانفدا</b>\n\n' +
   '➕ «ساخت پست جدید» رو بزن و مرحله‌به‌مرحله جلو برو:\n' +
-  '🖼 کاور ← 💧 بلور اختیاری ← 🏢 شرکت ← 📂 زیرمجموعه (اختیاری) ← 🎬 عنوان ← 📅 تاریخ ← ⭐ بازیگرها ← 🎞 تک‌کیفیت/چندکیفیت ← 🔗 لینک‌ها ← 📌 پی‌نوشت (اختیاری)\n\n' +
+  '🖼 کاور ← 🙈 سانسور اسپویلری (اختیاری) ← 😈 جای واترمارک ← 🔥 فیلم جدید؟ ← 🏢 شرکت ← 📂 زیرمجموعه ← 🎬 عنوان ← 📅 تاریخ ← ⭐ بازیگرها ← 🎞 تک‌کیفیت/چندکیفیت ← 🔗 لینک‌ها (فایل تلگرام + مستقیم) ← 📌 پی‌نوشت\n\n' +
+  '⏭ هر مرحله دکمه «رد کن» داره؛ کاور رو رد کنی پست متنی می‌شه.\n' +
   '👀 آخرش پیش‌نمایش پست رو می‌بینی و با دکمه 📢 انتشار، مستقیم توی کانال منتشر می‌شه.\n' +
   '❌ هر لحظه با دکمه لغو می‌تونی ساخت پست رو متوقف کنی.';
 
@@ -223,6 +296,110 @@ async function ask(env, sess, text, keyboard) {
   await send(env, sess.chatId, text, keyboard || cancelKeyboard());
 }
 
+// Stage prompts (each with its skip button).
+async function goNewRelease(env, userId, sess) {
+  sess.step = 'new_release';
+  await saveSession(env, userId, sess);
+  return ask(env, sess,
+    '🔥 این فیلم «فیلم جدیده»؟\nاگه روشن باشه خط 🔥 فیلم جدید و تاریخ اول کپشن میاد؛ برای فیلم‌های قدیمی خاموشش کن.',
+    newReleaseKeyboard(sess.data.newRelease));
+}
+async function goStudio(env, userId, sess) {
+  sess.step = 'studio';
+  await saveSession(env, userId, sess);
+  return ask(env, sess, '🏢 اسم شرکت سازنده رو بفرست.\nمثلاً: <code>Brazzers</code>', skipKeyboard('skip_studio'));
+}
+async function goSeries(env, userId, sess) {
+  sess.step = 'series';
+  await saveSession(env, userId, sess);
+  return ask(env, sess, '📂 اگه فیلم زیرمجموعه‌ای داره اسمش رو بفرست.\nمثلاً: <code>ZZSeries</code>\nاگه نداره «رد کن» رو بزن.',
+    skipKeyboard('skip_series'));
+}
+async function goTitle(env, userId, sess) {
+  sess.step = 'title';
+  await saveSession(env, userId, sess);
+  return ask(env, sess, '🎬 عنوان فیلم رو بفرست.', skipKeyboard('skip_title'));
+}
+async function goDate(env, userId, sess) {
+  sess.step = 'date';
+  await saveSession(env, userId, sess);
+  return ask(env, sess, '📅 تاریخ فیلم رو بفرست.\nهر کدوم از این قالب‌ها قبوله:\n<code>26 12 18</code> یا <code>2026-12-18</code> یا <code>18/12/2026</code>',
+    skipKeyboard('skip_date'));
+}
+async function goStars(env, userId, sess) {
+  sess.step = 'stars';
+  await saveSession(env, userId, sess);
+  return ask(env, sess, '⭐ اسم بازیگر یا بازیگرها رو بفرست؛ اگه چندتان با کاما جدا کن.\nمثلاً: <code>Anissa Kate, Blake Blossom</code>',
+    skipKeyboard('skip_stars'));
+}
+async function goQuality(env, userId, sess) {
+  sess.step = 'quality';
+  await saveSession(env, userId, sess);
+  return ask(env, sess, '🎞 فیلم تک‌کیفیته یا چندکیفیت؟', {
+    inline_keyboard: [
+      [btn('🎞 تک‌کیفیت', 'quality_single', 'primary'), btn('🎞🎞 چندکیفیت', 'quality_multi', 'success')],
+      [btn('⏭ رد کن (بدون دانلود)', 'skip_quality')],
+      cancelRow(),
+    ],
+  });
+}
+async function goShot(env, userId, sess) {
+  sess.step = 'shot_link';
+  await saveSession(env, userId, sess);
+  return ask(env, sess, '🖼 لینک اسکرین‌شات رو بفرست.', skipKeyboard('skip_shot'));
+}
+async function goTeaser(env, userId, sess) {
+  sess.step = 'teaser_link';
+  await saveSession(env, userId, sess);
+  return ask(env, sess, '🎞 لینک تیزر رو بفرست.', skipKeyboard('skip_teaser'));
+}
+async function goDlLabel(env, userId, sess, first) {
+  sess.step = 'dl_label';
+  await saveSession(env, userId, sess);
+  return ask(env, sess, `⬇️ برچسب کیفیت ${first ? 'اول' : 'بعدی'} رو بفرست.\nمثلاً: <code>${first ? '1080p' : '720p'}</code>`,
+    skipKeyboard('skip_dl_label'));
+}
+async function goDlFile(env, userId, sess) {
+  sess.step = 'dl_file';
+  await saveSession(env, userId, sess);
+  const label = sess.data.pendingLabel ? ` کیفیت <code>${escapeHtml(sess.data.pendingLabel)}</code>` : '';
+  return ask(env, sess, `⬇️ لینک فایل تلگرام${label} رو بفرست.`, skipKeyboard('skip_dl_file'));
+}
+async function goDlDirect(env, userId, sess) {
+  sess.step = 'dl_direct';
+  await saveSession(env, userId, sess);
+  const label = sess.data.pendingLabel ? ` کیفیت <code>${escapeHtml(sess.data.pendingLabel)}</code>` : '';
+  return ask(env, sess, `🔗 لینک دانلود مستقیم${label} رو بفرست.`, skipKeyboard('skip_dl_direct'));
+}
+async function goNote(env, userId, sess) {
+  sess.step = 'note';
+  await saveSession(env, userId, sess);
+  return ask(env, sess, '📌 <b>مرحله آخر:</b> اگه فیلم نکته‌ای داره پی‌نوشتش رو بفرست؛ وگرنه «رد کن» رو بزن.',
+    skipKeyboard('skip_note'));
+}
+
+// After both links of one quality are in (or skipped).
+async function finishQuality(env, userId, sess) {
+  const d = sess.data;
+  d.downloads.push({
+    label: d.pendingLabel || '',
+    fileUrl: d.pendingFile || '',
+    directUrl: d.pendingDirect || '',
+  });
+  delete d.pendingLabel; delete d.pendingFile; delete d.pendingDirect;
+  if (d.qualityMode !== 'multi') return goNote(env, userId, sess);
+  sess.step = 'dl_more';
+  await saveSession(env, userId, sess);
+  const list = d.downloads.map((q) =>
+    `• <code>${escapeHtml(q.label)}</code>${q.fileUrl ? ' ⬇️' : ''}${q.directUrl ? ' 🔗' : ''}`).join('\n');
+  return ask(env, sess, `✅ کیفیت ثبت شد.\nکیفیت‌های ثبت‌شده:\n${list}\n\nکیفیت دیگه‌ای هم هست؟`, {
+    inline_keyboard: [
+      [btn('➕ کیفیت بعدی', 'dl_more', 'primary'), btn('✅ تمام شد', 'dl_done', 'success')],
+      cancelRow(),
+    ],
+  });
+}
+
 async function handleCallback(env, origin, cq) {
   const userId = cq.from.id;
   const chatId = cq.message?.chat?.id;
@@ -232,14 +409,19 @@ async function handleCallback(env, origin, cq) {
   if (data === 'help') return send(env, chatId, HELP, panelKeyboard());
 
   if (data === 'new' || data === 'restart') {
-    const sess = { step: 'cover', chatId, data: { blur: false, downloads: [] } };
+    const sess = { step: 'cover', chatId, data: freshData() };
     await saveSession(env, userId, sess);
-    return ask(env, sess, '🖼 <b>مرحله ۱:</b> عکس کاور فیلم رو بفرست.');
+    return ask(env, sess, '🖼 <b>مرحله ۱:</b> عکس کاور فیلم رو بفرست.\nاگه کاور نمی‌خوای «رد کن» رو بزن تا پست متنی بشه.',
+      skipKeyboard('skip_cover'));
   }
 
   const sess = await loadSession(env, userId);
   if (!sess) return showPanel(env, chatId);
   sess.chatId = chatId;
+  const d = sess.data;
+  const editKb = (kb) => tg(env, 'editMessageReplyMarkup', {
+    chat_id: chatId, message_id: cq.message.message_id, reply_markup: kb,
+  }).catch(() => {});
 
   switch (data) {
     case 'cancel':
@@ -247,70 +429,131 @@ async function handleCallback(env, origin, cq) {
       await send(env, chatId, '❌ ساخت پست لغو شد.');
       return showPanel(env, chatId);
 
-    case 'blur_toggle': {
-      sess.data.blur = !sess.data.blur;
+    case 'skip_cover':
+      d.coverFileId = '';
+      return goNewRelease(env, userId, sess);
+
+    case 'spoiler_toggle':
+      d.spoiler = !d.spoiler;
       await saveSession(env, userId, sess);
-      await tg(env, 'editMessageReplyMarkup', {
-        chat_id: chatId, message_id: cq.message.message_id,
-        reply_markup: coverOptionsKeyboard(sess.data.blur),
-      }).catch(() => {});
-      return;
-    }
+      return editKb(coverOptionsKeyboard(d.spoiler));
 
     case 'cover_done':
-      sess.step = 'studio';
+      sess.step = 'wm_pos';
       await saveSession(env, userId, sess);
-      return ask(env, sess, '🏢 <b>مرحله ۲:</b> اسم شرکت سازنده رو بفرست.\nمثلاً: <code>Brazzers</code>');
+      return ask(env, sess,
+        '😈 جای واترمارک کوچیک جانفدا روی کاور کجا باشه؟\nپیش‌فرض بالا چپه ↖️؛ اگه همون خوبه «ادامه» یا «رد کن» رو بزن.',
+        watermarkKeyboard(d.wmPos));
+
+    case 'wm_tl': case 'wm_tr': case 'wm_bl': case 'wm_br':
+      d.wmPos = data.slice(3);
+      await saveSession(env, userId, sess);
+      return editKb(watermarkKeyboard(d.wmPos));
+
+    case 'wm_done':
+    case 'skip_wm':
+      return goNewRelease(env, userId, sess);
+
+    case 'new_toggle':
+      d.newRelease = !d.newRelease;
+      await saveSession(env, userId, sess);
+      return editKb(newReleaseKeyboard(d.newRelease));
+
+    case 'new_done':
+      return goStudio(env, userId, sess);
+
+    case 'skip_studio':
+      d.studio = '';
+      return goSeries(env, userId, sess);
 
     case 'skip_series':
-      sess.data.series = '';
-      sess.step = 'title';
-      await saveSession(env, userId, sess);
-      return ask(env, sess, '🎬 <b>مرحله ۴:</b> عنوان فیلم رو بفرست.');
+      d.series = '';
+      return goTitle(env, userId, sess);
+
+    case 'skip_title':
+      d.title = '';
+      return goDate(env, userId, sess);
+
+    case 'skip_date':
+      d.date = '';
+      return goStars(env, userId, sess);
+
+    case 'skip_stars':
+      d.stars = [];
+      return goQuality(env, userId, sess);
+
+    case 'skip_quality':
+      d.qualityMode = '';
+      d.downloads = [];
+      return goShot(env, userId, sess);
 
     case 'quality_single':
     case 'quality_multi': {
-      sess.data.qualityMode = data === 'quality_multi' ? 'multi' : 'single';
-      sess.step = 'shot_link';
+      d.qualityMode = data === 'quality_multi' ? 'multi' : 'single';
       await saveSession(env, userId, sess);
-      const label = sess.data.qualityMode === 'multi' ? 'چندکیفیت 🎞🎞' : 'تک‌کیفیت 🎞';
-      return ask(env, sess, `✅ ${label} انتخاب شد.\n\n🖼 لینک اسکرین‌شات رو بفرست.`);
+      const label = d.qualityMode === 'multi' ? 'چندکیفیت 🎞🎞' : 'تک‌کیفیت 🎞';
+      await send(env, chatId, `✅ ${label} انتخاب شد.`);
+      return goShot(env, userId, sess);
     }
 
+    case 'skip_shot':
+      d.screenshots = '';
+      return goTeaser(env, userId, sess);
+
+    case 'skip_teaser':
+      d.teaser = '';
+      return afterTeaser(env, userId, sess);
+
+    case 'skip_dl_label':
+      // No (more) qualities.
+      return goNote(env, userId, sess);
+
+    case 'skip_dl_file':
+      d.pendingFile = '';
+      return goDlDirect(env, userId, sess);
+
+    case 'skip_dl_direct':
+      d.pendingDirect = '';
+      return finishQuality(env, userId, sess);
+
     case 'dl_more':
-      sess.step = 'dl_label';
-      await saveSession(env, userId, sess);
-      return ask(env, sess, '🎞 برچسب کیفیت بعدی رو بفرست.\nمثلاً: <code>720p</code>');
+      return goDlLabel(env, userId, sess, false);
 
     case 'dl_done':
-      if (!sess.data.downloads.length) {
-        return ask(env, sess, '⚠️ هنوز هیچ لینک دانلودی ثبت نشده؛ اول برچسب کیفیت رو بفرست.');
+      if (!d.downloads.length) {
+        return ask(env, sess, '⚠️ هنوز هیچ کیفیتی ثبت نشده؛ اول برچسب کیفیت رو بفرست.', skipKeyboard('skip_dl_label'));
       }
-      sess.step = 'note';
-      await saveSession(env, userId, sess);
-      return ask(env, sess, '📌 <b>مرحله آخر:</b> اگه فیلم نکته‌ای داره پی‌نوشتش رو بفرست تا خط اول کپشن بیاد؛ وگرنه «رد کن» رو بزن.',
-        skipKeyboard('skip_note'));
+      return goNote(env, userId, sess);
 
     case 'skip_note':
-      sess.data.note = '';
+      d.note = '';
       return startProcessing(env, origin, userId, sess);
 
     case 'retry_preview':
       return startProcessing(env, origin, userId, sess);
 
     case 'publish': {
-      if (!sess.previewFileId || !sess.caption) {
+      if (!sess.caption || (d.coverFileId && !sess.previewFileId)) {
         return send(env, chatId, '⚠️ پیش‌نمایش آماده نیست؛ اول ساخت پست رو کامل کن.',
           { inline_keyboard: [[btn('🔁 تلاش دوباره', 'retry_preview', 'primary')], cancelRow()] });
       }
       try {
-        const msg = await tg(env, 'sendPhoto', {
-          chat_id: env.CHANNEL_ID,
-          photo: sess.previewFileId,
-          caption: sess.caption,
-          parse_mode: 'HTML',
-          reply_markup: channelButtons(sess.data),
-        });
+        const buttons = channelButtons(d);
+        const msg = sess.previewFileId
+          ? await tg(env, 'sendPhoto', {
+              chat_id: env.CHANNEL_ID,
+              photo: sess.previewFileId,
+              caption: sess.caption,
+              parse_mode: 'HTML',
+              ...(d.spoiler ? { has_spoiler: true } : {}),
+              reply_markup: buttons,
+            })
+          : await tg(env, 'sendMessage', {
+              chat_id: env.CHANNEL_ID,
+              text: sess.caption,
+              parse_mode: 'HTML',
+              reply_markup: buttons,
+            });
         await clearSession(env, userId);
         const link = String(env.CHANNEL_ID).startsWith('@')
           ? `\n🔗 https://t.me/${String(env.CHANNEL_ID).slice(1)}/${msg.message_id}` : '';
@@ -327,6 +570,14 @@ async function handleCallback(env, origin, cq) {
     default:
       return showPanel(env, chatId);
   }
+}
+
+async function afterTeaser(env, userId, sess) {
+  const d = sess.data;
+  if (!d.qualityMode) return goNote(env, userId, sess); // downloads skipped
+  if (d.qualityMode === 'multi') return goDlLabel(env, userId, sess, true);
+  d.pendingLabel = '';
+  return goDlFile(env, userId, sess);
 }
 
 async function handleMessage(env, origin, msg) {
@@ -350,122 +601,91 @@ async function handleMessage(env, origin, msg) {
   sess.chatId = chatId;
   const d = sess.data;
 
-  const needText = async (hint) => ask(env, sess, hint);
-  const badUrl = async () => ask(env, sess, '⚠️ لینک معتبر نیست؛ یه لینک کامل با <code>https://</code> بفرست.');
+  const badUrl = (skipCb) => ask(env, sess,
+    '⚠️ لینک معتبر نیست؛ یه لینک کامل با <code>https://</code> بفرست یا «رد کن» رو بزن.', skipKeyboard(skipCb));
 
   switch (sess.step) {
     case 'cover': {
       const photo = msg.photo?.[msg.photo.length - 1];
       const doc = msg.document?.mime_type?.startsWith('image/') ? msg.document : null;
       const fileId = photo?.file_id || doc?.file_id;
-      if (!fileId) return ask(env, sess, '🖼 لطفاً عکس کاور رو به‌صورت عکس بفرست.');
+      if (!fileId) return ask(env, sess, '🖼 لطفاً عکس کاور رو به‌صورت عکس بفرست یا «رد کن» رو بزن.', skipKeyboard('skip_cover'));
       d.coverFileId = fileId;
       sess.step = 'cover_opts';
       await saveSession(env, userId, sess);
       return ask(env, sess,
-        '✅ کاور رسید.\n\n💧 اگه می‌خوای کاور بلور بشه، بلور رو روشن کن (پیش‌فرض خاموشه)؛ واترمارک جانفدا در هر حالت خودکار روی کاور می‌چسبه 😈',
-        coverOptionsKeyboard(d.blur));
+        '✅ کاور رسید.\n\n🙈 اگه می‌خوای کاور سانسور بشه (اسپویلر تلگرام؛ با یه کلیک باز می‌شه) روشنش کن، پیش‌فرض خاموشه.\nواترمارک کوچیک جانفدا در هر حالت خودکار روی کاور می‌چسبه 😈',
+        coverOptionsKeyboard(d.spoiler));
     }
 
     case 'cover_opts':
-      return ask(env, sess, '👆 از دکمه‌های بالا ادامه بده.', coverOptionsKeyboard(d.blur));
+      return ask(env, sess, '👆 از دکمه‌های بالا ادامه بده.', coverOptionsKeyboard(d.spoiler));
+
+    case 'wm_pos':
+      return ask(env, sess, '👆 جای واترمارک رو با دکمه انتخاب کن و «ادامه» رو بزن.', watermarkKeyboard(d.wmPos));
+
+    case 'new_release':
+      return ask(env, sess, '👆 «فیلم جدید» رو با دکمه روشن/خاموش کن و «ادامه» رو بزن.', newReleaseKeyboard(d.newRelease));
 
     case 'studio':
-      if (!text) return needText('🏢 اسم شرکت سازنده رو بفرست.');
+      if (!text) return ask(env, sess, '🏢 اسم شرکت سازنده رو بفرست یا «رد کن» رو بزن.', skipKeyboard('skip_studio'));
       d.studio = text;
-      sess.step = 'series';
-      await saveSession(env, userId, sess);
-      return ask(env, sess, '📂 <b>مرحله ۳:</b> اگه فیلم زیرمجموعه‌ای داره اسمش رو بفرست.\nمثلاً: <code>ZZSeries</code>\nاگه نداره «رد کن» رو بزن.',
-        skipKeyboard('skip_series'));
+      return goSeries(env, userId, sess);
 
     case 'series':
-      if (!text) return needText('📂 اسم زیرمجموعه رو بفرست یا «رد کن» رو بزن.');
+      if (!text) return ask(env, sess, '📂 اسم زیرمجموعه رو بفرست یا «رد کن» رو بزن.', skipKeyboard('skip_series'));
       d.series = text;
-      sess.step = 'title';
-      await saveSession(env, userId, sess);
-      return ask(env, sess, '🎬 <b>مرحله ۴:</b> عنوان فیلم رو بفرست.');
+      return goTitle(env, userId, sess);
 
     case 'title':
-      if (!text) return needText('🎬 عنوان فیلم رو بفرست.');
+      if (!text) return ask(env, sess, '🎬 عنوان فیلم رو بفرست یا «رد کن» رو بزن.', skipKeyboard('skip_title'));
       d.title = text;
-      sess.step = 'date';
-      await saveSession(env, userId, sess);
-      return ask(env, sess, '📅 <b>مرحله ۵:</b> تاریخ فیلم رو بفرست.\nهر کدوم از این قالب‌ها قبوله:\n<code>26 12 18</code> یا <code>2026-12-18</code> یا <code>18/12/2026</code>');
+      return goDate(env, userId, sess);
 
     case 'date': {
       const parsed = parseDate(text);
-      if (!parsed) return ask(env, sess, '⚠️ تاریخ رو نفهمیدم؛ مثلاً این‌طوری بفرست: <code>26 12 18</code>');
+      if (!parsed) return ask(env, sess, '⚠️ تاریخ رو نفهمیدم؛ مثلاً این‌طوری بفرست: <code>26 12 18</code> یا «رد کن» رو بزن.', skipKeyboard('skip_date'));
       d.date = parsed;
-      sess.step = 'stars';
-      await saveSession(env, userId, sess);
-      return ask(env, sess, `✅ تاریخ ثبت شد: <code>${parsed}</code>\n\n⭐ <b>مرحله ۶:</b> اسم بازیگر یا بازیگرها رو بفرست؛ اگه چندتان با کاما جدا کن.\nمثلاً: <code>Anissa Kate, Blake Blossom</code>`);
+      await send(env, chatId, `✅ تاریخ ثبت شد: <code>${slashDate(parsed)}</code>`);
+      return goStars(env, userId, sess);
     }
 
     case 'stars': {
       const stars = text.split(/[,،]/).map((s) => s.trim()).filter(Boolean);
-      if (!stars.length) return needText('⭐ اسم بازیگرها رو بفرست.');
+      if (!stars.length) return ask(env, sess, '⭐ اسم بازیگرها رو بفرست یا «رد کن» رو بزن.', skipKeyboard('skip_stars'));
       d.stars = stars;
-      sess.step = 'quality';
-      await saveSession(env, userId, sess);
-      return ask(env, sess, '🎞 <b>مرحله ۷:</b> فیلم تک‌کیفیته یا چندکیفیت؟', {
-        inline_keyboard: [
-          [btn('🎞 تک‌کیفیت', 'quality_single', 'primary'), btn('🎞🎞 چندکیفیت', 'quality_multi', 'success')],
-          cancelRow(),
-        ],
-      });
+      return goQuality(env, userId, sess);
     }
 
     case 'quality':
-      return ask(env, sess, '👆 تک‌کیفیت یا چندکیفیت رو با دکمه انتخاب کن.');
+      return goQuality(env, userId, sess);
 
     case 'shot_link':
-      if (!isHttpsUrl(text)) return badUrl();
+      if (!isHttpsUrl(text)) return badUrl('skip_shot');
       d.screenshots = text;
-      sess.step = 'teaser_link';
-      await saveSession(env, userId, sess);
-      return ask(env, sess, '✅ اسکرین‌شات ثبت شد.\n\n🎞 لینک تیزر رو بفرست.');
+      await send(env, chatId, '✅ اسکرین‌شات ثبت شد.');
+      return goTeaser(env, userId, sess);
 
     case 'teaser_link':
-      if (!isHttpsUrl(text)) return badUrl();
+      if (!isHttpsUrl(text)) return badUrl('skip_teaser');
       d.teaser = text;
-      if (d.qualityMode === 'multi') {
-        sess.step = 'dl_label';
-        await saveSession(env, userId, sess);
-        return ask(env, sess, '✅ تیزر ثبت شد.\n\n⬇️ برچسب کیفیت اول رو بفرست.\nمثلاً: <code>1080p</code>');
-      }
-      sess.step = 'dl_link';
-      await saveSession(env, userId, sess);
-      return ask(env, sess, '✅ تیزر ثبت شد.\n\n⬇️ لینک دانلود فیلم رو بفرست.');
-
-    case 'dl_link':
-      if (!isHttpsUrl(text)) return badUrl();
-      d.downloads = [{ label: '', url: text }];
-      sess.step = 'note';
-      await saveSession(env, userId, sess);
-      return ask(env, sess, '📌 <b>مرحله آخر:</b> اگه فیلم نکته‌ای داره پی‌نوشتش رو بفرست تا خط اول کپشن بیاد؛ وگرنه «رد کن» رو بزن.',
-        skipKeyboard('skip_note'));
+      await send(env, chatId, '✅ تیزر ثبت شد.');
+      return afterTeaser(env, userId, sess);
 
     case 'dl_label':
-      if (!text) return needText('🎞 برچسب کیفیت رو بفرست؛ مثلاً <code>1080p</code>');
+      if (!text) return ask(env, sess, '🎞 برچسب کیفیت رو بفرست؛ مثلاً <code>1080p</code> یا «رد کن» رو بزن.', skipKeyboard('skip_dl_label'));
       d.pendingLabel = text;
-      sess.step = 'dl_link_multi';
-      await saveSession(env, userId, sess);
-      return ask(env, sess, `⬇️ لینک دانلود کیفیت <code>${escapeHtml(text)}</code> رو بفرست.`);
+      return goDlFile(env, userId, sess);
 
-    case 'dl_link_multi': {
-      if (!isHttpsUrl(text)) return badUrl();
-      d.downloads.push({ label: d.pendingLabel, url: text });
-      delete d.pendingLabel;
-      sess.step = 'dl_more';
-      await saveSession(env, userId, sess);
-      const list = d.downloads.map((q) => `• <code>${escapeHtml(q.label)}</code>`).join('\n');
-      return ask(env, sess, `✅ کیفیت ثبت شد.\nکیفیت‌های ثبت‌شده:\n${list}\n\nکیفیت دیگه‌ای هم هست؟`, {
-        inline_keyboard: [
-          [btn('➕ کیفیت بعدی', 'dl_more', 'primary'), btn('✅ تمام شد', 'dl_done', 'success')],
-          cancelRow(),
-        ],
-      });
-    }
+    case 'dl_file':
+      if (!isHttpsUrl(text)) return badUrl('skip_dl_file');
+      d.pendingFile = text;
+      return goDlDirect(env, userId, sess);
+
+    case 'dl_direct':
+      if (!isHttpsUrl(text)) return badUrl('skip_dl_direct');
+      d.pendingDirect = text;
+      return finishQuality(env, userId, sess);
 
     case 'dl_more':
       return ask(env, sess, '👆 «کیفیت بعدی» یا «تمام شد» رو بزن.');
@@ -490,7 +710,7 @@ export const ALLOWED_UPDATES = ['message', 'callback_query', 'my_chat_member', '
 
 // Private channels have no @username, so CHANNEL_ID must be the numeric
 // -100... chat id. When the bot is added as admin to a channel (or sees a
-// channel post), DM both admins the channel title + numeric id (copyable)
+// channel post), DM the admins the channel title + numeric id (copyable)
 // so it can be put into CHANNEL_ID. Deduped per channel via KV so normal
 // channel posts don't spam the admins.
 export function channelIdMessage(chat) {
