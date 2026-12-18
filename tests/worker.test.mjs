@@ -768,7 +768,7 @@ test('cover: panel has blue /cover button, four sites listed', () => {
   const flat = panelKeyboard().inline_keyboard.flat();
   const coverBtn = flat.find((b) => b.callback_data === 'cover_maker');
   assert.ok(coverBtn && coverBtn.style === 'primary' && coverBtn.text.includes('/cover'));
-  assert.equal(COVER_SITES.length, 8); assert.ok(COVER_SITES.some((x) => x.includes('TinEye')));
+  assert.equal(COVER_SITES.length, 4); assert.ok(!COVER_SITES.some((x) => /Lens|Yandex|Bing|TinEye/.test(x)));
   const kb = coverPickKeyboard('abc123', 2).inline_keyboard.flat();
   assert.equal(kb[0].callback_data, 'cover_pick_abc123_2');
   assert.equal(kb[1].callback_data, 'cover_file_abc123_2');

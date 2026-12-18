@@ -180,7 +180,7 @@ export function previewKeyboard() {
 // Carter 2026-12-19: /cover -> send NaughtyBlog link -> bot searches FOUR
 // gallery sites for the film album and builds cover options (runner does
 // the fetching/composing; Worker dispatches + handles pick/watch).
-export const COVER_SITES = ['sweet-pornstars.com', '🔎 Google Lens', '🔎 Yandex Images', '🔎 Bing Visual', '🔎 TinEye', 'auntmia.com', 'babesandgirls.com', 'pornpics.com'];
+export const COVER_SITES = ['sweet-pornstars.com', 'auntmia.com', 'babesandgirls.com', 'pornpics.com'];
 const KNOWN_STUDIOS = [
   'fake-college', 'fake-taxi', 'fake-hostel', 'fake-driving-school', 'fake-agent',
   'only-tarts', 'onlytarts', 'brazzers', 'team-skeet', 'new-sensations',
@@ -370,7 +370,7 @@ async function startCoverMaker(env, origin, userId, chatId, url) {
       `❌ کاورساز شروع نشد.\n🔍 خطا: <code>${escapeHtml(res.error)}</code>`, panelKeyboard());
   }
   return send(env, chatId,
-    `🎨 <b>کاورساز</b> شروع شد\n🏢 استودیو (از لینک): <code>${escapeHtml(parsed.studio || 'نامشخص')}</code>\n🎬 <code>${escapeHtml(parsed.restText)}</code>\n\n🔎 دارم توی همه منابع دنبال آلبوم فیلم می‌گردم (۴ سایت گالری + جستجوی تصویری عکس ناتی‌بلاگ در گوگل لنز، یاندکس، بینگ و TinEye):\n${COVER_SITES.map((x) => '• ' + x).join('\n')}\n\nچند لحظه صبر کن؛ کاورها با گزارش هر سایت میان 👀`,
+    `🎨 <b>کاورساز</b> شروع شد\n🏢 استودیو (از لینک): <code>${escapeHtml(parsed.studio || 'نامشخص')}</code>\n🎬 <code>${escapeHtml(parsed.restText)}</code>\n\n🔎 دارم توی ۴ سایت گالری دنبال آلبوم فیلم می‌گردم:\n${COVER_SITES.map((x) => '• ' + x).join('\n')}\n\nچند لحظه صبر کن؛ کاورها با گزارش هر سایت میان 👀`,
     cancelKeyboard());
 }
 
@@ -445,7 +445,7 @@ const HELP =
   '⏭ هر مرحله دکمه «رد کن» داره؛ کاور رو رد کنی پست متنی می‌شه.\n' +
   '👀 آخرش پیش‌نمایش پست رو می‌بینی و با دکمه 📢 انتشار، مستقیم توی کانال منتشر می‌شه.\n' +
   '❌ هر لحظه با دکمه لغو می‌تونی ساخت پست رو متوقف کنی.\n\n' +
-  '🎨 «کاورساز» (/cover): لینک ناتی‌بلاگ فیلم رو بفرست؛ ربات توی ۴ سایت گالری و هر ۴ موتور جستجوی تصویری (لنز، یاندکس، بینگ، TinEye) دنبال آلبومش می‌گرده و کاور آماده می‌سازه.\n' +
+  '🎨 «کاورساز» (/cover): لینک ناتی‌بلاگ فیلم رو بفرست؛ ربات توی ۴ سایت گالری دنبال آلبومش می‌گرده و کاور آماده می‌سازه.\n' +
   '💾 «بکاپ گرفتن»: فایل بکاپ همه پست‌های ذخیره‌شده کانال اصلی رو همون لحظه برات می‌فرسته.\n' +
   '♻️ «بازیابی کانال»: اگه کانال اصلی مسدود شد، همه پست‌ها به همون ترتیب میرن توی کانال جدید.';
 
@@ -1505,7 +1505,7 @@ async function handleCallback(env, origin, cq, ctx) {
     const sess = { step: 'cover_link', chatId, data: freshData() };
     await saveSession(env, userId, sess);
     return ask(env, sess,
-      '🎨 <b>کاورساز</b>\nلینک پست فیلم رو از ناتی‌بلاگ بفرست:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>\n\nربات توی ۴ سایت گالری (sweet-pornstars، auntmia، babesandgirls، pornpics) و عکس ناتی‌بلاگ رو توی هر ۴ موتور جستجوی تصویری (گوگل لنز، یاندکس، بینگ، TinEye) دنبال آلبوم فیلم می‌گرده و کاور آماده می‌سازه.',
+      '🎨 <b>کاورساز</b>\nلینک پست فیلم رو از ناتی‌بلاگ بفرست:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>\n\nربات توی ۴ سایت گالری (sweet-pornstars، auntmia، babesandgirls، pornpics) دنبال آلبوم فیلم می‌گرده و کاور آماده می‌سازه.',
       cancelKeyboard());
   }
 

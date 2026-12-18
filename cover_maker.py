@@ -26,7 +26,7 @@ from html import unescape
 from urllib.parse import quote_plus, urljoin
 
 import requests
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from process_cover import load_watermark, save_jpeg, tg_api
 
@@ -40,10 +40,9 @@ HEADERS = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9",
 TIMEOUT = 25
 COVER_W, COVER_H = 1280, 720
 MAX_OPTIONS = 4
-# Order (Carter 2026-12-19): sweet direct first, then EVERY reverse image
-# engine, then the other galleries.
-SITES = ["sweet-pornstars.com", "Google Lens", "Yandex Images",
-         "Bing Visual", "TinEye", "auntmia.com",
+# Carter 2026-12-19 FINAL: reverse image engines removed entirely
+# (useless + slow). Only the 4 gallery sites, sweet first.
+SITES = ["sweet-pornstars.com", "auntmia.com",
          "babesandgirls.com", "pornpics.com"]
 GALLERY_HOSTS = ("sweet-pornstars.com", "auntmia.com",
                  "babesandgirls.com", "pornpics.com")
@@ -943,105 +942,11 @@ def fetch_naughtyblog(url, slug="", session=None):
 
 
 
-REVERSE_ENGINES = [
-    ("Google Lens", "lens",
-     "https://lens.google.com/uploadbyurl?url={q}", "https://www.google.com/"),
-    ("Yandex Images", "yandex",
-     "https://yandex.com/images/search?rpt=imageview&url={q}",
-     "https://yandex.com/images/"),
-    ("Bing Visual", "bing",
-     "https://www.bing.com/images/search?q=imgurl:{q}&view=detailv2&iss=sbi",
-     "https://www.bing.com/images/"),
-    ("TinEye", "tineye",
-     "https://tineye.com/search?url={q}", "https://tineye.com/"),
-]
-_ENGINE_HOSTS = ("google.", "lens.google.", "yandex.", "ya.ru", "bing.com",
-                 "microsoft.com", "tineye.com", "gstatic.com", "ytimg.com")
-_CAPTCHA = ("captcha", "unusual traffic", "/sorry/", "detected unusual",
-            "are you a robot", "showcaptcha", "verify you are human",
-            "cf-challenge", "just a moment", "attention required",
-            "enable javascript and cookies")
-
-
-def _result_links(html, film):
-    """Result links from a reverse-engine page: unwrap redirect params,
-    keep the 4 gallery hosts + any album-like page (URL carries model
-    slug or studio+title words). Engine/self links dropped."""
-    from urllib.parse import parse_qs, unquote, urlparse
-    needles = [slugify(x) for x in film["stars"]] + [_flat(film["studio"])]
-    title_words = [w for w in slugify(film["title"]).split("-") if len(w) > 3]
-    links = []
-    raw = re.findall(r'href=["\']([^"\']+)["\']', html, re.I)
-    raw += re.findall(r'"(?:url|link|href|source_url|page_url)"\s*:\s*"(https?://[^"]+)"', html)
-    for u in raw:
-        u = unescape(u).replace("\\/", "/")
-        qs = parse_qs(urlparse(u).query)
-        for k in ("q", "url", "u", "imgurl", "rurl", "target"):
-            v = qs.get(k, [""])[0]
-            if v.startswith("http"):
-                u = unquote(v); break
-        host = urlparse(u).netloc.lower()
-        if not host or any(h in host for h in _ENGINE_HOSTS):
-            continue
-        flat = _flat(u)
-        gallery = any(host == h or host.endswith("." + h) for h in GALLERY_HOSTS)
-        album_like = (any(n and _flat(n) in flat for n in needles)
-                      or sum(1 for w in title_words if w in flat) >= 2)
-        if (gallery or album_like) and not is_listing_url(u) \
-                and not is_junk_link(u) and u not in links:
-            links.append(u)
-    # gallery hosts first
-    links.sort(key=lambda u: 0 if any(
-        urlparse(u).netloc.lower() == h or urlparse(u).netloc.lower().endswith("." + h)
-        for h in GALLERY_HOSTS) else 1)
-    return links
-
-
-def search_reverse(name, tag, url_tpl, referer, film, image_url, session=None,
-                   image_note=""):
-    """Reverse-search the NaughtyBlog photo on one engine. Honest
-    found/blocked(captcha)/notfound/error reporting - engines often
-    block datacenter IPs and we say so instead of faking."""
-    from urllib.parse import quote
-    if not image_url:
-        return ("notfound", "", [],
-                "عکس ناتی‌بلاگ پیدا نشد" + (f" ({image_note})" if image_note else ""))
-    detail = [f"عکس منبع: {_short(image_url)}"]
-    url = url_tpl.format(q=quote(image_url, safe=""))
-    r = fetch2(url, session, referer=referer)
-    low = r["text"].lower()
-    if r["status"] != 200:
-        detail.append(f"{tag} → {r['status'] or r['err']}")
-        st = "blocked" if r["status"] in (401, 403, 429, 503) else "error"
-        return (st, "", [], f"HTTP {r['status']}\n" + "\n".join(detail))
-    if any(k in low for k in _CAPTCHA):
-        detail.append(f"{tag} → 200 ولی کپچا/مسدود ({_page_note(r)})")
-        return ("blocked", "", [], "کپچا/مسدود\n" + "\n".join(detail))
-    links = _result_links(r["text"], film)
-    detail.append(f"{tag} → 200 ({_page_note(r)})، {len(links)} لینک گالری/آلبوم‌مانند")
-    for link in links[:5]:
-        st, imgs, d = try_album(link, session, film)
-        from urllib.parse import urlparse
-        detail.append("آلبوم " + urlparse(link).netloc + d)
-        if st == 200 and len(imgs) >= 2:
-            return ("found", link, imgs, f"{len(imgs)} عکس\n" + "\n".join(detail))
-    return ("notfound", "", [],
-            "نتیجه‌ای به آلبوم این فیلم نرسید\n" + "\n".join(detail))
-
-
-def search_lens(film, image_url, session=None):
-    name, tag, tpl, ref = REVERSE_ENGINES[0]
-    return search_reverse(name, tag, tpl, ref, film, image_url, session)
-
-
-def search_all(film, session=None, image_url="", image_note=""):
+def search_all(film, session=None):
     q_model = quote_plus(film["stars"][0]) if film["stars"] else quote_plus(film["title"])
     q_full = quote_plus((film["studio"] + " " + " ".join(film["stars"]) + " " + film["title"]).strip())
     results = {}
     results["sweet-pornstars.com"] = search_sweet(film, session)
-    for name, tag, tpl, ref in REVERSE_ENGINES:
-        results[name] = search_reverse(name, tag, tpl, ref, film, image_url,
-                                       session, image_note=image_note)
     # auntmia: search answered via worker but its only 'related' link
     # was /u/auth.php junk (now rejected); model pages are the other
     # entry point — gallery links parsed from both.
@@ -1145,30 +1050,40 @@ def _trim_black_borders(img, thresh=18):
 
 
 def compose_cover(img, studio, title, watermark=None):
-    """1280x720 fill-crop (top-biased so faces stay), bottom bar, watermark.
-    Photo fills the WHOLE frame — no black half, any aspect ratio."""
+    """Photo fills ENTIRE 1280x720 (fill-crop, top-biased for faces).
+    Slim semi-transparent title overlay at very bottom (84px max) —
+    NO black area (Carter final fix 2026-12-19)."""
     img = img.convert("RGB")
     try:
         img = _trim_black_borders(img)
     except Exception:
         pass
+    src_w = img.width
     scale = max(COVER_W / img.width, COVER_H / img.height)
     img = img.resize((max(COVER_W, round(img.width * scale)),
                       max(COVER_H, round(img.height * scale))), Image.LANCZOS)
+    if src_w < COVER_W:  # thumb-only source: sharpen the upscale
+        img = img.filter(ImageFilter.UnsharpMask(radius=2, percent=85, threshold=2))
     x = (img.width - COVER_W) // 2
     y = int((img.height - COVER_H) * 0.12)
     canvas = img.crop((x, y, x + COVER_W, y + COVER_H)).convert("RGBA")
     assert canvas.size == (COVER_W, COVER_H)
+    bar = 84
+    # gradient semi-transparent strip composited over photo (shows through)
+    overlay = Image.new("RGBA", (COVER_W, bar), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    for i in range(bar):
+        od.line([(0, i), (COVER_W, i)], fill=(0, 0, 0, int(60 + 120 * (i / bar))))
+    canvas.alpha_composite(overlay, (0, COVER_H - bar))
     d = ImageDraw.Draw(canvas, "RGBA")
-    d.rectangle([0, COVER_H - 128, COVER_W, COVER_H], fill=(0, 0, 0, 195))
-    d.rectangle([0, COVER_H - 128, COVER_W, COVER_H - 122], fill=(255, 60, 80, 255))
+    d.rectangle([0, COVER_H - bar, COVER_W, COVER_H - bar + 4], fill=(255, 60, 80, 255))
     if studio:
-        d.text((32, COVER_H - 112), studio.upper()[:42], font=_font(36), fill=(255, 210, 60))
+        d.text((28, COVER_H - 76), studio.upper()[:42], font=_font(24), fill=(255, 210, 60))
     if title and title.strip().lower() != studio.strip().lower():
-        size = 44
-        while size > 24 and d.textlength(title, font=_font(size)) > COVER_W - 64:
-            size -= 4
-        d.text((32, COVER_H - 64), title, font=_font(size), fill=(255, 255, 255))
+        size = 36
+        while size > 20 and d.textlength(title, font=_font(size)) > COVER_W - 56:
+            size -= 3
+        d.text((28, COVER_H - 46), title, font=_font(size), fill=(255, 255, 255))
     if watermark is not None:
         wm_w = 190
         wm_h = int(watermark.height * wm_w / watermark.width)
@@ -1194,6 +1109,10 @@ def upgrade_image_urls(url):
     v2 = re.sub(r"(_thumb|-thumb|_thumbnail|-thumbnail|_small|-small|"
                 r"_preview|-preview|_t|_s)(?=\.[a-z]+$)", "", v, flags=re.I)
     variants.append(v2)
+    # WP/sweet CDN: -scaled, _300x169, -300w, -e1234567890 edit suffix
+    for pat in (r"-scaled(?=\.[a-z]+$)", r"_\d{2,4}x\d{2,4}(?=\.[a-z]+$)",
+                r"-\d{2,4}w(?=\.[a-z]+$)", r"-e\d{6,}(?=\.[a-z]+$)"):
+        variants.append(re.sub(pat, "", v, flags=re.I))
     for base in list(variants):
         variants.append(re.sub(r"/(thumbs?|thumbnails|small|preview)/", "/", base, flags=re.I))
         variants.append(re.sub(r"/\d{2,4}x\d{2,4}/", "/", base))
@@ -1340,8 +1259,7 @@ def run_cover_maker(payload):
                                 "studio": studio, "title": title, "stars": stars})
 
         # 2) Search the four gallery sites.
-        image_note = "; ".join(nb_lines) if not image_url else ""
-        results = search_all(film, session, image_url, image_note=image_note)
+        results = search_all(film, session)
         diag = diag_text(results, nb_lines)
         print(diag)
         source, picks = pick_photos(results)
@@ -1391,6 +1309,10 @@ def run_cover_maker(payload):
         chosen = sorted(downloaded[:MAX_OPTIONS],
                         key=lambda d: order.get(d[1], 99))
         picks = [u for _im, u in chosen]
+        dims = "، ".join(f"{im.width}x{im.height}" for im, _u in chosen)
+        diag += f"\n📐 ابعاد عکس‌های انتخابی: {dims}"
+        if chosen and max(im.width for im, _u in chosen) < 800:
+            diag += "\n⚠️ نسخه بزرگ عکس پیدا نشد؛ بندانگشتی با شارپن بزرگ شده"
         sent = 0
         for i, (src_img, img_url) in enumerate(chosen):
             try:

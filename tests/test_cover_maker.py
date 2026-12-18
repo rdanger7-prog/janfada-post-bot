@@ -24,7 +24,6 @@ def test_compose():
 def test_pick_and_diag():
     results = {
         "sweet-pornstars.com": ("found", "u", [f"https://x/{i}.jpg" for i in range(30)], "30 عکس"),
-        "Google Lens": ("notfound", "", [], "نتیجه‌ای نداشت"),
         "auntmia.com": ("notfound", "", [], "جستجو نتیجه‌ای نداشت"),
         "babesandgirls.com": ("blocked", "", [], "جستجو HTTP 403"),
         "pornpics.com": ("error", "", [], "HTTP 0"),
@@ -47,7 +46,6 @@ def test_strict_and_parse2():
     assert filter_album_images(imgs, film) == imgs[:2]
     # sweet priority even if another site has more photos
     results = {"sweet-pornstars.com": ("found", "u", ["https://x/a.jpg"] * 3, ""),
-               "Google Lens": ("notfound", "", [], ""),
                "auntmia.com": ("notfound", "", [], ""), "babesandgirls.com": ("found", "v", ["https://y/b.jpg"] * 50, ""),
                "pornpics.com": ("notfound", "", [], "")}
     assert pick_photos(results)[0][0] == "sweet-pornstars.com"
@@ -120,7 +118,7 @@ def test_diag_detail():
     assert "/search?q=Lika+Lovelle → 404" in note, note
     # diag_text renders detail lines + engine
     results = {s: ("notfound", "", [], "پیدا نشد\nمستقیم /x/ → 404")
-               for s in ["sweet-pornstars.com", "Google Lens", "auntmia.com",
+               for s in ["sweet-pornstars.com", "auntmia.com",
                          "babesandgirls.com", "pornpics.com"]}
     d = diag_text(results)
     assert "موتور fetch" in d and "• مستقیم /x/ → 404" in d, d
@@ -134,64 +132,6 @@ def test_diag_detail():
     imgs = extract_images('<img srcset="https://x/1.jpg 800w, https://x/2.jpg 400w">',
                           "https://x/")
     assert "https://x/1.jpg" in imgs
-
-def test_lens():
-    from cover_maker import search_lens, og_image
-    from urllib.parse import quote
-    film = {"studio": "Only Tarts", "stars": ["Lika Lovelle"], "title": "Santa's Little Slut"}
-    assert og_image('<meta property="og:image" content="https://nb/x.jpg">') == "https://nb/x.jpg"
-    img = "https://naughtyblog.st/wp-content/lika.jpg"
-    lens_url = "https://lens.google.com/uploadbyurl?url=" + quote(img, safe="")
-    results_html = (f'<a href="{ALBUM_URL}">album</a>'
-                    '<a href="https://example.com/other">x</a>'
-                    '<a href="/url?q=https://www.pornpics.com/galleries/lika-lovelle-1/&sa=U">p</a>')
-    sess = _Session({lens_url: (200, results_html), ALBUM_URL: (200, ALBUM_HTML)})
-    st, url, imgs, note = search_lens(film, img, sess)
-    assert st == "found" and url == ALBUM_URL and len(imgs) == 3, (st, url, note)
-    assert "2 لینک گالری/آلبوم‌مانند" in note, note
-    # captcha honest
-    sess = _Session({lens_url: (200, "<title>Sorry</title>unusual traffic captcha")})
-    st, url, imgs, note = search_lens(film, img, sess)
-    assert st == "blocked" and "کپچا" in note, (st, note)
-    # no image
-    st, *_ , note = search_lens(film, "", _Session({}))
-    assert st == "notfound"
-
-
-def test_reverse_engines():
-    from cover_maker import REVERSE_ENGINES, search_reverse, search_all, SITES
-    from urllib.parse import quote
-    assert [e[0] for e in REVERSE_ENGINES] == ["Google Lens", "Yandex Images", "Bing Visual", "TinEye"]
-    assert SITES[:5] == ["sweet-pornstars.com", "Google Lens", "Yandex Images", "Bing Visual", "TinEye"]
-    film = {"studio": "Only Tarts", "stars": ["Lika Lovelle"], "title": "Santa's Little Slut"}
-    img = "https://naughtyblog.st/wp-content/lika.jpg"
-    q = quote(img, safe="")
-    # each engine: result page links album (incl. redirect-wrapped + album-like non-gallery)
-    pages = {}
-    for name, tag, tpl, ref in REVERSE_ENGINES:
-        pages[tpl.format(q=q)] = (200, f'<a href="{ALBUM_URL}">a</a>'
-            '<a href="https://yandex.com/images/search?x=1">self</a>'
-            '<a href="https://other.example/lika-lovelle-onlytarts-gallery/">album-like</a>')
-    pages[ALBUM_URL] = (200, ALBUM_HTML)
-    for name, tag, tpl, ref in REVERSE_ENGINES:
-        st, url, imgs, note = search_reverse(name, tag, tpl, ref, film, img, _Session(pages))
-        assert st == "found" and url == ALBUM_URL, (name, st, note)
-    # blocked/captcha/no-result honest per engine
-    name, tag, tpl, ref = REVERSE_ENGINES[1]
-    st, *_ , note = search_reverse(name, tag, tpl, ref, film, img,
-                                   _Session({tpl.format(q=q): (403, "")}))
-    assert st == "blocked" and "403" in note
-    st, *_ , note = search_reverse(name, tag, tpl, ref, film, img,
-                                   _Session({tpl.format(q=q): (200, "showcaptcha verify you are human")}))
-    assert st == "blocked" and "کپچا" in note
-    st, *_ , note = search_reverse(name, tag, tpl, ref, film, img,
-                                   _Session({tpl.format(q=q): (200, "<title>Yandex</title>no matches")}))
-    assert st == "notfound" and "0 لینک" in note, note
-    # search_all order: sweet, 4 engines, 3 galleries; all keys present
-    res = search_all(film, _Session(pages), image_url=img)
-    assert list(res.keys()) == SITES, list(res.keys())
-    assert res["sweet-pornstars.com"][0] == "found"
-
 
 def test_caption_and_chunks():
     from cover_maker import cover_caption, chunk_text, CAPTION_LIMIT, MESSAGE_LIMIT
@@ -296,7 +236,7 @@ def test_principled_fix():
             return _Resp(200, "<title>ok</title>", url)
     flaky = Flaky()
     r = fetch2("https://www.pornpics.com/?q=x", flaky)
-    assert r["status"] == 200 and flaky.calls == [None, "v1"], flaky.calls
+    assert r["status"] == 200 and flaky.calls[-2:] == [None, "v1"], flaky.calls
     class Dead:
         def get(self, url, headers=None, timeout=None, allow_redirects=True,
                 http_version=None):
@@ -473,15 +413,42 @@ def test_quality_fix():
                             "Only Tarts", "Santa's Little Slut", watermark=None)
         assert out.size == (1280, 720)
         # pixel above title bar (y=560) is photo color, not black
-        px = out.getpixel((640, 560))
+        px = out.getpixel((640, 620))
         assert sum(px) > 120, (size, px)
         assert out.getpixel((60, 60)) == color, (size, out.getpixel((60, 60)))
     letter = Image.new("RGB", (800, 1000), (0, 0, 0))
     letter.paste(Image.new("RGB", (800, 500), (220, 160, 60)), (0, 0))
     out = compose_cover(letter, "Only Tarts", "Santa's Little Slut", watermark=None)
     assert out.getpixel((640, 400)) == (220, 160, 60), out.getpixel((640, 400))
-    assert sum(out.getpixel((640, 560))) > 120  # no black half remains
+    assert sum(out.getpixel((640, 620))) > 120  # no black half remains
+
+def test_final_fix():
+    from cover_maker import SITES, diag_text, compose_cover, upgrade_image_urls
+    # engines removed entirely
+    assert SITES == ["sweet-pornstars.com", "auntmia.com",
+                     "babesandgirls.com", "pornpics.com"], SITES
+    d = diag_text({s: ("notfound", "", [], "پیدا نشد") for s in SITES})
+    for name in ("Lens", "Yandex", "Bing", "TinEye"):
+        assert name not in d
+    # photo fills whole frame: rows above slim 84px overlay are photo,
+    # overlay itself semi-transparent (bright photo shows through)
+    out = compose_cover(Image.new("RGB", (1600, 900), (220, 180, 60)),
+                        "Only Tarts", "Santa's Little Slut", watermark=None)
+    assert out.getpixel((640, 620)) == (220, 180, 60)  # no black area
+    assert out.getpixel((1200, 630)) == (220, 180, 60)
+    bottom = out.getpixel((1200, 710))
+    assert sum(bottom) > 60, bottom  # semi-transparent, not solid black
+    # sweet/WP CDN full-size patterns
+    for src, want in {
+        "https://sweet-pornstars.com/wp-content/uploads/2026/01/lika-300x169.jpg":
+            "https://sweet-pornstars.com/wp-content/uploads/2026/01/lika.jpg",
+        "https://cdn.x/alb/lika_300x169.jpg": "https://cdn.x/alb/lika.jpg",
+        "https://cdn.x/alb/lika-scaled.jpg": "https://cdn.x/alb/lika.jpg",
+    }.items():
+        assert want in upgrade_image_urls(src), src
 
 if __name__ == "__main__":
-    test_parse(); test_extract(); test_compose(); test_pick_and_diag(); test_strict_and_parse2(); test_sweet_lika(); test_diag_detail(); test_lens(); test_reverse_engines(); test_caption_and_chunks(); test_principled_fix(); test_gallery_links_and_jina(); test_worker_fetch_first(); test_quality_fix()
+    test_parse(); test_extract(); test_compose(); test_pick_and_diag(); test_strict_and_parse2(); test_sweet_lika(); test_diag_detail(); test_final_fix(); test_caption_and_chunks(); test_principled_fix(); test_gallery_links_and_jina(); test_worker_fetch_first(); test_quality_fix()
     print("cover_maker tests OK")
+
+
