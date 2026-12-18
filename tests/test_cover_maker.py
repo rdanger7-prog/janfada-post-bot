@@ -304,9 +304,94 @@ def test_principled_fix():
     r = fetch2("https://sweet-pornstars.com/x/", Dead())
     assert r["status"] == 0 and "curl: (92)" in r["err"], r
 
-if __name__ == "__main__":
-    test_parse(); test_extract(); test_compose(); test_pick_and_diag(); test_strict_and_parse2(); test_sweet_lika(); test_diag_detail(); test_lens(); test_reverse_engines(); test_caption_and_chunks(); test_principled_fix()
-    print("cover_maker tests OK")
+def test_gallery_links_and_jina():
+    from cover_maker import (gallery_links, is_junk_link, search_generic,
+                             search_sweet, extract_images, page_title)
+    film = {"studio": "Only Tarts", "stars": ["Lika Lovelle"],
+            "title": "Santa's Little Slut"}
+    # 1) auntmia live: only 'related' link was /u/auth.php junk
+    assert is_junk_link("https://www.auntmia.com/u/auth.php?do=google&r=%2Fsearch%2Flika-lovelle%2F")
+    assert is_junk_link("https://www.auntmia.com/login/")
+    aunt_search = (
+        "<title>Lika Lovelle Porn Pics</title>"
+        '<a href="/u/auth.php?do=google&r=%2Fsearch%2Flika-lovelle%2F">Login</a>'
+        '<a href="/search/lika-lovelle/">more</a>'
+        '<a href="/galleries/48291/"><img alt="Lika Lovelle Only Tarts Santas Little Slut"></a>'
+        '<a href="/galleries/11111/">Other Model Gallery</a>')
+    links = gallery_links(aunt_search, "https://www.auntmia.com/search/?q=Lika+Lovelle", film)
+    assert links == ["https://www.auntmia.com/galleries/48291/"], links
+    gal_html = ("<title>Lika Lovelle Only Tarts Santas Little Slut</title>"
+                '<img src="https://cdn.a/lika-lovelle-1.jpg">'
+                '<img src="https://cdn.a/lika-lovelle-2.jpg">')
+    sess = _Session({
+        "https://www.auntmia.com/search/?q=Lika+Lovelle": (200, aunt_search),
+        "https://www.auntmia.com/galleries/48291/": (200, gal_html)})
+    st, url, imgs, note = search_generic(
+        "auntmia.com", ["https://www.auntmia.com/search/?q=Lika+Lovelle"], film, sess)
+    assert st == "found" and len(imgs) == 2 and "auth.php" not in note, (st, note)
+    # auntmia model page entry point also yields galleries
+    sess = _Session({
+        "https://www.auntmia.com/models/lika-lovelle/": (200, aunt_search),
+        "https://www.auntmia.com/galleries/48291/": (200, gal_html)})
+    st, url, imgs, note = search_generic(
+        "auntmia.com", ["https://www.auntmia.com/models/lika-lovelle/"], film, sess)
+    assert st == "found", (st, note)
+    # 2) pornpics channel page: gallery href w/o model slug, anchor has it;
+    # other-model galleries on same channel are NOT followed
+    channel = ("<title>Only Tarts Porn Pics</title>"
+               '<a href="/galleries/santas-little-slut-99123/" title="Lika Lovelle - Santas Little Slut">x</a>'
+               '<a href="/galleries/hot-day-555/">Jane Doe - Hot Day</a>'
+               '<a href="/pornstars/lika-lovelle/">Lika Lovelle</a>')
+    links = gallery_links(channel, "https://www.pornpics.com/channels/only-tarts/", film)
+    assert links == ["https://www.pornpics.com/galleries/santas-little-slut-99123/"], links
+    sess = _Session({
+        "https://www.pornpics.com/channels/only-tarts/": (200, channel),
+        "https://www.pornpics.com/galleries/santas-little-slut-99123/": (200, gal_html)})
+    st, url, imgs, note = search_generic(
+        "pornpics.com", ["https://www.pornpics.com/channels/only-tarts/"], film, sess)
+    assert st == "found" and len(imgs) == 2, (st, note)
+    # 4) babesandgirls: href has no slug, anchor text carries model name
+    babes = ("<title>Lika lovelle pictures</title>"
+             '<a href="/set-77341/">Lika Lovelle in Santa\'s Little Slut</a>'
+             '<a href="/set-10000/">Someone Else</a>')
+    links = gallery_links(babes, "https://www.babesandgirls.com/search?q=Lika+Lovelle", film)
+    assert links == ["https://www.babesandgirls.com/set-77341/"], links
+    # blocked first URL no longer aborts the site
+    sess = _Session({
+        "https://www.babesandgirls.com/search?q=Lika+Lovelle": (403, ""),
+        "https://www.babesandgirls.com/?q=Lika+Lovelle": (200, babes),
+        "https://www.babesandgirls.com/set-77341/": (200, gal_html)})
+    st, url, imgs, note = search_generic(
+        "babesandgirls.com",
+        ["https://www.babesandgirls.com/search?q=Lika+Lovelle",
+         "https://www.babesandgirls.com/?q=Lika+Lovelle"], film, sess)
+    assert st == "found", (st, note)
+    # 3) sweet challenged on direct -> jina markdown album
+    challenge = "<title>Just a moment...</title>cf-challenge captcha"
+    jina_md = ("Title: Lika Lovelle OnlyTarts Santas Little Slut\n\n"
+               "![Image 1](https://cdn.sweet/lika-lovelle-1.jpg)\n"
+               "![Image 2](https://cdn.sweet/lika-lovelle-2.jpg)\n"
+               "![Image 3](https://cdn.sweet/lika-lovelle-3.jpg)\n")
+    assert page_title(jina_md).startswith("Lika Lovelle")
+    assert len(extract_images(jina_md, ALBUM_URL)) == 3
+    pages = {ALBUM_URL: (200, challenge),
+             "https://r.jina.ai/" + ALBUM_URL: (200, jina_md)}
+    st, url, imgs, note = search_sweet(film, _Session(pages))
+    assert st == "found" and url == ALBUM_URL and len(imgs) == 3, (st, note)
+    assert "jina" in note and "jina-direct→200" in note, note
+    # jina model-page markdown link scan when direct album slug drifted
+    drift = "https://sweet-pornstars.com/lika-lovelle/lika-lovelle-onlytarts-santas-little-slut-2/"
+    pages = {ALBUM_URL: (200, challenge),
+             "https://r.jina.ai/https://sweet-pornstars.com/lika-lovelle/":
+                 (200, f"Title: Lika Lovelle\n[album]({drift})\n"),
+             "https://r.jina.ai/" + drift: (200, jina_md)}
+    st, url, imgs, note = search_sweet(film, _Session(pages))
+    assert st == "found" and url == drift, (st, url, note)
+    # jina also challenged -> honest notfound, jina attempts in note
+    pages = {ALBUM_URL: (200, challenge)}
+    st, url, imgs, note = search_sweet(film, _Session(pages))
+    assert st == "notfound" and "jina" in note, (st, note)
+
 
 def test_worker_fetch_first():
     import os, cover_maker as cm
@@ -342,3 +427,7 @@ def test_worker_fetch_first():
         assert not calls
     finally:
         cm.requests.post, cm.WORKER_BASE = orig_post, orig_base
+
+if __name__ == "__main__":
+    test_parse(); test_extract(); test_compose(); test_pick_and_diag(); test_strict_and_parse2(); test_sweet_lika(); test_diag_detail(); test_lens(); test_reverse_engines(); test_caption_and_chunks(); test_principled_fix(); test_gallery_links_and_jina(); test_worker_fetch_first()
+    print("cover_maker tests OK")

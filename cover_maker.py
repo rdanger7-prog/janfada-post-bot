@@ -216,6 +216,8 @@ def page_title(html):
     m = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)', html, re.I)
     if not m:
         m = re.search(r"<title[^>]*>([^<]+)</title>", html, re.I)
+    if not m:  # r.jina.ai reader markdown: "Title: ..." header line
+        m = re.search(r"^Title:\s*(.+)$", html or "", re.I | re.M)
     return unescape(m.group(1)).strip() if m else ""
 
 
@@ -254,6 +256,11 @@ def extract_images(html, base_url):
         cands += [p.strip().split(" ")[0] for p in m.group(1).split(",") if p.strip()]
     cands += [m.group(1) for m in re.finditer(
         r'<a[^>]+href=["\']([^"\']+\.(?:jpe?g|webp|png)(?:\?[^"\']*)?)["\']', html, re.I)]
+    # r.jina.ai reader markdown: ![alt](url) and bare image URLs
+    cands += [m.group(1) for m in re.finditer(
+        r'!\[[^\]]*\]\((https?://[^)\s]+)\)', html)]
+    cands += [m.group(1) for m in re.finditer(
+        r'(?<![\w"\'(])(https?://[^\s"\'<>]+\.(?:jpe?g|webp|png)(?:\?[^\s"\'<>]*)?)', html, re.I)]
     for raw_u in cands:
         u = urljoin(base_url, unescape(raw_u))
         low = u.lower()
@@ -284,15 +291,109 @@ def extract_images(html, base_url):
     return [u for u in urls if u in keep]
 
 
+_JUNK_SEGMENTS = {"u", "auth", "login", "logout", "signup", "sign-up",
+                  "register", "join", "account", "profile", "settings",
+                  "privacy", "terms", "dmca", "contact", "about", "faq",
+                  "premium", "subscribe", "cart", "checkout"}
+
+
+def is_junk_link(url):
+    """Auth/login/account links are NEVER galleries (auntmia live bug:
+    the one 'related' link was /u/auth.php?do=google&r=/search/...)."""
+    from urllib.parse import urlparse
+    p = urlparse(str(url))
+    if p.scheme not in ("http", "https"):
+        return True
+    segs = [x.lower() for x in p.path.split("/") if x]
+    if any(seg in _JUNK_SEGMENTS for seg in segs):
+        return True
+    low = (p.path + "?" + p.query).lower()
+    return any(k in low for k in ("auth.php", "login", "signup", "sign-up",
+                                  "register", "do=google", "oauth"))
+
+
 def album_links(html, base_url, needles):
-    """Links on a search page whose href contains a needle slug."""
+    """Links on a search page whose href contains a needle slug.
+    Junk (auth/login) and listing links are excluded."""
     out = []
     for m in re.finditer(r'href=["\']([^"\']+)["\']', html, re.I):
         u = urljoin(base_url, unescape(m.group(1)))
         low = u.lower()
+        if is_junk_link(u) or is_listing_url(u):
+            continue
         if any(n and n in low for n in needles) and u not in out:
             out.append(u)
+    # r.jina.ai markdown links [text](url)
+    for m in re.finditer(r'(?<!!)\[[^\]]*\]\((https?://[^)\s]+)\)', html or ""):
+        u = unescape(m.group(1))
+        if is_junk_link(u) or is_listing_url(u):
+            continue
+        if any(n and n in u.lower() for n in needles) and u not in out:
+            out.append(u)
     return out
+
+
+def gallery_links(html, base_url, film):
+    """Real gallery candidates from a search/model/channel page.
+
+    Gallery hrefs often do NOT contain the model slug (babesandgirls
+    live: search 200, 0 related links) — the model name sits in the
+    anchor text / title / img alt instead. Score href+anchor together:
+    model in href, model in anchor text, studio/title words, and
+    gallery-ish path shapes (/galleries/, /gallery/, /set/, numeric id).
+    Auth/login and listing links are rejected outright. Strict album
+    verification still happens in try_album — this only widens the
+    candidate pool, never the acceptance bar."""
+    from urllib.parse import urlparse
+    models = [_flat(s) for s in film["stars"] if _flat(s)]
+    studio = _flat(film["studio"])
+    title_words = [w for w in slugify(film["title"]).split("-") if len(w) > 3]
+    scored = {}
+    anchors = []
+    for m in re.finditer(r'<a\b([^>]*)>(.*?)</a>', html or "", re.I | re.S):
+        attrs, inner = m.group(1), m.group(2)
+        hm = re.search(r'href=["\']([^"\']+)["\']', attrs, re.I)
+        if not hm:
+            continue
+        text = re.sub(r"<[^>]+>", " ", inner)
+        for am in re.finditer(r'(?:title|aria-label|alt)=["\']([^"\']+)["\']',
+                              attrs + " " + inner, re.I):
+            text += " " + am.group(1)
+        anchors.append((hm.group(1), unescape(text)))
+    for m in re.finditer(r'(?<!!)\[([^\]]*)\]\((https?://[^)\s]+)\)', html or ""):
+        anchors.append((m.group(2), m.group(1)))  # jina markdown
+    for href, text in anchors:
+        u = urljoin(base_url, unescape(href))
+        if is_junk_link(u) or is_listing_url(u):
+            continue
+        p = urlparse(u)
+        segs = [x for x in p.path.split("/") if x]
+        if not segs:
+            continue
+        href_flat, text_flat = _flat(u), _flat(text)
+        score = 0
+        if any(mo in href_flat for mo in models):
+            score += 4
+        if any(mo in text_flat for mo in models):
+            score += 3
+        if studio and (studio in href_flat or studio in text_flat):
+            score += 2
+        score += sum(1 for w in title_words
+                     if w in href_flat or w in text_flat)
+        if re.search(r"/(galleries|gallery|sets?|albums?|photos?|pics?)/",
+                     p.path, re.I):
+            score += 1
+        if re.search(r"\d{3,}", p.path):
+            score += 1
+        # Need a model signal (href or anchor) — studio/title alone on a
+        # channel page would follow every gallery on it.
+        if not (any(mo in href_flat for mo in models)
+                or any(mo in text_flat for mo in models)):
+            continue
+        if u not in scored or score > scored[u]:
+            scored[u] = score
+    return [u for u, _ in sorted(scored.items(),
+                                  key=lambda kv: -kv[1])]
 
 
 def _flat(s):
@@ -415,17 +516,116 @@ def sweet_candidates(film):
     return list(dict.fromkeys(out))
 
 
+def jina_fetch(url, session=None):
+    """Reader-proxy fallback: https://r.jina.ai/<url> returns markdown.
+    sweet-pornstars serves a 1KB challenge to BOTH the runner IP and
+    the Worker edge (2026-12-19), so a third fetch path is needed.
+    Worker first (its IP may pass jina limits), direct fallback.
+    Returns fetch2-shaped dict; path labels the jina route taken."""
+    jurl = "https://r.jina.ai/" + url
+    attempts = []
+    w = worker_fetch(jurl)
+    if w is not None:
+        w = {**w, "path": "jina-worker"}
+        attempts.append(_attempt_note(w))
+        if w["status"] == 200 and not is_challenge(w["text"]):
+            return {**w, "attempts": attempts}
+    r = fetch2(jurl, session, referer="https://www.google.com/")
+    r = {**r, "path": "jina-direct"}
+    attempts.append(_attempt_note(r))
+    return {**r, "attempts": attempts}
+
+
+def try_album_jina(url, session, film):
+    """Album via jina markdown: same strict match + verified-photo bar
+    as try_album. Detail carries the jina path as evidence."""
+    r = jina_fetch(url, session)
+    att = (" [" + "، ".join(r["attempts"]) + "]") if r.get("attempts") else ""
+    if r["status"] != 200:
+        return r["status"], [], f"jina {_short(url)} → {r['status'] or r['err']}{att}"
+    if film is not None and not album_matches(url, r["text"], film):
+        return 200, [], (f"jina {_short(url)} → 200 ولی تطابق دقیق نداشت "
+                         f"({_page_note(r)})")
+    raw = extract_images(r["text"], url)
+    imgs = filter_album_images(raw, film) if film is not None else raw
+    note = ""
+    if len(imgs) < 2 <= len(raw):
+        note = "، عکس‌ها الگوی آلبوم نداشتند (تأیید نشد، رد شد)"
+    return 200, imgs, (f"jina {_short(url)} → 200، عکس خام {len(raw)}"
+                       f" ← قابل‌استفاده {len(imgs)}{note} ({_page_note(r)})")
+
+
+def search_sweet_jina(film, session, detail):
+    """Jina phase: likeliest direct album, then model-page and search
+    link scans from jina markdown. Appends evidence to detail; returns
+    found-tuple or None."""
+    for url in sweet_candidates(film)[:2]:
+        st, imgs, d = try_album_jina(url, session, film)
+        detail.append(d)
+        if st == 200 and len(imgs) >= 2:
+            return ("found", url, imgs,
+                    f"از jina، {len(imgs)} عکس\n" + "\n".join(detail))
+    studio_flat = slugify(film["studio"]).replace("-", "")
+    needles = [studio_flat, slugify(film["studio"]),
+               slugify(film["title"])[:24]] + \
+              [w for w in slugify(film["title"]).split("-") if len(w) > 3]
+    for star in film["stars"]:
+        m = slugify(star)
+        if not m:
+            continue
+        r = jina_fetch(f"https://sweet-pornstars.com/{m}/", session)
+        if r["status"] != 200:
+            detail.append(f"jina صفحه مدل /{m}/ → {r['status'] or r['err']}"
+                          + (f" [{'، '.join(r['attempts'])}]" if r.get("attempts") else ""))
+            continue
+        links = [l for l in album_links(r["text"], f"https://sweet-pornstars.com/{m}/", needles)
+                 if f"/{m}/" in l.lower()
+                 and l.rstrip("/").lower() != f"https://sweet-pornstars.com/{m}"]
+        detail.append(f"jina صفحه مدل /{m}/ → 200 ({_page_note(r)})، "
+                      f"{len(links)} لینک مرتبط")
+        for link in links[:5]:
+            st, imgs, d = try_album_jina(link, session, film)
+            detail.append("jina از مدل " + d)
+            if st == 200 and len(imgs) >= 2:
+                return ("found", link, imgs,
+                        f"از jina صفحه مدل، {len(imgs)} عکس\n" + "\n".join(detail))
+    if film["stars"]:
+        q = quote_plus(film["stars"][0])
+        r = jina_fetch(f"https://sweet-pornstars.com/?s={q}", session)
+        detail.append(f"jina جستجو ?s={q} → {r['status'] or r['err']}"
+                      + (f" ({_page_note(r)})" if r["status"] == 200 else ""))
+        if r["status"] == 200:
+            links = album_links(r["text"], "https://sweet-pornstars.com/", needles)
+            detail.append(f"jina جستجو {len(links)} لینک مرتبط داد")
+            for link in links[:3]:
+                st, imgs, d = try_album_jina(link, session, film)
+                detail.append("jina از جستجو " + d)
+                if st == 200 and len(imgs) >= 2:
+                    return ("found", link, imgs,
+                            f"از jina جستجو، {len(imgs)} عکس\n" + "\n".join(detail))
+    return None
+
+
 def search_sweet(film, session=None):
     """1) direct album URL variants 2) model page link scan 3) site
-    search. Every attempt is logged into the note as evidence."""
+    search 4) r.jina.ai reader-proxy phase when challenged (both
+    runner and Worker paths get the 1KB challenge). Every attempt is
+    logged into the note as evidence."""
     detail = []
     last_status = 0
+    challenged = False
     for url in sweet_candidates(film):
         status, imgs, d = try_album(url, session, film)
         detail.append("مستقیم " + d)
         last_status = status
+        if "چالش" in d:
+            challenged = True
         if status == 200 and len(imgs) >= 2:
             return ("found", url, imgs, f"HTTP 200، {len(imgs)} عکس\n" + "\n".join(detail))
+    if challenged:
+        found = search_sweet_jina(film, session, detail)
+        if found:
+            return found
     studio_flat = slugify(film["studio"]).replace("-", "")
     needles = [studio_flat, slugify(film["studio"]),
                slugify(film["title"])[:24]] + \
@@ -464,18 +664,36 @@ def search_sweet(film, session=None):
                 if st == 200 and len(imgs) >= 2:
                     return ("found", link, imgs,
                             f"از جستجوی سایت، {len(imgs)} عکس\n" + "\n".join(detail))
+            if not challenged:  # last resort: reader proxy
+                found = search_sweet_jina(film, session, detail)
+                if found:
+                    return found
             return ("notfound", "", [],
                     "پیدا نشد\n" + "\n".join(detail))
+        if not challenged:
+            found = search_sweet_jina(film, session, detail)
+            if found:
+                return found
         st = r["status"]
-        return ("blocked" if st in (403, 429, 503) else "error", "", [],
+        return ("blocked" if st in (403, 429, 503)
+                else "notfound" if st == 404 else "error", "", [],
                 f"HTTP {st}\n" + "\n".join(detail))
+    if not challenged:
+        found = search_sweet_jina(film, session, detail)
+        if found:
+            return found
     return ("notfound" if last_status == 404 else "blocked" if last_status in (403, 429, 503) else "error",
             "", [], f"آدرس مستقیم آلبوم HTTP {last_status}\n" + "\n".join(detail))
 
 
 def search_generic(site, search_urls, film, session=None):
-    needles = [slugify(s) for s in film["stars"]] or [slugify(film["title"])[:24]]
+    """Search/model/channel pages -> gallery candidates (href OR anchor
+    text carries the model; auth/login junk rejected) -> strict album
+    verification per candidate. A blocked URL no longer aborts the
+    site: remaining pages (channel/model) may still answer."""
     detail, last = [], "بدون نتیجه"
+    blocked = 0
+    seen_links = set()
     for surl in search_urls:
         r = fetch2(surl, session)
         if r["status"] != 200:
@@ -483,15 +701,15 @@ def search_generic(site, search_urls, film, session=None):
                           + (f" [{'، '.join(r['attempts'])}]" if r.get("attempts") else ""))
             last = f"HTTP {r['status']}"
             if r["status"] in (403, 429, 503):
-                return ("blocked", "", [],
-                        f"جستجو HTTP {r['status']}\n" + "\n".join(detail))
+                blocked += 1
             continue
-        links = [l for l in album_links(r["text"], r["final"], needles)
+        links = [l for l in gallery_links(r["text"], r["final"], film)
                  if site.split(".")[0] in l.lower()
-                 and not is_listing_url(l)
-                 and l.rstrip("/").lower() != r["final"].rstrip("/").lower()][:4]
+                 and l.rstrip("/").lower() != r["final"].rstrip("/").lower()
+                 and l not in seen_links][:6]
+        seen_links.update(links)
         detail.append(f"{_short(surl)} → 200 ({_page_note(r)})، "
-                      f"{len(links)} لینک مرتبط")
+                      f"{len(links)} لینک گالری مرتبط")
         if not links:
             last = "جستجو نتیجه‌ای نداشت"
             continue
@@ -502,6 +720,8 @@ def search_generic(site, search_urls, film, session=None):
                 return ("found", link, imgs,
                         f"{len(imgs)} عکس\n" + "\n".join(detail))
         last = "نتیجه‌ها با مدل/فیلم تطابق دقیق نداشتند (رد شدند)"
+    if blocked and blocked == len(search_urls):
+        return ("blocked", "", [], last + "\n" + "\n".join(detail))
     return ("notfound", "", [], last + "\n" + "\n".join(detail))
 
 
@@ -737,7 +957,8 @@ def _result_links(html, film):
         gallery = any(host == h or host.endswith("." + h) for h in GALLERY_HOSTS)
         album_like = (any(n and _flat(n) in flat for n in needles)
                       or sum(1 for w in title_words if w in flat) >= 2)
-        if (gallery or album_like) and not is_listing_url(u) and u not in links:
+        if (gallery or album_like) and not is_listing_url(u) \
+                and not is_junk_link(u) and u not in links:
             links.append(u)
     # gallery hosts first
     links.sort(key=lambda u: 0 if any(
@@ -791,8 +1012,14 @@ def search_all(film, session=None, image_url="", image_note=""):
     for name, tag, tpl, ref in REVERSE_ENGINES:
         results[name] = search_reverse(name, tag, tpl, ref, film, image_url,
                                        session, image_note=image_note)
+    # auntmia: search answered via worker but its only 'related' link
+    # was /u/auth.php junk (now rejected); model pages are the other
+    # entry point — gallery links parsed from both.
+    model_slug = slugify(film["stars"][0]) if film["stars"] else ""
     results["auntmia.com"] = search_generic("auntmia.com", [
         f"https://www.auntmia.com/search/?q={q_model}",
+        f"https://www.auntmia.com/models/{model_slug}/" if model_slug else "https://www.auntmia.com/",
+        f"https://www.auntmia.com/pornstars/{model_slug}/" if model_slug else "https://www.auntmia.com/",
         f"https://www.auntmia.com/?q={q_full}",
     ], film, session)
     # babesandgirls: canonical host is www; galleries live at root slugs,
@@ -803,13 +1030,13 @@ def search_all(film, session=None, image_url="", image_note=""):
         f"https://www.babesandgirls.com/?q={q_model}",
         f"https://www.babesandgirls.com/models/{slugify(film['stars'][0])}" if film["stars"] else "https://www.babesandgirls.com/models",
     ], film, session)
-    # pornpics: documented search is /?q=phrase; channels at
-    # /channels/<name>/, galleries at /galleries/<title>-<id>/.
+    # pornpics: /?q= search 404s live; /channels/<studio>/ answered
+    # 200 real page. Channel + pornstar pages first, gallery links
+    # parsed from them; search kept as last resort.
     results["pornpics.com"] = search_generic("pornpics.com", [
-        f"https://www.pornpics.com/?q={q_full}",
-        f"https://www.pornpics.com/?q={q_model}",
         f"https://www.pornpics.com/channels/{slugify(film['studio'])}/",
-        f"https://www.pornpics.com/pornstars/{slugify(film['stars'][0])}/" if film["stars"] else "https://www.pornpics.com/",
+        f"https://www.pornpics.com/pornstars/{model_slug}/" if model_slug else "https://www.pornpics.com/",
+        f"https://www.pornpics.com/?q={q_model}",
     ], film, session)
     return results
 
