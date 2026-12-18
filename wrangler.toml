@@ -20,4 +20,4 @@ WORKER_URL = "https://janfada-post-bot.r-danger7.workers.dev"
 
 # Daily automatic channel backup: 00:00 UTC = 03:30 Asia/Tehran
 [triggers]
-crons = ["0 0 * * *"]
+crons = ["0 0 * * *", "* * * * *"]  # daily backup + per-minute job driver

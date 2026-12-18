@@ -120,7 +120,8 @@ export function panelKeyboard() {
   return {
     inline_keyboard: [
       [btn('➕ ساخت پست جدید', 'new', 'primary')],
-      [btn('💾 بکاپ کانال', 'bk_menu', 'success'), btn('♻️ بازیابی کانال', 'rs_menu', 'primary')],
+      [btn('💾 بکاپ گرفتن', 'bk_go', 'success')],
+      [btn('♻️ بازیابی کانال', 'rs_menu', 'primary'), btn('💾 وضعیت بکاپ', 'bk_menu')],
       [btn('ℹ️ راهنما', 'help')],
     ],
   };
@@ -458,8 +459,8 @@ export function captionFromMessage(message) {
 // read or set them). URL buttons (bot links, direct links) keep working;
 // media file_ids stay valid. Albums restore as separate posts in order.
 
-export const BK_BATCH = 10;        // probes per Worker invocation
-export const RS_BATCH = 6;         // restored posts per invocation
+export const BK_BATCH = 15;        // probes per Worker invocation
+export const RS_BATCH = 8;         // restored posts per invocation
 export const BK_AUTO_MISS = 30;    // auto-scan stops after this many misses
 export const DAILY_CRON = '0 0 * * *'; // 00:00 UTC = 03:30 Asia/Tehran
 export const DAILY_MISS = 15;      // daily scan stops after this many misses
@@ -670,18 +671,26 @@ async function recordDaily(env, patch) {
   return rec;
 }
 
+// NOTE: a Worker fetching its own workers.dev URL does NOT re-invoke itself,
+// so the old HTTP self-chain silently died (scan stuck at nextId=1). Batches
+// are now driven by the per-minute cron; kickJob runs the first batch inline
+// so progress is visible immediately.
 function kickJob(env, origin, kind, nonce, ctx) {
-  if (!origin || !env.RUNNER_KEY) return false;
   const run = (async () => {
-    await sleep(Number(env.BK_CHAIN_MS ?? 1500));
-    await fetch(`${origin}/internal/job`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-runner-key': env.RUNNER_KEY },
-      body: JSON.stringify({ kind, nonce }),
-    }).catch((e) => console.error(`kickJob ${kind}: ${e.message}`));
-  })();
+    const job = await loadJob(env, kind);
+    if (!job || job.status !== 'running' || job.nonce !== nonce) return;
+    if (kind === 'bk') await runBackfillBatch(env); else await runRestoreBatch(env);
+  })().catch((e) => console.error(`kickJob ${kind}: ${e.message}`));
   if (ctx?.waitUntil) ctx.waitUntil(run);
   return true;
+}
+
+// Per-minute cron driver: advance any running backup/restore job one batch.
+export async function driveJobs(env) {
+  const bk = await loadJob(env, 'bk');
+  if (bk?.status === 'running') await runBackfillBatch(env);
+  const rs = await loadJob(env, 'rs');
+  if (rs?.status === 'running') await runRestoreBatch(env);
 }
 
 async function progressEdit(env, job, text, keyboard) {
@@ -949,7 +958,6 @@ async function handleInternalJob(request, env, origin, ctx) {
     return Response.json({ ok: true, skipped: true });
   }
   const after = kind === 'bk' ? await runBackfillBatch(env) : await runRestoreBatch(env);
-  if (after?.status === 'running') kickJob(env, origin, kind, after.nonce, ctx);
   return Response.json({ ok: true, status: after?.status });
 }
 
@@ -966,9 +974,8 @@ async function showBackupMenu(env, chatId, origin) {
   const rows = [];
   if (job?.status === 'running') rows.push([btn('⏸ توقف اسکن', 'bk_pause', 'danger')]);
   if (job?.status === 'paused') rows.push([btn('▶️ ادامه اسکن', 'bk_resume', 'success')]);
-  rows.push([btn('🔄 اسکن پست‌های قبلی', 'bk_scan_ask', 'primary')]);
-  rows.push([btn('🧹 بازسازی فهرست بکاپ', 'bk_reindex')]);
-  rows.push([btn('♻️ بازیابی کانال', 'rs_menu', 'success'), btn('🏠 پنل', 'panel')]);
+  if (job?.status !== 'running') rows.push([btn('💾 بکاپ گرفتن', 'bk_go', 'success')]);
+  rows.push([btn('♻️ بازیابی کانال', 'rs_menu', 'primary'), btn('🏠 پنل', 'panel')]);
   await send(env, chatId,
     `💾 <b>بکاپ کانال اصلی جانفدا</b>\n\n` +
     `🗄 پست ذخیره‌شده: <b>${ids.length}</b>` +
@@ -980,7 +987,7 @@ async function showBackupMenu(env, chatId, origin) {
     (daily?.lastSuccessAt ? `\n✅ آخرین بکاپ روزانه موفق: ${escapeHtml(tehranTime(daily.lastSuccessAt))} — ${daily.lastFound || 0} پست جدید، مجموع ${daily.total ?? ids.length} پست، آخرین پست ${daily.lastId || '—'}` : '') +
     `\n\n` +
     'هر پست جدید کانال اصلی از این به بعد خودکار ذخیره می‌شه. ' +
-    'برای پست‌های قبلی «اسکن پست‌های قبلی» رو بزن؛ اگه یه روز کانال اصلی مسدود شد، ' +
+    'فقط «💾 بکاپ گرفتن» رو بزن؛ خودش همه پست‌ها رو پیدا و ذخیره می‌کنه. اگه یه روز کانال اصلی مسدود شد، ' +
     'با «بازیابی کانال» همه پست‌ها به همون ترتیب میرن توی کانال جدید ♻️',
     { inline_keyboard: rows });
 }
@@ -1018,9 +1025,7 @@ async function startBackfill(env, origin, ctx, chatId, endId) {
     `\n🗄 بکاپ فعلی: ${ids.length} پست\n⏳ پست‌ها یکی‌یکی بررسی و ذخیره می‌شن؛ پیام‌های موقت توی همین چت میان و پاک می‌شن.`,
     bkKeyboard(job));
   await saveJob(env, 'bk', job);
-  if (!kickJob(env, origin, 'bk', job.nonce, ctx)) {
-    await send(env, chatId, '⚠️ زنجیره اسکن شروع نشد (RUNNER_KEY/آدرس ورکر)؛ از منوی بکاپ «ادامه اسکن» رو بزن.');
-  }
+  kickJob(env, origin, 'bk', job.nonce, ctx);
 }
 
 async function startRestore(env, origin, ctx, chatId, target, resume) {
@@ -1053,9 +1058,7 @@ async function startRestore(env, origin, ctx, chatId, target, resume) {
     `📦 ${todo.length} پست به ترتیب منتقل می‌شه (بدون نوتیفیکیشن برای اعضا).`,
     rsKeyboard(job));
   await saveJob(env, 'rs', job);
-  if (!kickJob(env, origin, 'rs', job.nonce, ctx)) {
-    await send(env, chatId, '⚠️ زنجیره بازیابی شروع نشد؛ از منوی بازیابی «ادامه بازیابی» رو بزن.');
-  }
+  kickJob(env, origin, 'rs', job.nonce, ctx);
 }
 
 async function validateTarget(env, target) {
@@ -1081,6 +1084,22 @@ async function handleBackupCallback(env, origin, ctx, cq) {
     await send(env, chatId, `🧹 فهرست بکاپ بازسازی شد: <b>${ids.length}</b> پست.`);
     return showBackupMenu(env, chatId, origin);
   }
+  if (data === 'bk_go' || data === 'bk_scan_auto') {
+    await clearSession(env, userId);
+    const job = await loadJob(env, 'bk');
+    if (job?.status === 'running' && !job.daily) {
+      return send(env, chatId, '💾 بکاپ همین الان در حال انجامه…\n' +
+        bkProgressText(job, (await loadIndex(env)).length), bkKeyboard(job));
+    }
+    if (job?.status === 'paused' && !job.daily) {
+      job.status = 'running'; job.nonce = crypto.randomUUID(); job.chatId = chatId;
+      await saveJob(env, 'bk', job);
+      await send(env, chatId, '▶️ بکاپ از همون‌جا ادامه پیدا کرد…');
+      kickJob(env, origin, 'bk', job.nonce, ctx);
+      return;
+    }
+    return startBackfill(env, origin, ctx, chatId, null);
+  }
   if (data === 'bk_scan_ask') {
     const sess = { step: 'bk_end', chatId, data: freshData() };
     await saveSession(env, userId, sess);
@@ -1090,10 +1109,6 @@ async function handleBackupCallback(env, origin, ctx, cq) {
       'یا فقط شماره آخرین پست رو بفرست، یا خود آخرین پست رو فوروارد کن.\n\n' +
       'اگه شماره رو نمی‌دونی «اسکن خودکار» رو بزن؛ ربات خودش تا انتهای کانال می‌ره.',
       { inline_keyboard: [[btn('🤖 اسکن خودکار', 'bk_scan_auto', 'success')], [btn('🔙 منوی بکاپ', 'bk_menu')]] });
-  }
-  if (data === 'bk_scan_auto') {
-    await clearSession(env, userId);
-    return startBackfill(env, origin, ctx, chatId, null);
   }
   if (data === 'bk_pause' || data === 'rs_pause') {
     const kind = data.slice(0, 2);
@@ -1640,6 +1655,10 @@ async function handleSetup(request, env, origin) {
 export default {
   // Daily automatic channel backup: 00:00 UTC = 03:30 Asia/Tehran.
   async scheduled(event, env, ctx) {
+    if (event.cron !== DAILY_CRON) {
+      ctx.waitUntil(driveJobs(env).catch((e) => console.error(`driveJobs: ${e.message}`)));
+      return;
+    }
     ctx.waitUntil(runDailyBackup(env, ctx).catch(async (e) => {
       console.error(`daily backup: ${e.message}`);
       await recordDaily(env, { status: 'error', error: e.message, lastRunAt: Date.now() }).catch(() => {});

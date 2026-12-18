@@ -5,7 +5,7 @@ import {
   captionVisibleLength, CAPTION_LIMIT, coverOptionsKeyboard, watermarkKeyboard,
   newReleaseKeyboard, panelKeyboard, handleUpdate, ALLOWED_UPDATES, channelIdMessage,
   snapshotFromMessage, parsePostLink, parseTargetChannel, restorePayload,
-  runBackfillBatch, runRestoreBatch, runDailyBackup,
+  runBackfillBatch, runRestoreBatch, runDailyBackup, driveJobs,
 } from '../worker.js';
 
 const base = {
@@ -667,4 +667,40 @@ test('daily backup: silent when nothing new, DM report when posts captured', asy
     assert.match(dms[0].body.text, /بکاپ روزانه انجام شد/);
     assert.equal(JSON.parse(t.env._store.get('bk:daily')).lastId, 7);
   } finally { t.restore(); }
+});
+
+test('backup UX: one bk_go button starts auto scan; minute driver advances job', async () => {
+  const env = mockEnv(); env.BK_SLEEP_MS = 0;
+  const calls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const body = JSON.parse(init.body || '{}');
+    calls.push({ url: String(url), body });
+    if (String(url).endsWith('/forwardMessage')) {
+      if (body.message_id > 2) {
+        return { status: 400, json: async () => ({ ok: false, error_code: 400, description: 'Bad Request: message to forward not found' }) };
+      }
+      return { status: 200, json: async () => ({ ok: true, result: {
+        message_id: 900 + body.message_id, caption: `p${body.message_id}`, photo: [{ file_id: 'P' }],
+      } }) };
+    }
+    return { status: 200, json: async () => ({ ok: true, result: { message_id: 1 } }) };
+  };
+  try {
+    await handleUpdate({ callback_query: {
+      id: 'c1', from: { id: 1972699756 }, data: 'bk_go',
+      message: { message_id: 5, chat: { id: CHAT } },
+    } }, env, ORIGIN, null);
+    // first batch ran inline (no self-fetch chain): posts 1-2 stored
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(JSON.parse(env._store.get('bk:index')), [1, 2]);
+    const job = JSON.parse(env._store.get('bk:job'));
+    assert.ok(job.nextId > 2);
+    assert.ok(!calls.some((c) => c.url.includes('/internal/job')));
+    // minute-cron driver finishes it (miss threshold)
+    for (let i = 0; i < 5 && JSON.parse(env._store.get('bk:job')).status === 'running'; i++) {
+      await driveJobs(env);
+    }
+    assert.equal(JSON.parse(env._store.get('bk:job')).status, 'done');
+  } finally { globalThis.fetch = realFetch; }
 });
