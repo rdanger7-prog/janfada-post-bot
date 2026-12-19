@@ -775,7 +775,7 @@ test('cover: panel has blue /cover button, four sites listed', () => {
 
 test('menu: COMMANDS has cover exactly once (blue menu button list)', () => {
   const names = COMMANDS.map((c) => c.command);
-  assert.deepEqual(names, ['start', 'cover', 'backup', 'restore', 'help', 'cancel']);
+  assert.deepEqual(names, ['start', 'cover', 'queue', 'backup', 'restore', 'help', 'cancel']);
   assert.equal(names.filter((n) => n === 'cover').length, 1);
   assert.ok(COMMANDS.find((c) => c.command === 'cover').description.includes('پیدا کردن آلبوم عکس'));
   assert.ok(COMMANDS_VERSION.length > 0);
@@ -799,7 +799,7 @@ test('menu: ensureCommands sets commands+menu button once per version (KV flag)'
   assert.equal(calls.length, 2);
   assert.ok(calls[0].url.endsWith('/setMyCommands'));
   assert.deepEqual(calls[0].body.commands.map((c) => c.command),
-    ['start', 'cover', 'backup', 'restore', 'help', 'cancel']);
+    ['start', 'cover', 'queue', 'backup', 'restore', 'help', 'cancel']);
   assert.ok(calls[1].url.endsWith('/setChatMenuButton'));
   assert.deepEqual(calls[1].body.menu_button, { type: 'commands' });
 });
@@ -1374,8 +1374,9 @@ test('downloader-only edit flow: field edits, spoiler authoritative, ثبت publ
     await handleUpdate(msg({ text: '-' }), env, ORIGIN);
     sess = JSON.parse(env._store.get(`sess:${U}`));
     assert.equal(sess.data.note, '');
-    // ثبت with links publishes; edited title in caption; session cleared.
+    // ثبت with links -> Phase 3 choice; publish-now publishes.
     await handleUpdate(cb('edit_submit'), env, ORIGIN);
+    await handleUpdate(cb('queue_choice_now'), env, ORIGIN);
     const photo = calls.filter((c) => c.url.endsWith('/sendPhoto')
       && c.body.chat_id === '-1005947719477').at(-1);
     assert.ok(photo, 'published to channel');
@@ -1432,6 +1433,7 @@ test('phase2 merge exact: extract then draft with film_key -> edit preview -> ث
     await handleUpdate(cb('edit_spoiler'), env, ORIGIN);
     await handleUpdate(cb('edit_spoiler'), env, ORIGIN);
     await handleUpdate(cbPhoto('edit_submit', 'PREVIEW9', 'x'), env, ORIGIN);
+    await handleUpdate(cbPhoto('queue_choice_now', 'PREVIEW9', 'x'), env, ORIGIN);
     const photo = calls.filter((c) => c.url.endsWith('/sendPhoto')
       && c.body.chat_id === '-1005947719477').at(-1);
     assert.ok(photo, 'published to channel');
@@ -1695,4 +1697,512 @@ test('cover bug: markdown linked suggestions excluded, main image kept', () => {
   const m = parseNaughtyBlogPage(md,
     'https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/');
   assert.equal(m.coverUrl, 'https://img2.pixhost.to/images/7960/main-chair.jpg');
+});
+
+
+// ---- Phase 3: publish queue ----
+import {
+  listQueueDrafts, queueStateOf, queueCounts, nextSlotAt, tehranHHMM,
+  driveQueue, driveCaptchaRetries, handleInternalFilmStatus,
+  nextTehranRoundHours, CAPTCHA_MAX_ATTEMPTS,
+} from '../worker.js';
+
+const QLINKS = {
+  screenshot: 'https://t.me/Janfadaxxxbot?start=s1',
+  teaser: 'https://t.me/Janfadaxxxbot?start=t1',
+  video: 'https://t.me/Janfadaxxxbot?start=v1',
+  direct: 'https://t.me/Janfadaxxxbot?start=d1',
+};
+function seedDraft(env, over = {}) {
+  const draft = {
+    jobId: over.jobId || 'q1', links: { ...QLINKS }, title: '',
+    label: '', filmKey: over.filmKey || null, nbUrl: over.nbUrl || '',
+    meta: {
+      studio: 'Brazzers', series: '', title: 'Queue Film',
+      stars: ['A One'], date: '2026-12-18', coverUrl: '', coverFileId: '',
+      newRelease: true, spoiler: false, wmPos: 'tl', note: '', missing: [],
+    },
+    metaStatus: 'ok', metaError: '', attachCandidates: [],
+    waitingMagnet: false, publishState: '', scheduledAt: null,
+    publishError: '', publishData: null,
+    captchaAttempts: 0, captchaNextAt: null, captchaExhausted: false,
+    status: 'pending', notified: true, claimedBy: null,
+    createdAt: Date.now() - 60000,
+    ...over,
+  };
+  env._store.set(draftKey(draft.jobId), JSON.stringify(draft));
+  return draft;
+}
+const getDraft = (env, id) => JSON.parse(env._store.get(draftKey(id)));
+const channelSends = (calls) => calls.filter((c) =>
+  (c.url.endsWith('/sendMessage') || c.url.endsWith('/sendPhoto'))
+  && String(c.body.chat_id) === '-1005947719477');
+const lastKb = (calls) => calls.filter((c) => c.body.reply_markup)
+  .at(-1).body.reply_markup.inline_keyboard.flat();
+const sentTexts = (calls) => calls.filter((c) => c.url.endsWith('/sendMessage'))
+  .map((c) => c.body.text || '').join('\n');
+
+test('phase3 queue: empty queue + panel counter (0)', async () => {
+  const env = mockEnv(); const calls = []; const restore = mockFetch(calls);
+  try {
+    await handleUpdate(msg({ text: '/start' }), env, ORIGIN);
+    assert.ok(lastKb(calls).some((b) => b.text === '🗓 صف انتشار (0)'));
+    await handleUpdate(cb('queue_list'), env, ORIGIN);
+    assert.match(sentTexts(calls), /صف انتشار \(0\)/);
+    assert.match(sentTexts(calls), /صف خالیه/);
+    assert.ok(lastKb(calls).some((b) => b.callback_data === 'queue_settings'));
+    assert.ok(lastKb(calls).some((b) => b.callback_data.startsWith('queue_pause:')));
+  } finally { restore(); }
+});
+
+test('phase3 queue: counts, sorting oldest-first, Persian states, summary', async () => {
+  const env = mockEnv(); const calls = []; const restore = mockFetch(calls);
+  const now = Date.now();
+  try {
+    seedDraft(env, { jobId: 'qold', createdAt: now - 500000 });
+    seedDraft(env, {
+      jobId: 'qsched', createdAt: now - 400000,
+      publishState: 'scheduled', scheduledAt: now + 3600000,
+      meta: { studio: 'PornPros', title: 'Sched Film', stars: ['B'], date: '2026-12-18', coverUrl: '' },
+    });
+    seedDraft(env, {
+      jobId: 'qcaptcha', createdAt: now - 300000, meta: null,
+      metaStatus: 'failed', filmKey: 'fkcap', nbUrl: 'https://www.naughtyblog.st/x-y/',
+    });
+    seedDraft(env, {
+      jobId: 'qreading', createdAt: now - 200000, meta: null,
+      metaStatus: 'extracting', filmKey: 'fkread',
+    });
+    seedDraft(env, {
+      jobId: 'qmagnet', createdAt: now - 100000, waitingMagnet: true,
+      status: 'waiting_magnet', links: { screenshot: '', teaser: '', video: '', direct: '' },
+      meta: { studio: 'EvilAngel', title: 'Magnet Film', stars: [], date: '', coverUrl: '' },
+    });
+    seedDraft(env, { jobId: 'qpub', createdAt: now - 600000, status: 'published' });
+    const drafts = await listQueueDrafts(env);
+    assert.deepEqual(drafts.map((d) => d.jobId),
+      ['qold', 'qsched', 'qcaptcha', 'qreading', 'qmagnet']);
+    const c = queueCounts(drafts);
+    assert.deepEqual([c.total, c.approval, c.scheduled, c.waitingInfo, c.magnet],
+      [5, 1, 1, 2, 1]);
+    assert.match(queueStateOf(getDraft(env, 'qsched')).label,
+      new RegExp(`زمان‌بندی‌شده ساعت ${tehranHHMM(now + 3600000)} تهران`));
+    await handleUpdate(msg({ text: '/start' }), env, ORIGIN);
+    assert.ok(lastKb(calls).some((b) => b.text === '🗓 صف انتشار (5)'),
+      'panel counter from KV');
+    await handleUpdate(cb('queue_list'), env, ORIGIN);
+    const text = sentTexts(calls);
+    assert.match(text, /منتظر تأیید: <b>1<\/b>/);
+    assert.match(text, /زمان‌بندی‌شده: <b>1<\/b>/);
+    assert.match(text, /منتظر اطلاعات: <b>2<\/b>/);
+    const itemBtns = lastKb(calls).filter((b) => b.callback_data.startsWith('queue_open:'));
+    assert.deepEqual(itemBtns.map((b) => b.callback_data),
+      ['queue_open:qold', 'queue_open:qsched', 'queue_open:qcaptcha',
+        'queue_open:qreading', 'queue_open:qmagnet']);
+    assert.match(itemBtns[0].text, /Brazzers • Queue Film — منتظر تأیید/);
+    assert.match(itemBtns[2].text, /فیلم بدون اطلاعات/);
+    assert.match(itemBtns[2].text, /منتظر اطلاعات \(کپچا\)/);
+    assert.match(itemBtns[3].text, /در حال خواندن اطلاعات/);
+    assert.match(itemBtns[4].text, /EvilAngel • Magnet Film — منتظر مگنت/);
+  } finally { restore(); }
+});
+
+test('phase3 queue: open item keeps manual session until force; back button', async () => {
+  const env = mockEnv(); const calls = []; const restore = mockFetch(calls);
+  try {
+    seedDraft(env, { jobId: 'qopen' });
+    await handleUpdate(cb('new'), env, ORIGIN); // manual session
+    await handleUpdate(cb('queue_open:qopen'), env, ORIGIN);
+    let sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.draftJobId, undefined, 'manual session not clobbered');
+    assert.ok(lastKb(calls).some((b) => b.callback_data === 'queue_force:qopen'));
+    await handleUpdate(cb('queue_force:qopen'), env, ORIGIN);
+    sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.draftJobId, 'qopen');
+    assert.equal(sess.step, 'edit_preview');
+    assert.ok(lastKb(calls).some((b) => b.callback_data === 'queue_list'
+      && /برگشت به صف/.test(b.text)), 'back-to-queue in preview');
+    assert.ok(lastKb(calls).some((b) => b.callback_data === 'edit_submit'));
+    assert.ok(lastKb(calls).some((b) => b.callback_data === 'edit_spoiler'));
+  } finally { restore(); }
+});
+
+test('phase3 ثبت: choice now/schedule; schedule = next slot, Tehran shown', async () => {
+  const env = mockEnv(); const calls = []; const restore = mockFetch(calls);
+  try {
+    seedDraft(env, { jobId: 'qchoice' });
+    await handleUpdate(cb('queue_open:qchoice'), env, ORIGIN);
+    const before = Date.now();
+    await handleUpdate(cb('edit_submit'), env, ORIGIN);
+    assert.equal(channelSends(calls).length, 0, 'ثبت alone does not publish');
+    const kb = lastKb(calls);
+    assert.ok(kb.some((b) => b.text === '🚀 همین حالا منتشر کن'));
+    assert.ok(kb.some((b) => b.text === '🗓 بذار تو صف زمان‌بندی'));
+    await handleUpdate(cb('queue_choice_schedule'), env, ORIGIN);
+    const draft = getDraft(env, 'qchoice');
+    assert.equal(draft.publishState, 'scheduled');
+    assert.ok(draft.scheduledAt >= before + 3600000
+      && draft.scheduledAt <= Date.now() + 3600000 + 5000,
+    'empty queue: one interval (1h default) from now');
+    assert.equal(env._store.get(`sess:${U}`), undefined, 'session cleared');
+    assert.match(sentTexts(calls),
+      new RegExp(`ساعت ${tehranHHMM(draft.scheduledAt)} تهران`));
+    assert.ok(draft.publishData.caption.includes('Queue Film'));
+  } finally { restore(); }
+});
+
+test('phase3 slots: three items sequential by interval; nextSlotAt pure', async () => {
+  const now = 1800000000000;
+  assert.equal(nextSlotAt({ now, intervalMin: 60, startAt: null, scheduledAts: [] }),
+    now + 3600000);
+  assert.equal(nextSlotAt({
+    now, intervalMin: 30, startAt: now + 7200000, scheduledAts: [],
+  }), now + 7200000);
+  assert.equal(nextSlotAt({
+    now, intervalMin: 60, startAt: null, scheduledAts: [now + 3600000],
+  }), now + 7200000);
+  const env = mockEnv(); const calls = []; const restore = mockFetch(calls);
+  try {
+    for (const id of ['qa', 'qb', 'qc']) seedDraft(env, { jobId: id });
+    for (const id of ['qa', 'qb', 'qc']) {
+      await handleUpdate(cb(`queue_open:${id}`), env, ORIGIN);
+      await handleUpdate(cb('edit_submit'), env, ORIGIN);
+      await handleUpdate(cb('queue_choice_schedule'), env, ORIGIN);
+    }
+    const [a, b, c] = ['qa', 'qb', 'qc'].map((id) => getDraft(env, id).scheduledAt);
+    assert.equal(b - a, 3600000);
+    assert.equal(c - b, 3600000);
+  } finally { restore(); }
+});
+
+test('phase3 settings: interval reschedules, start hour, pause/resume', async () => {
+  const env = mockEnv(); const calls = []; const restore = mockFetch(calls);
+  const now = Date.now();
+  try {
+    seedDraft(env, {
+      jobId: 'qs1', publishState: 'scheduled', scheduledAt: now + 3600000,
+      publishData: { data: { ...base, coverFileId: '', coverUrl: '' }, caption: 'x', photoId: '', spoiler: false },
+    });
+    seedDraft(env, {
+      jobId: 'qs2', publishState: 'scheduled', scheduledAt: now + 7200000,
+      publishData: { data: { ...base, coverFileId: '', coverUrl: '' }, caption: 'y', photoId: '', spoiler: false },
+    });
+    await handleUpdate(cb('queue_settings'), env, ORIGIN);
+    assert.match(sentTexts(calls), /فاصله انتشار: <b>۱ ساعت<\/b>/);
+    assert.ok(lastKb(calls).some((b) => b.callback_data === 'queue_int:30'));
+    assert.ok(lastKb(calls).some((b) => b.callback_data === 'queue_start:next'));
+    const hourBtns = lastKb(calls)
+      .filter((b) => /^queue_start:\d+$/.test(b.callback_data));
+    assert.equal(hourBtns.length, 6);
+    assert.equal(Number(hourBtns[0].callback_data.split(':')[1]),
+      nextTehranRoundHours(Date.now(), 1)[0]);
+    // Interval 30m: future slots re-laid sequentially.
+    const t0 = Date.now();
+    await handleUpdate(cb('queue_int:30'), env, ORIGIN);
+    const s1 = getDraft(env, 'qs1').scheduledAt;
+    const s2 = getDraft(env, 'qs2').scheduledAt;
+    assert.ok(s1 >= t0 + 1800000 && s1 <= Date.now() + 1800000 + 5000);
+    assert.equal(s2 - s1, 1800000);
+    assert.match(sentTexts(calls), /بازچینی شدن/);
+    // Start hour: first slot exactly there.
+    const start = nextTehranRoundHours(Date.now() + 3 * 3600000, 1)[0];
+    await handleUpdate(cb(`queue_start:${start}`), env, ORIGIN);
+    assert.equal(getDraft(env, 'qs1').scheduledAt, start);
+    assert.equal(getDraft(env, 'qs2').scheduledAt, start + 1800000);
+    // Pause: due item does not publish; resume: it does.
+    const due = seedDraft(env, {
+      jobId: 'qdue', publishState: 'scheduled', scheduledAt: Date.now() - 1000,
+      publishData: { data: { ...base, coverFileId: '', coverUrl: '' }, caption: 'due', photoId: '', spoiler: false },
+    });
+    await handleUpdate(cb('queue_pause:list'), env, ORIGIN);
+    assert.match(sentTexts(calls), /متوقف/);
+    assert.deepEqual(await driveQueue(env), { skipped: 'paused' });
+    assert.equal(channelSends(calls).length, 0);
+    await handleUpdate(cb('queue_pause:list'), env, ORIGIN);
+    const out = await driveQueue(env);
+    assert.equal(out.published, true);
+    assert.equal(getDraft(env, 'qdue').status, 'published');
+    assert.equal(channelSends(calls).length, 1);
+    assert.ok(due);
+  } finally { restore(); }
+});
+
+test('phase3 cron publish: due only, idempotent under overlap, one per minute', async () => {
+  const env = mockEnv(); const calls = []; const restore = mockFetch(calls);
+  const now = Date.now();
+  const payload = (caption) => ({
+    data: { ...base, coverFileId: '', coverUrl: '' },
+    caption, photoId: '', spoiler: false,
+  });
+  try {
+    seedDraft(env, {
+      jobId: 'qdue1', publishState: 'scheduled', scheduledAt: now - 2000,
+      publishData: payload('first'),
+    });
+    seedDraft(env, {
+      jobId: 'qdue2', publishState: 'scheduled', scheduledAt: now - 1000,
+      publishData: payload('second'),
+    });
+    seedDraft(env, {
+      jobId: 'qfuture', publishState: 'scheduled', scheduledAt: now + 3600000,
+      publishData: payload('future'),
+    });
+    assert.deepEqual(await driveQueue(env, now - 10000), { skipped: 'none_due' });
+    const [r1, r2] = await Promise.all([driveQueue(env, now), driveQueue(env, now)]);
+    assert.equal([r1, r2].filter((r) => r.published).length, 1,
+      'overlapping cron publishes once');
+    assert.equal(channelSends(calls).length, 1);
+    assert.equal(channelSends(calls)[0].body.text, 'first');
+    assert.equal(getDraft(env, 'qdue1').status, 'published');
+    assert.equal(getDraft(env, 'qdue2').publishState, 'scheduled',
+      'second due waits for next minute');
+    await driveQueue(env, now);
+    assert.equal(channelSends(calls).length, 2);
+    assert.equal(getDraft(env, 'qdue2').status, 'published');
+    assert.deepEqual(await driveQueue(env, now), { skipped: 'none_due' });
+    assert.equal(getDraft(env, 'qfuture').publishState, 'scheduled');
+    assert.match(sentTexts(calls), /پست زمان‌بندی‌شده منتشر شد/);
+  } finally { restore(); }
+});
+
+test('phase3 publish error: stays in queue with diag + retry publishes', async () => {
+  const env = mockEnv(); const calls = [];
+  const realFetch = globalThis.fetch;
+  let failChannel = true;
+  globalThis.fetch = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : {};
+    calls.push({ url: String(url), body });
+    if (String(url).includes('api.github.com')) {
+      return { status: 204, text: async () => '', json: async () => ({}) };
+    }
+    if (failChannel && String(body.chat_id) === '-1005947719477') {
+      return {
+        status: 403, text: async () => '',
+        json: async () => ({ ok: false, error_code: 403, description: 'bot is not admin' }),
+      };
+    }
+    return { status: 200, text: async () => '', json: async () => ({ ok: true, result: { message_id: 888 } }) };
+  };
+  try {
+    seedDraft(env, {
+      jobId: 'qerr', publishState: 'scheduled', scheduledAt: Date.now() - 1000,
+      publishData: {
+        data: { ...base, coverFileId: '', coverUrl: '' },
+        caption: 'err film', photoId: '', spoiler: false,
+      },
+    });
+    const out = await driveQueue(env);
+    assert.match(out.error, /bot is not admin/);
+    const draft = getDraft(env, 'qerr');
+    assert.equal(draft.publishState, 'error');
+    assert.equal(draft.status, 'pending', 'not lost, still in queue');
+    assert.match(sentTexts(calls), /انتشار زمان‌بندی‌شده انجام نشد/);
+    assert.ok(lastKb(calls).some((b) => b.callback_data === 'queue_pubdraft:qerr'));
+    assert.equal(queueStateOf(draft).label, 'خطای انتشار ❌');
+    failChannel = false;
+    await handleUpdate(cb('queue_pubdraft:qerr'), env, ORIGIN);
+    assert.equal(getDraft(env, 'qerr').status, 'published');
+    assert.equal(channelSends(calls).filter((c) => c.body.text === 'err film').length, 2,
+      'one failed attempt + one retry');
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('phase3 scheduled item: unschedule back to approval, publish-now', async () => {
+  const env = mockEnv(); const calls = []; const restore = mockFetch(calls);
+  try {
+    seedDraft(env, {
+      jobId: 'quns', publishState: 'scheduled',
+      scheduledAt: Date.now() + 3600000,
+      publishData: {
+        data: {
+          ...base, coverFileId: '', coverUrl: '',
+          screenshots: QLINKS.screenshot, teaser: QLINKS.teaser,
+          downloads: [{ label: '', fileUrl: QLINKS.video, directUrl: QLINKS.direct }],
+        },
+        caption: 'x', photoId: '', spoiler: false,
+      },
+    });
+    await handleUpdate(cb('queue_open:quns'), env, ORIGIN);
+    assert.ok(lastKb(calls).some((b) => b.callback_data === 'queue_unschedule'));
+    assert.ok(lastKb(calls).some((b) => b.callback_data === 'queue_pubnow'));
+    await handleUpdate(cb('queue_unschedule'), env, ORIGIN);
+    assert.equal(getDraft(env, 'quns').publishState, '');
+    assert.equal(getDraft(env, 'quns').scheduledAt, null);
+    assert.equal(queueStateOf(getDraft(env, 'quns')).key, 'waiting_approval');
+    // ثبت -> publish now
+    await handleUpdate(cb('edit_submit'), env, ORIGIN);
+    await handleUpdate(cb('queue_choice_now'), env, ORIGIN);
+    assert.equal(getDraft(env, 'quns').status, 'published');
+    assert.equal(channelSends(calls).length, 1);
+    // Published item never reopens / republishes
+    await handleUpdate(cb('queue_open:quns'), env, ORIGIN);
+    assert.match(sentTexts(calls), /قبلاً منتشر شده/);
+    assert.equal(channelSends(calls).length, 1);
+  } finally { restore(); }
+});
+
+test('phase3 captcha: periodic retry after 3h, success fills, edits preserved', async () => {
+  const env = mockEnv(); env.AUTO_KEY = 'autokey'; env.RUNNER_KEY = 'runnerkey';
+  env.WORKER_URL = ORIGIN;
+  const calls = []; const restore = mockFetchNb(calls, '<html>captcha</html>');
+  const now = Date.now();
+  try {
+    seedDraft(env, {
+      jobId: 'qcap', filmKey: 'fkcap2',
+      nbUrl: 'https://www.naughtyblog.st/cum4k-juniper-ren-wild-ride/',
+      metaStatus: 'failed', metaError: 'captcha',
+      metaFailedAt: now - 4 * 3600000, captchaNextAt: now - 3600000,
+      meta: {
+        studio: '', series: '', title: 'Edited Title', stars: [],
+        date: '', coverUrl: '', coverFileId: '', missing: ['studio'],
+      },
+    });
+    // Open preview: Carter's edited title is in the session.
+    await handleUpdate(cb('queue_open:qcap'), env, ORIGIN);
+    let sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.data.title, 'Edited Title');
+    // Not due yet -> no dispatch; due -> dispatch once.
+    const d0 = getDraft(env, 'qcap');
+    d0.captchaNextAt = now + 3600000;
+    env._store.set(draftKey('qcap'), JSON.stringify(d0));
+    assert.deepEqual(await driveCaptchaRetries(env, now), { dispatched: 0 });
+    d0.captchaNextAt = now - 1000;
+    env._store.set(draftKey('qcap'), JSON.stringify(d0));
+    assert.deepEqual(await driveCaptchaRetries(env, now), { dispatched: 1 });
+    assert.equal(getDraft(env, 'qcap').captchaAttempts, 1);
+    assert.equal(getDraft(env, 'qcap').captchaNextAt, now + 3 * 3600000);
+    // Runner success: same item filled, edited title kept, cover main-body.
+    const md = [
+      'Title: PornPros - Juniper Ren - Wild Ride',
+      '![Image 1](https://cdn.example.com/wp-content/uploads/cover.jpg)',
+      'Juniper Ren - Wild Ride',
+      '**Site:** Cum 4K, PornPros',
+      '**Cast:** Juniper Ren',
+      '**Released:** December 17, 2026',
+    ].join('\n');
+    await completeNbExtract(env, calls, md);
+    const draft = getDraft(env, 'qcap');
+    assert.equal(draft.metaStatus, 'ok');
+    assert.equal(draft.meta.studio, 'PornPros');
+    assert.equal(draft.meta.title, 'Edited Title', 'edit preserved in draft meta');
+    assert.equal(draft.meta.coverUrl, 'https://cdn.example.com/wp-content/uploads/cover.jpg');
+    assert.equal(draft.captchaAttempts, 0);
+    sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.data.title, 'Edited Title', 'edit preserved in session');
+    assert.equal(sess.data.studio, 'PornPros');
+    assert.match(sentTexts(calls), /اطلاعات و کاور فیلم از ناتی‌بلاگ رسید/);
+  } finally { restore(); }
+});
+
+test('phase3 captcha: attempt cap stops auto retry, manual button stays', async () => {
+  const env = mockEnv(); env.RUNNER_KEY = 'runnerkey'; env.WORKER_URL = ORIGIN;
+  const calls = []; const restore = mockFetch(calls);
+  const now = Date.now();
+  try {
+    seedDraft(env, {
+      jobId: 'qcapmax', filmKey: 'fkmax',
+      nbUrl: 'https://www.naughtyblog.st/cum4k-juniper-ren-wild-ride/',
+      metaStatus: 'failed', meta: null,
+      captchaAttempts: CAPTCHA_MAX_ATTEMPTS, captchaNextAt: now - 1000,
+    });
+    assert.deepEqual(await driveCaptchaRetries(env, now), { dispatched: 0 });
+    assert.equal(calls.filter((c) => c.body.client_payload?.kind === 'nb_extract').length, 0);
+    await handleUpdate(cb('queue_open:qcapmax'), env, ORIGIN);
+    assert.ok(lastKb(calls).some((b) => b.callback_data === 'nb_retry'),
+      'manual retry still available');
+  } finally { restore(); }
+});
+
+test('phase3 film-status: published / queued / none + auth', async () => {
+  const env = mockEnv(); env.AUTO_KEY = 'autokey';
+  const calls = []; const restore = mockFetch(calls);
+  const post = (body, key = 'autokey') => handleInternalFilmStatus(
+    new Request('https://x/internal/film-status', {
+      method: 'POST',
+      headers: { 'x-auto-key': key, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }), env);
+  try {
+    assert.equal((await post({ film_key: 'fk1' }, 'wrong')).status, 403);
+    assert.equal((await post({ film_key: 'bad key!' })).status, 400);
+    let j = await (await post({ film_key: 'fknone' })).json();
+    assert.equal(j.status, 'none');
+    seedDraft(env, {
+      jobId: 'qfs', filmKey: 'fkq', publishState: 'scheduled',
+      scheduledAt: Date.now() + 3600000,
+    });
+    j = await (await post({ film_key: 'fkq' })).json();
+    assert.equal(j.status, 'queued');
+    assert.equal(j.detail.state, 'scheduled');
+    assert.equal(j.detail.job_id, 'qfs');
+    seedDraft(env, { jobId: 'qfspub', filmKey: 'fkp', status: 'published' });
+    j = await (await post({ film_key: 'fkp' })).json();
+    assert.equal(j.status, 'published');
+    env._store.set(metaKey('fkmeta'), JSON.stringify({
+      filmKey: 'fkmeta', status: 'published',
+      meta: { studio: 'Brazzers', title: 'Meta Film' },
+    }));
+    j = await (await post({ film_key: 'fkmeta' })).json();
+    assert.equal(j.status, 'published');
+    assert.equal(j.detail.title, 'Meta Film');
+  } finally { restore(); }
+});
+
+test('phase3 waiting_magnet: internal model, queue display, links fill later', async () => {
+  const env = mockEnv(); env.AUTO_KEY = 'autokey';
+  const calls = []; const restore = mockFetch(calls);
+  try {
+    const r = await postDraft(env, {
+      job_id: 'qmag', waiting_magnet: true, film_key: 'fkmag',
+      nb_url: 'https://www.naughtyblog.st/evil-angel-x-y/',
+      metadata: {
+        studio: 'Evil Angel', title: 'Magnet Film', stars: ['A One'],
+        date: '2026-12-18', coverUrl: '',
+      },
+    });
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).waiting_magnet, true);
+    let draft = getDraft(env, 'qmag');
+    assert.equal(draft.waitingMagnet, true);
+    assert.equal(queueStateOf(draft).key, 'waiting_magnet');
+    assert.match(sentTexts(calls), /منتظر مگنت/);
+    assert.equal(env._store.get(`sess:${U}`), undefined,
+      'no preview auto-open while waiting for magnet');
+    // Magnet downloaded: real links for same job fill the item.
+    const r2 = await postDraft(env, {
+      job_id: 'qmag', links: QLINKS, film_key: 'fkmag',
+      nb_url: 'https://www.naughtyblog.st/evil-angel-x-y/',
+    });
+    assert.equal(r2.status, 200);
+    draft = getDraft(env, 'qmag');
+    assert.equal(draft.waitingMagnet, false);
+    assert.equal(draft.links.video, QLINKS.video);
+    const sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.draftJobId, 'qmag', 'complete preview presented');
+    assert.ok(linksComplete(sess.data));
+  } finally { restore(); }
+});
+
+test('phase3 captcha: edited-but-incomplete meta still retries extraction', async () => {
+  const env = mockEnv(); env.RUNNER_KEY = 'runnerkey'; env.WORKER_URL = ORIGIN;
+  const calls = []; const restore = mockFetch(calls);
+  const now = Date.now();
+  try {
+    env._store.set(metaKey('fkedit'), JSON.stringify({
+      filmKey: 'fkedit', status: 'ready', edited: true,
+      nbUrl: 'https://www.naughtyblog.st/cum4k-juniper-ren-wild-ride/',
+      meta: { studio: '', title: 'Edited Title', stars: [], date: '', coverUrl: '' },
+    }));
+    seedDraft(env, {
+      jobId: 'qcapedit', filmKey: 'fkedit',
+      nbUrl: 'https://www.naughtyblog.st/cum4k-juniper-ren-wild-ride/',
+      metaStatus: 'failed', captchaNextAt: now - 1000,
+      meta: { studio: '', title: 'Edited Title', stars: [], date: '', coverUrl: '' },
+    });
+    assert.deepEqual(await driveCaptchaRetries(env, now), { dispatched: 1 });
+    assert.ok(calls.some((c) => c.body.client_payload?.kind === 'nb_extract'),
+      'runner dispatched despite edited cache');
+    assert.equal(getDraft(env, 'qcapedit').metaStatus, 'failed',
+      'not falsely marked ok from incomplete edited cache');
+  } finally { restore(); }
 });
