@@ -1,5 +1,5 @@
 // ربات پست‌ساز جانفدا | Janfada Post-Maker Bot
-// Cloudflare Worker (webhook + KV session) + GitHub Actions (cover processing)
+// Cloudflare Worker (webhook + KV session) + GitHub Actions (metadata/album lookup)
 //
 // Worker Variables (Text):
 //   ADMIN_IDS    Comma-separated admin numeric Telegram IDs
@@ -268,8 +268,9 @@ const cancelKeyboard = () => ({ inline_keyboard: [cancelRow()] });
 
 // ================================================================ Phase 2
 // NaughtyBlog extraction runs in the GitHub runner (nb_extract); the
-// Worker only parses the returned page text. Cover processing also
-// stays in the runner (process_cover.py, Full HD + watermark).
+// Worker only parses the returned page text. Cover processing was
+// removed from preview/publish at Carter's request (2026-12-19): the
+// existing cover photo/URL is used instantly, with no runner wait.
 // Carter rules 1-9: Site 1 name = main studio, 2 names = first sub-series
 // + second main, site names written joined everywhere; stars keep spaces
 // and under-cover-line order; date from Released; cover = main article
@@ -831,10 +832,11 @@ function freshData() {
   };
 }
 
-// Processed-cover identity: the runner result belongs to one exact
-// cover source + watermark corner. It is persisted on the draft itself
-// (coverPhotoId/coverPhotoKey), never only in the single user session:
-// opening another queue item must not lose or cross-wire this photo.
+// Existing processed-cover identity: older drafts may already carry a
+// watermarked photo for one exact cover source + watermark corner. It
+// stays preferred when it matches, but Carter removed cover processing
+// from the publish path (2026-12-19): a missing processed photo must
+// never block preview/publish/schedule again.
 export function coverSourceKey(data = {}) {
   if (!data.coverFileId && !data.coverUrl) return '';
   return [
@@ -851,6 +853,17 @@ export function storedCoverPhotoId(draft, data = {}) {
   const pd = draft.publishData;
   if (pd?.photoId && coverSourceKey(pd.data || {}) === key) return pd.photoId;
   return '';
+}
+
+// Instant cover for preview/publish/schedule: an already-processed
+// (watermarked) photo when one exists for this exact cover, otherwise
+// Carter's own cover file or the NaughtyBlog cover URL as-is. Telegram
+// sendPhoto accepts a file_id or a public URL, so no runner, no Full HD
+// upscale and no waiting. New covers therefore publish without the
+// Janfada watermark until/unless a processed photo already exists.
+export function instantCoverPhoto(data = {}, draft = null) {
+  return storedCoverPhotoId(draft, data)
+    || data.coverFileId || data.coverUrl || '';
 }
 
 function draftDataSnapshot(draft) {
@@ -874,83 +887,11 @@ function draftDataSnapshot(draft) {
 }
 
 const coverRetryKeyboard = (draftJobId) => ({ inline_keyboard: [
-  [btn('🔁 تلاش دوباره پردازش کاور', `cover_retry:${draftJobId}`, 'success')],
   [btn('🖼 تعویض کاور', `cover_replace:${draftJobId}`, 'primary'),
    btn('🗓 صف انتشار', 'queue_list')],
-] });
+]});
 
 // ---------------------------------------------------------------- dispatch
-async function dispatchCover(env, origin, userId, sess, opts = {}) {
-  const coverKey = coverSourceKey(sess.data);
-  const jobId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-  const coverJob = `${sess.draftJobId || 'manual'}.${jobId}`;
-  sess.coverJobId = jobId;
-  sess.previewCoverKey = coverKey;
-  sess.previewPending = true;
-  sess.coverDispatchAt = Date.now();
-  let draft = null;
-  if (sess.draftJobId) {
-    draft = await loadDraft(env, sess.draftJobId).catch(() => null);
-    if (draft && draft.status !== 'published') {
-      const prev = draft.coverProcessing || {};
-      draft.coverProcessing = {
-        id: jobId, coverKey, status: 'processing',
-        startedAt: prev.coverKey === coverKey ? (prev.startedAt || Date.now()) : Date.now(),
-        lastDispatchAt: Date.now(),
-        attempts: (prev.coverKey === coverKey ? (prev.attempts || 0) : 0) + 1,
-        error: '',
-      };
-      await saveDraft(env, draft).catch(() => {});
-    }
-  }
-  const fail = async (error) => {
-    sess.previewPending = false;
-    if (draft && draft.coverProcessing?.id === jobId) {
-      draft.coverProcessing = {
-        ...draft.coverProcessing, status: 'failed', error,
-        failedAt: Date.now(),
-      };
-      await saveDraft(env, draft).catch(() => {});
-    }
-    return { ok: false, error, coverJob };
-  };
-  if (!env.GH_TOKEN || !env.GH_REPO) {
-    return fail('GH_TOKEN یا GH_REPO روی ورکر تنظیم نشده است.');
-  }
-  const r = await fetch(`${GH_API}/repos/${env.GH_REPO}/dispatches`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${env.GH_TOKEN}`,
-      Accept: 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'janfada-post-bot',
-      'content-type': 'application/json',
-    },
-    body: JSON.stringify({
-      event_type: DISPATCH_EVENT,
-      client_payload: {
-        kind: 'cover',
-        user_id: String(userId),
-        chat_id: String(sess.chatId),
-        cover_file_id: sess.data.coverFileId || '',
-        // Phase 2: NaughtyBlog cover URL when Carter has not replaced the
-        // cover with his own photo. NOTE: GitHub client_payload allows at
-        // most 10 top-level properties — this payload is exactly 10.
-        cover_url: sess.data.coverFileId ? '' : (opts.coverUrl ?? sess.data.coverUrl ?? ''),
-        // Still exactly 10 payload properties: spoiler rides in wm_pos
-        // ("tl:1") so cover_job can route the runner result to its draft.
-        cover_job: coverJob,
-        wm_pos: `${WM_POSITIONS.includes(sess.data.wmPos) ? sess.data.wmPos : 'tl'}:${sess.data.spoiler ? '1' : '0'}`,
-        caption: sess.caption,
-        reply_markup: opts.replyMarkup || null,
-        base: origin,
-      },
-    }),
-  });
-  if (r.status === 204) return { ok: true, coverJob };
-  return fail(`GitHub dispatch HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`);
-}
-
 async function dispatchCoverMaker(env, origin, payload) {
   if (!env.GH_TOKEN || !env.GH_REPO) {
     return { ok: false, error: 'GH_TOKEN یا GH_REPO روی ورکر تنظیم نشده است.' };
@@ -1025,7 +966,7 @@ export async function driveCoverWatches(env, origin) {
 
 async function startProcessing(env, origin, userId, sess) {
   sess.caption = buildCaption(sess.data);
-  const hasCover = !!sess.data.coverFileId;
+  const hasCover = !!(sess.data.coverFileId || sess.data.coverUrl);
   const limit = hasCover ? CAPTION_LIMIT : TEXT_LIMIT;
   const len = captionVisibleLength(sess.caption);
   if (len > limit) {
@@ -1036,34 +977,47 @@ async function startProcessing(env, origin, userId, sess) {
       { inline_keyboard: [[btn('⏭ بدون پی‌نوشت', 'skip_note', 'primary')], cancelRow()] });
     return;
   }
+  sess.step = 'preview';
+  sess.previewPending = false;
   if (!hasCover) {
-    // Text-only post: preview right here, no runner dispatch.
-    sess.step = 'preview';
     sess.previewFileId = '';
+    sess.previewIsPhoto = false;
     await saveSession(env, userId, sess);
-    await send(env, sess.chatId, `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}`, previewKeyboard({ backToQueue: !!sess.fromQueue }));
+    await send(env, sess.chatId, `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}`,
+      previewKeyboard({ backToQueue: !!sess.fromQueue }));
     return;
   }
-  sess.step = 'processing';
-  await saveSession(env, userId, sess);
-  const res = await dispatchCover(env, origin, userId, sess);
-  if (!res.ok) {
-    sess.step = 'ready';
-    await saveSession(env, userId, sess);
+  const photo = instantCoverPhoto(sess.data);
+  try {
+    const msg = await tg(env, 'sendPhoto', {
+      chat_id: sess.chatId, photo,
+      caption: captionVisibleLength(sess.caption) <= 990
+        ? `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}` : sess.caption,
+      parse_mode: 'HTML', ...(sess.data.spoiler ? { has_spoiler: true } : {}),
+      reply_markup: previewKeyboard({ backToQueue: !!sess.fromQueue }),
+    });
+    sess.previewMsgId = msg?.message_id || null;
+    sess.previewFileId = msg?.photo?.at(-1)?.file_id || photo;
+    sess.previewCoverKey = coverSourceKey(sess.data);
+    sess.previewIsPhoto = true;
+  } catch (e) {
+    sess.previewFileId = '';
+    sess.previewIsPhoto = false;
     await send(env, sess.chatId,
-      `❌ پردازش کاور شروع نشد.\n🔍 خطا: <code>${escapeHtml(res.error)}</code>`,
-      { inline_keyboard: [[btn('🔁 تلاش دوباره', 'retry_preview', 'primary')], cancelRow()] });
-    return;
+      `⚠️ عکس کاور برای پیش‌نمایش ارسال نشد؛ پیش‌نمایش متنی رو می‌فرستم.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>`);
+    const msg = await send(env, sess.chatId,
+      `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}`,
+      previewKeyboard({ backToQueue: !!sess.fromQueue }));
+    sess.previewMsgId = msg?.message_id || null;
   }
-  await send(env, sess.chatId, '⏳ کاور در حال پردازشه (واترمارک کوچیک جانفدا' +
-    (sess.data.spoiler ? ' + سانسور اسپویلری 🙈' : '') + ')…\nپیش‌نمایش پست تا چند لحظه دیگه میاد 👀');
+  await saveSession(env, userId, sess);
 }
 
 // ---------------------------------------------------------------- flow
 const HELP =
   'ℹ️ <b>راهنمای ربات پست‌ساز جانفدا</b>\n\n' +
   '➕ «ساخت پست جدید» رو بزن و مرحله‌به‌مرحله جلو برو:\n' +
-  '🖼 کاور ← 🙈 سانسور اسپویلری (اختیاری) ← 😈 جای واترمارک ← 🔥 فیلم جدید؟ ← 🏢 شرکت ← 📂 زیرمجموعه ← 🎬 عنوان ← 📅 تاریخ ← ⭐ بازیگرها ← 🎞 تک‌کیفیت/چندکیفیت ← 🔗 لینک‌ها (فایل تلگرام + مستقیم) ← 📌 پی‌نوشت\n\n' +
+  '🖼 کاور ← 🙈 سانسور اسپویلری (اختیاری) ← 🔥 فیلم جدید؟ ← 🏢 شرکت ← 📂 زیرمجموعه ← 🎬 عنوان ← 📅 تاریخ ← ⭐ بازیگرها ← 🎞 تک‌کیفیت/چندکیفیت ← 🔗 لینک‌ها (فایل تلگرام + مستقیم) ← 📌 پی‌نوشت\n\n' +
   '⏭ هر مرحله دکمه «رد کن» داره؛ کاور رو رد کنی پست متنی می‌شه.\n' +
   '👀 آخرش پیش‌نمایش پست رو می‌بینی و با دکمه 📢 انتشار، مستقیم توی کانال منتشر می‌شه.\n' +
   '❌ هر لحظه با دکمه لغو می‌تونی ساخت پست رو متوقف کنی.\n\n' +
@@ -2348,6 +2302,7 @@ async function renderEditPreview(env, origin, userId, sess, opts = {}) {
   sess.step = 'edit_preview';
   sess.editFlow = true;
   sess.caption = buildCaption(d);
+  sess.previewPending = false;
   const kb = editPreviewKeyboard(d, linksComplete(d), previewOpts(sess));
   const hasCover = !!(d.coverFileId || d.coverUrl);
   const coverKey = coverSourceKey(d);
@@ -2356,33 +2311,18 @@ async function renderEditPreview(env, origin, userId, sess, opts = {}) {
     sess.previewMsgId = null;
     sess.previewIsPhoto = false;
   }
-  if (hasCover && !sess.previewFileId && sess.draftJobId) {
-    const draft = await loadDraft(env, sess.draftJobId).catch(() => null);
-    sess.previewFileId = storedCoverPhotoId(draft, d);
-    if (sess.previewFileId) sess.previewCoverKey = coverKey;
+  let draft = null;
+  if (hasCover && sess.draftJobId) {
+    draft = await loadDraft(env, sess.draftJobId).catch(() => null);
+    const stored = storedCoverPhotoId(draft, d);
+    if (stored) {
+      sess.previewFileId = stored;
+      sess.previewCoverKey = coverKey;
+    }
   }
   if (hasCover && captionVisibleLength(sess.caption) <= CAPTION_LIMIT) {
-    if (sess.previewFileId && opts.forceNew) {
-      try {
-        const msg = await tg(env, 'sendPhoto', {
-          chat_id: sess.chatId, photo: sess.previewFileId,
-          caption: captionVisibleLength(sess.caption) <= 990
-            ? `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}` : sess.caption,
-          parse_mode: 'HTML', ...(d.spoiler ? { has_spoiler: true } : {}),
-          reply_markup: kb,
-        });
-        sess.previewMsgId = msg?.message_id || null;
-        sess.previewIsPhoto = true;
-        sess.previewPending = false;
-        await saveSession(env, userId, sess);
-        return;
-      } catch (e) {
-        console.error(`stored preview send: ${e.message}`);
-        sess.previewFileId = '';
-        sess.previewCoverKey = '';
-      }
-    }
-    if (sess.previewFileId && sess.previewMsgId && !opts.forceNew) {
+    if (!opts.forceNew && sess.previewIsPhoto && sess.previewMsgId
+      && sess.previewFileId) {
       try {
         await tg(env, 'editMessageCaption', {
           chat_id: sess.chatId, message_id: sess.previewMsgId,
@@ -2391,22 +2331,34 @@ async function renderEditPreview(env, origin, userId, sess, opts = {}) {
         await saveSession(env, userId, sess);
         return;
       } catch (e) {
-        if (/not modified/i.test(e.message)) { await saveSession(env, userId, sess); return; }
-        // fall through: fresh runner preview below
+        if (/not modified/i.test(e.message)) {
+          await saveSession(env, userId, sess);
+          return;
+        }
       }
     }
-    sess.previewPending = true;
-    await saveSession(env, userId, sess);
-    const res = await dispatchCover(env, origin, userId, sess, { replyMarkup: kb });
-    if (res.ok) {
-      await send(env, sess.chatId,
-        '⏳ کاور فول‌اچ‌دی با واترمارک کوچیک جانفدا در حال پردازشه؛ پیش‌نمایش قابل ویرایش تا چند لحظه دیگه میاد 👀');
+    const photo = sess.previewFileId || instantCoverPhoto(d, draft);
+    try {
+      const msg = await tg(env, 'sendPhoto', {
+        chat_id: sess.chatId, photo,
+        caption: captionVisibleLength(sess.caption) <= 990
+          ? `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}` : sess.caption,
+        parse_mode: 'HTML', ...(d.spoiler ? { has_spoiler: true } : {}),
+        reply_markup: kb,
+      });
+      sess.previewMsgId = msg?.message_id || null;
+      sess.previewFileId = msg?.photo?.at(-1)?.file_id || photo;
+      sess.previewCoverKey = coverKey;
+      sess.previewIsPhoto = true;
+      await saveSession(env, userId, sess);
       return;
+    } catch (e) {
+      sess.previewFileId = '';
+      sess.previewCoverKey = '';
+      sess.previewIsPhoto = false;
+      await send(env, sess.chatId,
+        `⚠️ عکس کاور برای پیش‌نمایش ارسال نشد؛ پیش‌نمایش متنی رو می‌فرستم.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>`);
     }
-    sess.previewPending = false;
-    await send(env, sess.chatId,
-      `⚠️ پردازش کاور شروع نشد؛ پیش‌نمایش متنی رو می‌فرستم.\n🔍 خطا: <code>${escapeHtml(res.error)}</code>`,
-      sess.draftJobId ? coverRetryKeyboard(sess.draftJobId) : undefined);
   } else if (hasCover) {
     await send(env, sess.chatId,
       '⚠️ کپشن از سقف کپشن عکس تلگرام بلندتره؛ پی‌نوشت رو کوتاه کن. فعلاً پیش‌نمایش متنیه.');
@@ -2450,60 +2402,30 @@ async function updateEditPreviewCaption(env, origin, userId, sess) {
   return renderEditPreview(env, origin, userId, sess, { forceNew: !!sess.previewMsgId });
 }
 
-// Carter's publish choice while the cover is still processing is
-// stored on the draft; the runner callback executes it automatically.
-// No «دوباره بزن» loop, and the choice survives session replacement.
-async function ensureCoverProcessing(env, origin, userId, chatId, draft, data, caption) {
-  const stored = storedCoverPhotoId(draft, data);
-  if (stored) return { ok: true, photoId: stored, already: true };
-  const coverKey = coverSourceKey(data);
-  const proc = draft.coverProcessing || {};
-  if (proc.status === 'processing' && proc.coverKey === coverKey
-    && Date.now() - (proc.lastDispatchAt || 0) < 4 * 60 * 1000) {
-    return { ok: true, processing: true, already: true };
+// Legacy pending choices (saved while cover processing still gated
+// publishing) execute instantly now: the existing cover photo/URL is
+// enough, so nothing waits for a runner anymore.
+async function executeStoredPending(env, origin, draft, userId, chatId) {
+  const pending = draft?.pendingPublish;
+  if (!pending) return null;
+  if (pending.action === 'schedule') {
+    const data = { ...freshData(), ...(pending.data || {}) };
+    draft.publishData = {
+      data, caption: pending.caption || buildCaption(data),
+      spoiler: !!pending.spoiler,
+      photoId: instantCoverPhoto(data, draft),
+    };
+    draft.pendingPublish = null;
+    draft.coverProcessing = null;
+    await saveDraft(env, draft);
+    return scheduleDraft(env, draft, userId, chatId);
   }
-  const sess = {
-    step: 'edit_preview', chatId, draftJobId: draft.jobId, editFlow: true,
-    data: { ...data }, caption: caption || buildCaption(data),
-    auto: { filmKey: draft.filmKey || '', nbUrl: draft.nbUrl || '' },
-    scheduledAt: draft.publishState === 'scheduled' ? draft.scheduledAt : null,
-    publishError: draft.publishState === 'error' ? (draft.publishError || '') : '',
-  };
-  const kb = editPreviewKeyboard(data, linksComplete(data), previewOpts(sess));
-  return dispatchCover(env, origin, userId, sess, { replyMarkup: kb });
-}
-
-async function queuePendingPublish(env, origin, userId, chatId, draft, data, action, opts = {}) {
-  const caption = buildCaption(data);
-  draft.pendingPublish = {
-    action, data: { ...data }, caption, spoiler: !!data.spoiler,
-    coverKey: coverSourceKey(data), userId: String(userId), chatId,
-    requestedAt: Date.now(),
-  };
-  draft.publishData = {
-    data: { ...data }, caption, spoiler: !!data.spoiler,
-    photoId: storedCoverPhotoId(draft, data),
-  };
-  draft.publishError = '';
+  draft.pendingPublish = null;
+  draft.coverProcessing = null;
   await saveDraft(env, draft);
-  const res = await ensureCoverProcessing(
-    env, origin, userId, chatId, draft, data, caption);
-  if (!opts.silent) {
-    const actionFa = action === 'schedule' ? 'زمان‌بندی انتشار' : 'انتشار فوری';
-    if (res.ok) {
-      await send(env, chatId,
-        `✅ <b>انتخابت ثبت شد: ${actionFa}</b>\n` +
-        '⏳ کاور فول‌اچ‌دی در حال پردازشه؛ به محض آماده شدن، همین انتخاب خودکار انجام می‌شه و لازم نیست دوباره بزنی 👀',
-        { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] });
-    } else {
-      await send(env, chatId,
-        `✅ <b>انتخابت ثبت شد: ${actionFa}</b>\n` +
-        `❌ ولی پردازش کاور شروع نشد.\n🔍 خطا: <code>${escapeHtml(res.error)}</code>\n` +
-        'با دکمه زیر دوباره تلاش کن یا کاور رو عوض کن؛ انتخابت سر جاش می‌مونه 👇',
-        coverRetryKeyboard(draft.jobId));
-    }
-  }
-  return res;
+  return publishQueuedDraft(env, draft, Date.now(), {
+    origin, userId, chatId, action: 'now',
+  });
 }
 
 async function scheduleDraft(env, draft, userId, chatId) {
@@ -2546,17 +2468,7 @@ async function scheduleDraft(env, draft, userId, chatId) {
 }
 
 async function executePendingDraft(env, origin, draft, userId, chatId) {
-  const pending = draft?.pendingPublish;
-  if (!pending) return null;
-  if (pending.action === 'schedule'
-    && !(draft.publishState === 'scheduled' && draft.scheduledAt <= Date.now())) {
-    return scheduleDraft(env, draft, userId, chatId);
-  }
-  draft.pendingPublish = null;
-  await saveDraft(env, draft);
-  return publishQueuedDraft(env, draft, Date.now(), {
-    origin, userId, chatId, action: 'now',
-  });
+  return executeStoredPending(env, origin, draft, userId, chatId);
 }
 
 // Shared publish path (manual preview + edit-flow «ثبت»).
@@ -2592,7 +2504,7 @@ async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts
         ? (cqMessage?.photo?.at(-1)?.file_id || '') : '';
       draft.publishData = {
         data: { ...d }, caption: buildCaption(d), spoiler: !!d.spoiler,
-        photoId: storedPhoto || sessionPhoto || clickedPhoto || '',
+        photoId: storedPhoto || sessionPhoto || clickedPhoto || instantCoverPhoto(d, draft),
       };
       if (draft.publishData.photoId && coverSourceKey(d)) {
         draft.coverPhotoId = draft.publishData.photoId;
@@ -2612,41 +2524,13 @@ async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts
   const photoId = (lockDraft ? storedCoverPhotoId(lockDraft, d) : '')
     || ((!sess.previewCoverKey || sess.previewCoverKey === coverSourceKey(d)) ? sess.previewFileId : '')
     || (!sess.draftJobId ? sess.previewFileId : '')
-    || msgPhotoId;
+    || msgPhotoId
+    || instantCoverPhoto(d, lockDraft);
   const caption = opts.authoritative
     ? buildCaption(d)
     : (sess.caption || captionFromMessage(cqMessage));
   const spoiler = opts.authoritative ? !!d.spoiler : (d.spoiler || !!cqMessage?.has_media_spoiler);
   const retryCb = opts.authoritative ? 'edit_submit' : 'publish';
-  if ((d.coverFileId || d.coverUrl) && !photoId) {
-    if (lockDraft) {
-      lockDraft.publishState = prevPublishState;
-      await queuePendingPublish(env, origin, userId, chatId, lockDraft, d, 'now');
-      return false;
-    }
-    if (sess.pendingPublish === 'now' && sess.previewPending
-      && Date.now() - (sess.coverDispatchAt || 0) < 4 * 60 * 1000) {
-      await send(env, chatId,
-        '✅ انتخاب انتشار فوری قبلاً ثبت شده؛ کاور آماده که شد خودش منتشر می‌شه 👀');
-      return false;
-    }
-    sess.pendingPublish = 'now';
-    sess.caption = buildCaption(d);
-    await saveSession(env, userId, sess);
-    const res = opts.authoritative
-      ? await dispatchCover(env, origin, userId, sess, {
-          replyMarkup: editPreviewKeyboard(d, linksComplete(d), previewOpts(sess)),
-        })
-      : await dispatchCover(env, origin, userId, sess);
-    await saveSession(env, userId, sess);
-    await send(env, chatId, res.ok
-      ? '✅ <b>انتخابت ثبت شد: انتشار فوری</b>\n⏳ کاور در حال پردازشه؛ آماده که شد خودش منتشر می‌شه و لازم نیست دوباره بزنی 👀'
-      : `✅ <b>انتخابت ثبت شد: انتشار فوری</b>\n❌ ولی پردازش کاور شروع نشد.\n🔍 خطا: <code>${escapeHtml(res.error)}</code>`,
-      res.ok ? undefined : { inline_keyboard: [
-        [btn('🔁 تلاش دوباره پردازش کاور', 'retry_preview', 'success')], cancelRow(),
-      ] });
-    return false;
-  }
   if (!caption) {
     await releaseLock();
     await send(env, chatId, '⚠️ متن پست پیدا نشد؛ ساخت پست رو از اول انجام بده.',
@@ -3477,11 +3361,8 @@ async function scheduleSession(env, origin, userId, chatId, sess, cqMessage) {
     ? (cqMessage?.photo?.at(-1)?.file_id || '') : '';
   const photoId = storedCoverPhotoId(fresh, d)
     || ((!sess.previewCoverKey || sess.previewCoverKey === coverSourceKey(d)) ? sess.previewFileId : '')
-    || clickedPhoto;
-  if ((d.coverFileId || d.coverUrl) && !photoId) {
-    await queuePendingPublish(env, origin, userId, chatId, fresh, d, 'schedule');
-    return;
-  }
+    || clickedPhoto
+    || instantCoverPhoto(d, fresh);
   if (photoId && coverSourceKey(d)) {
     fresh.coverPhotoId = photoId;
     fresh.coverPhotoKey = coverSourceKey(d);
@@ -3490,6 +3371,7 @@ async function scheduleSession(env, origin, userId, chatId, sess, cqMessage) {
     data: { ...d }, caption: buildCaption(d), spoiler: !!d.spoiler, photoId,
   };
   fresh.pendingPublish = null;
+  fresh.coverProcessing = null;
   await saveDraft(env, fresh);
   return scheduleDraft(env, fresh, userId, chatId);
 }
@@ -3521,18 +3403,7 @@ export async function publishQueuedDraft(env, draft, now = Date.now(), opts = {}
         };
     const data = payload.data || {};
     const caption = payload.caption || buildCaption(data);
-    const photoId = storedCoverPhotoId(fresh, data) || payload.photoId || '';
-    if ((data.coverFileId || data.coverUrl) && !photoId) {
-      const admin = opts.userId || admins(env)[0];
-      const action = fresh.publishState === 'scheduled'
-        && fresh.scheduledAt && fresh.scheduledAt <= now
-        ? 'scheduled_due' : 'now';
-      await queuePendingPublish(
-        env, opts.origin || env.WORKER_URL || '', admin,
-        opts.chatId || admin, fresh, data, action,
-        { silent: !!opts.silent });
-      return { waiting_cover: true };
-    }
+    const photoId = storedCoverPhotoId(fresh, data) || payload.photoId || instantCoverPhoto(data, fresh);
     if (photoId && coverSourceKey(data)) {
       fresh.coverPhotoId = photoId;
       fresh.coverPhotoKey = coverSourceKey(data);
@@ -3617,60 +3488,22 @@ export async function driveQueue(env, now = Date.now()) {
   return publishQueuedDraft(env, due[0], now);
 }
 
-// Cover rescue cron: pending publish choices and queue items whose
-// processed photo was never persisted (pre-fix records) get their cover
-// (re)processed automatically. At most 2 dispatches per minute; a
-// failed cover retries after 5 minutes, max 3 attempts, then waits for
-// Carter's retry/replace button with the diagnostic already sent.
+// Legacy pending-choice rescue cron: choices saved while cover
+// processing gated publishing now execute instantly with the existing
+// cover photo/URL. No runner dispatch ever happens here.
 export async function driveCoverPending(env, now = Date.now()) {
   const drafts = await listQueueDrafts(env);
-  let dispatched = 0;
+  let executed = 0;
   for (const draft of drafts) {
-    if (dispatched >= 2) break;
     if (draft.status === 'published' || draft.waitingMagnet) continue;
-    const data = draftDataSnapshot(draft);
-    if (!data.coverFileId && !data.coverUrl) continue;
-    if (storedCoverPhotoId(draft, data)) continue;
-    const dueScheduled = draft.publishState === 'scheduled'
-      && draft.scheduledAt && draft.scheduledAt <= now;
-    const needsCover = !!draft.pendingPublish || dueScheduled
-      || (linksComplete(data) && draft.metaStatus === 'ok');
-    if (!needsCover) continue;
-    // Heal from a live session first (pre-fix preview photo may exist
-    // only there) instead of dispatching another runner.
-    let healed = false;
-    for (const admin of admins(env)) {
-      const sess = await loadSession(env, admin).catch(() => null);
-      if (sess?.draftJobId === draft.jobId && sess.previewFileId
-        && (!sess.previewCoverKey
-          || sess.previewCoverKey === coverSourceKey(data))) {
-        draft.coverPhotoId = sess.previewFileId;
-        draft.coverPhotoKey = coverSourceKey(data);
-        draft.publishData = {
-          data: { ...data }, caption: buildCaption(data),
-          spoiler: !!data.spoiler, photoId: sess.previewFileId,
-        };
-        await saveDraft(env, draft);
-        healed = true;
-        break;
-      }
-    }
-    if (healed) continue;
-    const proc = draft.coverProcessing || {};
-    if (proc.status === 'processing'
-      && now - (proc.lastDispatchAt || 0) < 4 * 60 * 1000) continue;
-    if (proc.status === 'failed') {
-      if ((proc.attempts || 0) >= 3) continue;
-      if (now - (proc.failedAt || proc.lastDispatchAt || 0) < 5 * 60 * 1000) continue;
-    }
+    if (!draft.pendingPublish) continue;
     const pending = draft.pendingPublish;
-    const admin = pending?.userId || admins(env)[0];
-    const res = await ensureCoverProcessing(
-      env, env.WORKER_URL || '', admin, pending?.chatId || admin,
-      draft, data, buildCaption(data));
-    if (res.ok && !res.already) dispatched++;
+    const admin = pending.userId || admins(env)[0];
+    await executeStoredPending(
+      env, env.WORKER_URL || '', draft, admin, pending.chatId || admin);
+    executed++;
   }
-  return { dispatched };
+  return { executed, dispatched: 0 };
 }
 
 // Captcha: failed metas of queue items re-read every 3h, max 8 tries.
@@ -3851,7 +3684,6 @@ async function handleQueueCallback(env, origin, cq) {
       return send(env, chatId, '⏳ این پست همین الان در حال انتشاره.',
         { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] });
     }
-    if (out.waiting_cover) return;
     return showQueue(env, chatId);
   }
   const coverMatch = data.match(/^cover_(retry|replace):([A-Za-z0-9_-]{1,40})$/);
@@ -3868,33 +3700,21 @@ async function handleQueueCallback(env, origin, cq) {
       sess.step = 'edit_cover';
       await saveSession(env, userId, sess);
       return ask(env, sess,
-        '🖼 عکس کاور جدید رو بفرست؛ فول‌اچ‌دی با واترمارک کوچیک جانفدا پردازش می‌شه.\nاگه کاور نمی‌خوای «-» بفرست تا پست متنی بشه.',
+        '🖼 عکس کاور جدید رو بفرست؛ همون عکس آنی کاور پیش‌نمایش و انتشار می‌شه.\nاگه کاور نمی‌خوای «-» بفرست تا پست متنی بشه.',
         { inline_keyboard: [
           [btn('↩️ برگشت به پیش‌نمایش', 'edit_back', 'primary')],
           [btn('🗓 صف انتشار', 'queue_list')],
         ] });
     }
-    const dataSnap = draftDataSnapshot(draft);
-    if (!dataSnap.coverFileId && !dataSnap.coverUrl) {
-      return send(env, chatId,
-        '⚠️ کاوری برای پردازش ثبت نشده؛ با «تعویض کاور» عکس جدید بفرست 👇',
-        coverRetryKeyboard(draft.jobId));
+    // Legacy «تلاش دوباره پردازش کاور» buttons: processing is gone, so
+    // a stored choice executes instantly; otherwise reopen the item.
+    if (draft.pendingPublish) {
+      const pending = draft.pendingPublish;
+      await executeStoredPending(env, origin, draft,
+        pending.userId || userId, pending.chatId || chatId);
+      return showQueue(env, chatId);
     }
-    if (draft.coverProcessing) {
-      draft.coverProcessing = {
-        ...draft.coverProcessing, status: 'failed',
-        lastDispatchAt: 0, error: '',
-      };
-      await saveDraft(env, draft);
-    }
-    const res = await ensureCoverProcessing(
-      env, origin, userId, chatId, draft, dataSnap, buildCaption(dataSnap));
-    return send(env, chatId, res.ok
-      ? '🔁 پردازش کاور دوباره شروع شد؛ آماده که شد پیش‌نمایش میاد' +
-        (draft.pendingPublish ? ' و انتخاب انتشار ذخیره‌شده‌ت خودکار انجام می‌شه 👀' : ' 👀')
-      : `❌ پردازش کاور شروع نشد.\n🔍 خطا: <code>${escapeHtml(res.error)}</code>`,
-      res.ok ? { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] }
-        : coverRetryKeyboard(draft.jobId));
+    return openQueueItem(env, origin, userId, chatId, draft.jobId, false);
   }
   return null;
 }
@@ -4053,7 +3873,7 @@ async function handleCallback(env, origin, cq, ctx) {
 
     case 'edit_cover':
       return goEditStep('edit_cover',
-        '🖼 عکس کاور جدید رو بفرست؛ فول‌اچ‌دی با واترمارک کوچیک جانفدا پردازش می‌شه.\nاگه کاور نمی‌خوای «-» بفرست تا پست متنی بشه.');
+        '🖼 عکس کاور جدید رو بفرست؛ همون عکس آنی کاور پیش‌نمایش و انتشار می‌شه.\nاگه کاور نمی‌خوای «-» بفرست تا پست متنی بشه.');
 
     case 'edit_studio':
       return goEditStep('edit_studio',
@@ -4177,11 +3997,7 @@ async function handleCallback(env, origin, cq, ctx) {
       return editKb(coverOptionsKeyboard(d.spoiler));
 
     case 'cover_done':
-      sess.step = 'wm_pos';
-      await saveSession(env, userId, sess);
-      return ask(env, sess,
-        '😈 جای واترمارک کوچیک جانفدا روی کاور کجا باشه؟\nپیش‌فرض بالا چپه ↖️؛ اگه همون خوبه «ادامه» یا «رد کن» رو بزن.',
-        watermarkKeyboard(d.wmPos));
+      return goNewRelease(env, userId, sess);
 
     case 'wm_tl': case 'wm_tr': case 'wm_bl': case 'wm_br':
       d.wmPos = data.slice(3);
@@ -4365,7 +4181,7 @@ async function handleMessage(env, origin, msg, ctx) {
       sess.step = 'cover_opts';
       await saveSession(env, userId, sess);
       return ask(env, sess,
-        '✅ کاور رسید.\n\n🙈 اگه می‌خوای کاور سانسور بشه (اسپویلر تلگرام؛ با یه کلیک باز می‌شه) روشنش کن، پیش‌فرض خاموشه.\nواترمارک کوچیک جانفدا در هر حالت خودکار روی کاور می‌چسبه 😈',
+        '✅ کاور رسید.\n\n🙈 اگه می‌خوای کاور سانسور بشه (اسپویلر تلگرام؛ با یه کلیک باز می‌شه) روشنش کن، پیش‌فرض خاموشه.\nکاور همون‌طور که فرستادی استفاده می‌شه و انتشار معطل پردازش نمی‌مونه.',
         coverOptionsKeyboard(d.spoiler));
     }
 
@@ -4373,7 +4189,7 @@ async function handleMessage(env, origin, msg, ctx) {
       return ask(env, sess, '👆 از دکمه‌های بالا ادامه بده.', coverOptionsKeyboard(d.spoiler));
 
     case 'wm_pos':
-      return ask(env, sess, '👆 جای واترمارک رو با دکمه انتخاب کن و «ادامه» رو بزن.', watermarkKeyboard(d.wmPos));
+      return goNewRelease(env, userId, sess);
 
     case 'new_release':
       return ask(env, sess, '👆 «فیلم جدید» رو با دکمه روشن/خاموش کن و «ادامه» رو بزن.', newReleaseKeyboard(d.newRelease));
@@ -4527,12 +4343,11 @@ async function handleMessage(env, origin, msg, ctx) {
       return updateEditPreviewCaption(env, origin, userId, sess);
 
     case 'edit_preview':
-      return ask(env, sess, sess.previewPending
-        ? '⏳ کاور هنوز در حال پردازشه؛ پیش‌نمایش که اومد از دکمه‌هاش ادامه بده 👀'
-        : '👆 از دکمه‌های زیر پیش‌نمایش ویرایش کن و آخرش «✅ ثبت» رو بزن.');
+      return ask(env, sess,
+        '👆 از دکمه‌های زیر پیش‌نمایش ویرایش کن و آخرش «✅ ثبت» رو بزن.');
 
     case 'processing':
-      return ask(env, sess, '⏳ کاور هنوز در حال پردازشه؛ چند لحظه صبر کن 👀');
+      return startProcessing(env, origin, userId, sess);
 
     case 'preview':
     case 'ready':
@@ -4811,7 +4626,8 @@ async function handleNbExtractDone(env, body) {
   return Response.json({ ok: true, extracted: true });
 }
 
-// Runner (GitHub Actions) reports the processed preview photo file_id here.
+// Runner (GitHub Actions) reports metadata/album results here. Legacy
+// processed-cover callbacks are still accepted, but never gate publish.
 export async function handleRunnerDone(request, env) {
   if (!env.RUNNER_KEY || request.headers.get('x-runner-key') !== env.RUNNER_KEY) {
     return new Response('forbidden', { status: 403 });
@@ -4840,31 +4656,26 @@ export async function handleRunnerDone(request, env) {
     ? await loadDraft(env, draftJobId).catch(() => null) : null;
 
   if (body.kind === 'cover_failed') {
-    const error = String(body.error || 'خطای نامشخص پردازش کاور').slice(0, 500);
-    if (draft && draft.status !== 'published'
-      && (!jobId || draft.coverProcessing?.id === jobId)) {
-      draft.coverProcessing = {
-        ...(draft.coverProcessing || {}), id: jobId || draft.coverProcessing?.id,
-        status: 'failed', error, failedAt: Date.now(),
-      };
+    // Legacy runner failure: cover processing no longer gates anything.
+    // Clear the stale marker and execute any stored choice instantly
+    // with the existing cover photo/URL.
+    if (draft && draft.status !== 'published') {
+      draft.coverProcessing = null;
       await saveDraft(env, draft).catch(() => {});
-      const pending = draft.pendingPublish;
-      const chatId = pending?.chatId || body.chat_id || admins(env)[0];
-      await send(env, chatId,
-        `❌ <b>پردازش کاور ناموفق بود</b>\n🎬 <code>${escapeHtml(queueItemTitle(draft))}</code>\n` +
-        `🔍 خطا: <code>${escapeHtml(error)}</code>\n` +
-        (pending
-          ? 'انتخاب انتشار ذخیره‌شده‌ت سر جاشه؛ تلاش دوباره که موفق بشه خودش انجام می‌شه 👇'
-          : 'با دکمه زیر دوباره تلاش کن یا کاور رو عوض کن 👇'),
-        coverRetryKeyboard(draft.jobId)).catch(() => {});
+      if (draft.pendingPublish) {
+        const pending = draft.pendingPublish;
+        await executeStoredPending(env, env.WORKER_URL || '', draft,
+          pending.userId || body.user_id || admins(env)[0],
+          pending.chatId || body.chat_id || admins(env)[0]);
+      }
     }
     const sess = await loadSession(env, body.user_id).catch(() => null);
-    if (sess && (!jobId || sess.coverJobId === jobId)
-      && (!draftJobId || draftJobId === 'manual' || sess.draftJobId === draftJobId)) {
+    if (sess && (!draftJobId || draftJobId === 'manual'
+      || sess.draftJobId === draftJobId)) {
       sess.previewPending = false;
       await saveSession(env, body.user_id, sess).catch(() => {});
     }
-    return Response.json({ ok: true, failed: true });
+    return Response.json({ ok: true, failed: true, instant: true });
   }
 
   if (!body.file_id) return Response.json({ ok: false, error: 'no_file_id' }, { status: 400 });
@@ -4885,9 +4696,7 @@ export async function handleRunnerDone(request, env) {
       data: { ...data }, caption: buildCaption(data),
       spoiler: !!data.spoiler, photoId: body.file_id,
     };
-    pending = draft.pendingPublish?.coverKey === coverKey
-      ? draft.pendingPublish : null;
-    if (draft.pendingPublish && !pending) draft.pendingPublish = null;
+    pending = draft.pendingPublish || null;
     await saveDraft(env, draft);
   }
 

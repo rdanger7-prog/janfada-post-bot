@@ -205,7 +205,7 @@ const cb = (data) => ({
 });
 const ORIGIN = 'https://janfada-post-bot.r-danger7.workers.dev';
 
-test('flow: cover->spoiler on->wm br->new on->fields->multi dual links->dispatch->publish spoiler', async () => {
+test('flow: cover->spoiler on->new on->fields->multi dual links->instant preview->publish spoiler', async () => {
   const env = mockEnv();
   const calls = [];
   const restore = mockFetch(calls);
@@ -215,8 +215,6 @@ test('flow: cover->spoiler on->wm br->new on->fields->multi dual links->dispatch
     await handleUpdate(msg({ photo: [{ file_id: 'small' }, { file_id: 'COVER1' }] }), env, ORIGIN);
     await handleUpdate(cb('spoiler_toggle'), env, ORIGIN);
     await handleUpdate(cb('cover_done'), env, ORIGIN);
-    await handleUpdate(cb('wm_br'), env, ORIGIN);
-    await handleUpdate(cb('wm_done'), env, ORIGIN);
     await handleUpdate(cb('new_done'), env, ORIGIN); // new-release stays ON (default)
     await handleUpdate(msg({ text: 'Brazzers' }), env, ORIGIN);
     await handleUpdate(msg({ text: 'ZZSeries' }), env, ORIGIN);
@@ -236,26 +234,19 @@ test('flow: cover->spoiler on->wm br->new on->fields->multi dual links->dispatch
     await handleUpdate(cb('dl_done'), env, ORIGIN);
     await handleUpdate(msg({ text: 'قسمت چهارم' }), env, ORIGIN);
 
-    const dispatch = calls.find((c) => c.url.includes('/dispatches'));
-    assert.ok(dispatch, 'github dispatch called');
-    const p = dispatch.body.client_payload;
-    assert.equal(p.cover_file_id, 'COVER1');
-    assert.equal(p.spoiler, undefined);
-    assert.equal(p.wm_pos, 'br:1');
-    assert.match(p.cover_job, /^manual\./);
-    assert.equal(p.blur, undefined, 'no pixel blur anymore');
-    assert.ok(p.caption.startsWith('📅 <code>2026/12/18</code>\n\n📌 Note | نکته: قسمت چهارم\n\n🔥'));
-
+    assert.ok(!calls.some((c) => c.url.includes('/dispatches')),
+      'no cover-processing runner dispatch');
+    const preview = calls.filter((c) => c.url.endsWith('/sendPhoto')).at(-1);
+    assert.equal(preview.body.photo, 'COVER1', 'instant preview uses cover as-is');
+    assert.ok(preview.body.caption.includes('📌 Note | نکته: قسمت چهارم'));
     const sess = JSON.parse(env._store.get(`sess:${U}`));
-    assert.equal(sess.step, 'processing');
+    assert.equal(sess.step, 'preview');
     assert.equal(sess.data.spoiler, true);
-    sess.previewFileId = 'PREVIEW1'; sess.step = 'preview';
-    env._store.set(`sess:${U}`, JSON.stringify(sess));
 
     await handleUpdate(cb('publish'), env, ORIGIN);
     const photo = calls.filter((c) => c.url.endsWith('/sendPhoto')).at(-1);
     assert.equal(photo.body.chat_id, '-1005947719477');
-    assert.equal(photo.body.photo, 'PREVIEW1');
+    assert.equal(photo.body.photo, 'COVER1');
     assert.equal(photo.body.has_spoiler, true);
     const texts = photo.body.reply_markup.inline_keyboard.map((r) => r[0].text);
     assert.deepEqual(texts, [
@@ -310,7 +301,7 @@ test('flow: skip cover -> text-only post, skips everywhere, new-release off, pub
   } finally { restore(); }
 });
 
-test('flow: skip quality -> no downloads; default wm tl + spoiler off in dispatch', async () => {
+test('flow: skip quality -> no downloads; instant cover preview, no dispatch', async () => {
   const env = mockEnv();
   const calls = [];
   const restore = mockFetch(calls);
@@ -318,7 +309,6 @@ test('flow: skip quality -> no downloads; default wm tl + spoiler off in dispatc
     await handleUpdate(cb('new'), env, ORIGIN);
     await handleUpdate(msg({ photo: [{ file_id: 'C1' }] }), env, ORIGIN);
     await handleUpdate(cb('cover_done'), env, ORIGIN);   // spoiler stays OFF
-    await handleUpdate(cb('skip_wm'), env, ORIGIN);      // default top-left kept
     await handleUpdate(cb('new_done'), env, ORIGIN);
     await handleUpdate(msg({ text: 'StudioX' }), env, ORIGIN);
     await handleUpdate(cb('skip_series'), env, ORIGIN);
@@ -329,17 +319,19 @@ test('flow: skip quality -> no downloads; default wm tl + spoiler off in dispatc
     await handleUpdate(msg({ text: 'https://e.com/s' }), env, ORIGIN);
     await handleUpdate(msg({ text: 'https://e.com/t' }), env, ORIGIN);
     await handleUpdate(cb('skip_note'), env, ORIGIN);
-    const p = calls.find((c) => c.url.includes('/dispatches')).body.client_payload;
-    assert.equal(p.spoiler, undefined);
-    assert.equal(p.wm_pos, 'tl:0');
-    assert.ok(!p.caption.includes('📅'), 'date skipped');
-    assert.ok(!p.caption.includes('🎬'), 'title skipped');
+    assert.ok(!calls.some((c) => c.url.includes('/dispatches')),
+      'no cover-processing runner dispatch');
+    const preview = calls.filter((c) => c.url.endsWith('/sendPhoto')).at(-1);
+    assert.equal(preview.body.photo, 'C1');
+    assert.ok(!preview.body.caption.includes('📅'), 'date skipped');
+    assert.ok(!preview.body.caption.includes('🎬'), 'title skipped');
     const sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.step, 'preview');
     assert.deepEqual(sess.data.downloads, []);
   } finally { restore(); }
 });
 
-test('flow: non-admin rejected; dispatch failure diagnostic + retry state', async () => {
+test('flow: non-admin rejected; instant preview needs no GitHub token', async () => {
   const env = mockEnv();
   delete env.GH_TOKEN;
   const calls = [];
@@ -351,7 +343,6 @@ test('flow: non-admin rejected; dispatch failure diagnostic + retry state', asyn
     await handleUpdate(cb('new'), env, ORIGIN);
     await handleUpdate(msg({ photo: [{ file_id: 'C1' }] }), env, ORIGIN);
     await handleUpdate(cb('cover_done'), env, ORIGIN);
-    await handleUpdate(cb('wm_done'), env, ORIGIN);
     await handleUpdate(cb('new_done'), env, ORIGIN);
     await handleUpdate(msg({ text: 'StudioX' }), env, ORIGIN);
     await handleUpdate(cb('skip_series'), env, ORIGIN);
@@ -363,8 +354,8 @@ test('flow: non-admin rejected; dispatch failure diagnostic + retry state', asyn
     await handleUpdate(cb('skip_teaser'), env, ORIGIN);
     await handleUpdate(cb('skip_note'), env, ORIGIN);
     const sess = JSON.parse(env._store.get(`sess:${U}`));
-    assert.equal(sess.step, 'ready');
-    assert.match(calls.at(-1).body.text, /پردازش کاور شروع نشد/);
+    assert.equal(sess.step, 'preview');
+    assert.ok(!calls.some((c) => c.url.includes('/dispatches')));
   } finally { restore(); }
 });
 
@@ -445,7 +436,7 @@ test('publish with stale session caption: rebuilds caption from preview message 
   } finally { restore(); }
 });
 
-test('publish with no photo anywhere: auto-recover re-dispatch once, no dead end', async () => {
+test('publish with no preview photo: source cover publishes instantly, no dispatch', async () => {
   const env = mockEnv();
   const calls = [];
   const restore = mockFetch(calls);
@@ -455,12 +446,13 @@ test('publish with no photo anywhere: auto-recover re-dispatch once, no dead end
       data: { ...base, coverFileId: 'COVER1' },
     }));
     await handleUpdate(cb('publish'), env, ORIGIN);
-    assert.ok(calls.some((c) => c.url.includes('/dispatches')), 're-dispatched cover processing');
-    assert.ok(calls.some((c) => /انتخابت ثبت شد: انتشار فوری/.test(c.body.text || '')));
-    // second immediate click: guarded, no dispatch loop
-    const n = calls.filter((c) => c.url.includes('/dispatches')).length;
-    await handleUpdate(cb('publish'), env, ORIGIN);
-    assert.equal(calls.filter((c) => c.url.includes('/dispatches')).length, n);
+    assert.ok(!calls.some((c) => c.url.includes('/dispatches')),
+      'no cover-processing dispatch');
+    const photo = calls.filter((c) => c.url.endsWith('/sendPhoto')).at(-1);
+    assert.equal(photo.body.photo, 'COVER1');
+    assert.equal(String(photo.body.chat_id), '-1005947719477');
+    assert.ok(!/انتخابت ثبت شد|در حال پردازش/.test(
+      calls.map((c) => c.body.text || '').join('\n')));
   } finally { restore(); }
 });
 
@@ -1204,7 +1196,7 @@ test('downloader-only: links arrive while extracting -> preview auto, meta lands
     assert.equal(sess.step, 'edit_preview', 'preview arrived without resume tap');
     assert.equal(sess.auto.extractPending, true);
     assert.ok(linksComplete(sess.data), '4 links present while waiting');
-    // Meta lands: same preview fills + cover dispatch (FullHD runner).
+    // Meta lands: same preview fills + instant cover photo (no runner).
     const md = [
       'Title: PornPros - Juniper Ren - Wild Ride',
       '![Image 1](https://cdn.example.com/wp-content/uploads/cover.jpg)',
@@ -1219,12 +1211,13 @@ test('downloader-only: links arrive while extracting -> preview auto, meta lands
     assert.equal(sess.data.studio, 'PornPros');
     assert.equal(sess.data.series, 'Cum4k');
     assert.equal(sess.auto.extractPending, false);
-    const coverDispatch = calls.filter((c) => c.url.includes('api.github.com'))
-      .find((c) => c.body.client_payload.kind === 'cover');
-    assert.ok(coverDispatch, 'cover processing dispatched');
-    assert.equal(coverDispatch.body.client_payload.cover_url,
-      'https://cdn.example.com/wp-content/uploads/cover.jpg');
-    const kb = JSON.stringify(coverDispatch.body.client_payload.reply_markup);
+    assert.ok(!calls.some((c) => c.body.client_payload?.kind === 'cover'),
+      'no cover-processing dispatch');
+    const preview = calls.filter((c) => c.url.endsWith('/sendPhoto')).at(-1);
+    assert.equal(preview.body.photo,
+      'https://cdn.example.com/wp-content/uploads/cover.jpg',
+      'instant preview uses NaughtyBlog cover URL as-is');
+    const kb = JSON.stringify(preview.body.reply_markup);
     assert.match(kb, /سانسور/);
     assert.match(kb, /ثبت/);
   } finally { restore(); }
@@ -1569,7 +1562,7 @@ test('phase2 preserve: /cover flow still dispatches cover_maker (not intake)', a
   } finally { restore(); }
 });
 
-test('phase2 edit_cover replace: own photo re-dispatches FullHD+watermark, coverUrl cleared', async () => {
+test('phase2 edit_cover replace: own photo is instant cover, coverUrl cleared', async () => {
   const env = mockEnv(); env.AUTO_KEY = 'autokey';
   const calls = [];
   const restore = mockFetchNb(calls, CUM_HTML);
@@ -1597,11 +1590,9 @@ test('phase2 edit_cover replace: own photo re-dispatches FullHD+watermark, cover
     assert.equal(sess.data.coverFileId, 'MYCOVER');
     assert.equal(sess.data.coverUrl, '');
     const dispatches = calls.filter((c) => c.url.includes('/dispatches'));
-    assert.equal(dispatches.length, before + 1);
-    const payload = dispatches.at(-1).body.client_payload;
-    assert.equal(payload.cover_file_id, 'MYCOVER');
-    assert.equal(payload.cover_url, '');
-    assert.equal(payload.wm_pos, 'tl:0');
+    assert.equal(dispatches.length, before, 'no cover-processing dispatch');
+    const preview = calls.filter((c) => c.url.endsWith('/sendPhoto')).at(-1);
+    assert.equal(preview.body.photo, 'MYCOVER', 'replaced cover previews instantly');
     const rec = JSON.parse(env._store.get(metaKey(sess.auto.filmKey)));
     assert.equal(rec.edited, true);
     assert.equal(rec.meta.coverFileId, 'MYCOVER');
@@ -2257,123 +2248,94 @@ test('cover loop fix: stored draft photo publishes/schedules with preview photo 
   } finally { restore(); }
 });
 
-test('cover loop fix: publish choice while processing auto-publishes on runner done', async () => {
-  const env = mockEnv(); env.RUNNER_KEY = 'runnerkey'; env.WORKER_URL = ORIGIN;
-  const calls = []; const restore = mockFetch(calls);
+test('instant cover: unprocessed cover URL publishes now with no dispatch/wait', async () => {
+  const env = mockEnv(); const calls = []; const restore = mockFetch(calls);
   try {
-    seedDraft(env, { jobId: 'qpendingnow', meta: coverMeta('Pending Now') });
-    await handleUpdate(cb('queue_open:qpendingnow'), env, ORIGIN);
-    const dispatch = calls.find((c) => c.url.includes('/dispatches'));
-    assert.ok(dispatch.body.client_payload.cover_job.startsWith('qpendingnow.'));
+    seedDraft(env, {
+      jobId: 'qinstantnow', meta: coverMeta('Instant Now'),
+      coverProcessing: { id: 'old', status: 'processing', lastDispatchAt: Date.now() },
+    });
+    await handleUpdate(cb('queue_open:qinstantnow'), env, ORIGIN);
+    const preview = calls.filter((c) => c.url.endsWith('/sendPhoto')).at(-1);
+    assert.equal(preview.body.photo, 'https://img.example.com/cover.jpg');
     await handleUpdate(cb('edit_submit'), env, ORIGIN);
     await handleUpdate(cb('queue_choice_now'), env, ORIGIN);
-    let draft = getDraft(env, 'qpendingnow');
-    assert.equal(draft.pendingPublish.action, 'now', 'choice stored');
-    assert.match(sentTexts(calls), /انتخابت ثبت شد: انتشار فوری/);
-    assert.ok(!/عکس پیش‌نمایش پیدا نشد|پیش‌نمایش جدید که اومد دوباره/.test(sentTexts(calls)),
-      'no tap-again loop');
-    assert.equal(channelSends(calls).length, 0, 'not published before cover');
-    const res = await runnerDone(env, {
-      kind: 'cover', user_id: String(U), chat_id: String(CHAT),
-      cover_job: dispatch.body.client_payload.cover_job,
-      file_id: 'PHOTO_PENDING', message_id: 999,
-    });
-    assert.equal(res.status, 200);
-    draft = getDraft(env, 'qpendingnow');
-    assert.equal(draft.status, 'published', 'auto-published without second tap');
-    assert.equal(draft.coverPhotoId, 'PHOTO_PENDING');
+    const draft = getDraft(env, 'qinstantnow');
+    assert.equal(draft.status, 'published');
     assert.equal(draft.pendingPublish, null);
-    assert.equal(channelSends(calls).length, 1);
-    assert.equal(channelSends(calls)[0].body.photo, 'PHOTO_PENDING');
+    assert.equal(channelSends(calls).at(-1).body.photo,
+      'https://img.example.com/cover.jpg');
+    assert.ok(!calls.some((c) => c.body.client_payload?.kind === 'cover'));
+    assert.ok(!/انتخابت ثبت شد|در حال پردازش|فول‌اچ‌دی/.test(sentTexts(calls)));
   } finally { restore(); }
 });
 
-test('cover loop fix: schedule choice while processing auto-schedules on runner done', async () => {
-  const env = mockEnv(); env.RUNNER_KEY = 'runnerkey'; env.WORKER_URL = ORIGIN;
-  const calls = []; const restore = mockFetch(calls);
+test('instant cover: unprocessed cover URL schedules with no dispatch/wait', async () => {
+  const env = mockEnv(); const calls = []; const restore = mockFetch(calls);
   try {
-    seedDraft(env, { jobId: 'qpendingsched', meta: coverMeta('Pending Sched') });
-    await handleUpdate(cb('queue_open:qpendingsched'), env, ORIGIN);
-    const coverJob = calls.find((c) => c.url.includes('/dispatches'))
-      .body.client_payload.cover_job;
+    seedDraft(env, { jobId: 'qinstantsched', meta: coverMeta('Instant Sched') });
+    await handleUpdate(cb('queue_open:qinstantsched'), env, ORIGIN);
     await handleUpdate(cb('edit_submit'), env, ORIGIN);
     await handleUpdate(cb('queue_choice_schedule'), env, ORIGIN);
-    assert.equal(getDraft(env, 'qpendingsched').pendingPublish.action, 'schedule');
-    assert.equal(channelSends(calls).length, 0);
-    await runnerDone(env, {
-      kind: 'cover', user_id: String(U), chat_id: String(CHAT),
-      cover_job: coverJob, file_id: 'PHOTO_SCHED', message_id: 1000,
-    });
-    const draft = getDraft(env, 'qpendingsched');
+    const draft = getDraft(env, 'qinstantsched');
     assert.equal(draft.publishState, 'scheduled');
     assert.ok(draft.scheduledAt > Date.now());
-    assert.equal(draft.publishData.photoId, 'PHOTO_SCHED');
+    assert.equal(draft.publishData.photoId, 'https://img.example.com/cover.jpg');
     assert.equal(draft.pendingPublish, null);
     assert.equal(channelSends(calls).length, 0, 'scheduled, not published now');
+    assert.ok(!calls.some((c) => c.body.client_payload?.kind === 'cover'));
     assert.match(sentTexts(calls), /رفت تو صف زمان‌بندی/);
   } finally { restore(); }
 });
 
-test('cover loop fix: cover failure keeps pending, diag + retry/replace, retry publishes', async () => {
+test('instant cover: legacy pending choice + cover failure executes now', async () => {
   const env = mockEnv(); env.RUNNER_KEY = 'runnerkey'; env.WORKER_URL = ORIGIN;
   const calls = []; const restore = mockFetch(calls);
   try {
-    seedDraft(env, { jobId: 'qcoverfail', meta: coverMeta('Cover Fail') });
-    await handleUpdate(cb('queue_open:qcoverfail'), env, ORIGIN);
-    const coverJob = calls.find((c) => c.url.includes('/dispatches'))
-      .body.client_payload.cover_job;
-    await handleUpdate(cb('edit_submit'), env, ORIGIN);
-    await handleUpdate(cb('queue_choice_now'), env, ORIGIN);
-    await runnerDone(env, {
+    const data = coverData('Legacy Pending');
+    seedDraft(env, {
+      jobId: 'qlegacy', meta: coverMeta('Legacy Pending'),
+      coverProcessing: { id: 'oldjob', status: 'processing' },
+      pendingPublish: {
+        action: 'now', data, caption: buildCaption(data), spoiler: false,
+        coverKey: '|https://img.example.com/cover.jpg|tl',
+        userId: String(U), chatId: CHAT, requestedAt: Date.now() - 60000,
+      },
+      publishData: { data, caption: buildCaption(data), photoId: '', spoiler: false },
+    });
+    const res = await runnerDone(env, {
       kind: 'cover_failed', user_id: String(U), chat_id: String(CHAT),
-      cover_job: coverJob, error: 'cover download 403',
+      cover_job: 'qlegacy.oldjob', error: 'runner timeout',
     });
-    let draft = getDraft(env, 'qcoverfail');
-    assert.equal(draft.coverProcessing.status, 'failed');
-    assert.equal(draft.pendingPublish.action, 'now', 'choice survives failure');
-    assert.match(sentTexts(calls), /پردازش کاور ناموفق بود/);
-    assert.match(sentTexts(calls), /cover download 403/);
-    assert.ok(lastKb(calls).some((b) => b.callback_data === 'cover_retry:qcoverfail'));
-    assert.ok(lastKb(calls).some((b) => b.callback_data === 'cover_replace:qcoverfail'));
-    const before = calls.filter((c) => c.url.includes('/dispatches')).length;
-    await handleUpdate(cb('cover_retry:qcoverfail'), env, ORIGIN);
-    const retryDispatch = calls.filter((c) => c.url.includes('/dispatches')).at(-1);
-    assert.equal(calls.filter((c) => c.url.includes('/dispatches')).length, before + 1);
-    await runnerDone(env, {
-      kind: 'cover', user_id: String(U), chat_id: String(CHAT),
-      cover_job: retryDispatch.body.client_payload.cover_job,
-      file_id: 'PHOTO_RETRY', message_id: 1001,
-    });
-    draft = getDraft(env, 'qcoverfail');
-    assert.equal(draft.status, 'published');
-    assert.equal(channelSends(calls).at(-1).body.photo, 'PHOTO_RETRY');
+    assert.equal(res.status, 200);
+    const draft = getDraft(env, 'qlegacy');
+    assert.equal(draft.status, 'published', 'stored choice rescued instantly');
+    assert.equal(draft.pendingPublish, null);
+    assert.equal(channelSends(calls).at(-1).body.photo,
+      'https://img.example.com/cover.jpg');
+    assert.ok(!/پردازش کاور ناموفق/.test(sentTexts(calls)));
   } finally { restore(); }
 });
 
-test('cover loop fix: cron rescues stuck queue item and heals from live session', async () => {
+test('instant cover: cron executes legacy pending choices, no dispatch', async () => {
   const env = mockEnv(); env.RUNNER_KEY = 'runnerkey'; env.WORKER_URL = ORIGIN;
   const calls = []; const restore = mockFetch(calls);
   try {
-    const data = coverData('Stuck Film');
+    const data = coverData('Cron Pending');
     seedDraft(env, {
-      jobId: 'qstuck', status: 'active', meta: coverMeta('Stuck Film'),
-      publishData: { data, caption: 'x', photoId: '', spoiler: false },
+      jobId: 'qcronpending', status: 'active', meta: coverMeta('Cron Pending'),
+      coverProcessing: { id: 'old', status: 'processing', lastDispatchAt: 0 },
+      pendingPublish: {
+        action: 'now', data, caption: buildCaption(data), spoiler: false,
+        userId: String(U), chatId: CHAT, requestedAt: Date.now() - 60000,
+      },
+      publishData: { data, caption: buildCaption(data), photoId: '', spoiler: false },
     });
-    seedDraft(env, {
-      jobId: 'qheal', status: 'active', meta: coverMeta('Heal Film'),
-      publishData: { data: coverData('Heal Film'), caption: 'y', photoId: '', spoiler: false },
-    });
-    env._store.set(`sess:${U}`, JSON.stringify({
-      step: 'edit_preview', chatId: CHAT, draftJobId: 'qheal',
-      data: coverData('Heal Film'), previewFileId: 'PHOTO_HEAL',
-      previewCoverKey: '|https://img.example.com/cover.jpg|tl',
-    }));
     const out = await driveCoverPending(env);
-    assert.equal(out.dispatched, 1, 'only stuck item dispatched');
-    assert.equal(getDraft(env, 'qheal').coverPhotoId, 'PHOTO_HEAL',
-      'session photo persisted to draft');
-    const dispatch = calls.find((c) => c.url.includes('/dispatches'));
-    assert.ok(dispatch.body.client_payload.cover_job.startsWith('qstuck.'));
-    assert.equal(getDraft(env, 'qstuck').coverProcessing.status, 'processing');
+    assert.deepEqual(out, { executed: 1, dispatched: 0 });
+    assert.equal(getDraft(env, 'qcronpending').status, 'published');
+    assert.equal(channelSends(calls).at(-1).body.photo,
+      'https://img.example.com/cover.jpg');
+    assert.ok(!calls.some((c) => c.url.includes('/dispatches')));
   } finally { restore(); }
 });
