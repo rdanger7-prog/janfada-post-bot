@@ -504,8 +504,43 @@ def test_process_cover_phase2():
     assert "Mozilla" in seen["headers"]["User-Agent"]
     assert seen["headers"]["Referer"].startswith("https://www.naughtyblog")
 
+def test_process_cover_job_contract():
+    """cover_job routes runner result to its draft; wm_pos carries spoiler."""
+    import os
+    import process_cover as pc
+    sent = {}
+    orig_load = pc.load_cover
+    orig_tg = pc.tg_api
+    orig_post = pc.requests.post
+    os.environ["BOT_TOKEN"] = "test"
+    os.environ["RUNNER_KEY"] = "rk"
+    pc.load_cover = lambda payload, token: (Image.new("RGB", (800, 450)), "800x450")
+    def fake_tg(token, method, **kw):
+        sent[method] = kw
+        if method == "sendPhoto":
+            return {"message_id": 55, "photo": [{"file_id": "PHOTO1"}]}
+        return {}
+    class _Resp:
+        status_code = 200
+    pc.tg_api = fake_tg
+    pc.requests.post = lambda url, json=None, headers=None, timeout=None: (
+        sent.update(done_url=url, done=json), _Resp())[1]
+    try:
+        pc.run_job({
+            "chat_id": "1", "user_id": "2", "caption": "cap",
+            "cover_job": "draft123.job456", "wm_pos": "br:1",
+            "base": "https://example.workers.dev", "reply_markup": None,
+        })
+    finally:
+        pc.load_cover = orig_load
+        pc.tg_api = orig_tg
+        pc.requests.post = orig_post
+    assert sent["sendPhoto"]["data"]["has_spoiler"] == "true"
+    assert sent["done"]["cover_job"] == "draft123.job456"
+    assert sent["done"]["file_id"] == "PHOTO1"
+
 if __name__ == "__main__":
-    test_parse(); test_extract(); test_compose(); test_pick_and_diag(); test_strict_and_parse2(); test_sweet_lika(); test_diag_detail(); test_final_fix(); test_caption_and_chunks(); test_principled_fix(); test_gallery_links_and_jina(); test_worker_fetch_first(); test_quality_fix(); test_album_links_message(); test_process_cover_phase2()
+    test_parse(); test_extract(); test_compose(); test_pick_and_diag(); test_strict_and_parse2(); test_sweet_lika(); test_diag_detail(); test_final_fix(); test_caption_and_chunks(); test_principled_fix(); test_gallery_links_and_jina(); test_worker_fetch_first(); test_quality_fix(); test_album_links_message(); test_process_cover_phase2(); test_process_cover_job_contract()
     print("cover_maker tests OK")
 
 

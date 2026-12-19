@@ -191,10 +191,16 @@ def load_cover(payload, token):
 def run_job(payload: dict) -> None:
     token = os.environ["BOT_TOKEN"]
     chat_id = payload["chat_id"]
+    # wm_pos may carry the spoiler flag as "tl:1" (payload property cap:
+    # cover_job replaced the old separate spoiler field). Old payloads
+    # with a separate spoiler field keep working.
+    wm_raw = str(payload.get("wm_pos") or "tl")
+    wm_pos, _, wm_spoiler = wm_raw.partition(":")
+    spoiler = payload.get("spoiler") == "1" or wm_spoiler == "1"
     try:
         cover, source_size = load_cover(payload, token)
         print(f"cover source {source_size} -> Full HD {TARGET_WIDTH}px")
-        out = process_cover(cover, watermark=load_watermark(), wm_pos=payload.get("wm_pos") or "tl")
+        out = process_cover(cover, watermark=load_watermark(), wm_pos=wm_pos or "tl")
         buf = io.BytesIO()
         save_jpeg(out, buf)
         buf.seek(0)
@@ -209,7 +215,7 @@ def run_job(payload: dict) -> None:
             # has stored the preview file_id (see below), so «انتشار» can
             # never be pressed before the Worker knows the photo.
         }
-        if payload.get("spoiler") == "1":
+        if spoiler:
             photo_data["has_spoiler"] = "true"  # tap-to-reveal censor, like Hot Kompani
         msg = tg_api(
             token, "sendPhoto",
@@ -224,6 +230,8 @@ def run_job(payload: dict) -> None:
             r = requests.post(
                 payload["base"].rstrip("/") + "/runner/done",
                 json={"kind": "cover", "user_id": payload["user_id"],
+                      "chat_id": chat_id,
+                      "cover_job": payload.get("cover_job") or "",
                       "file_id": file_id, "message_id": msg["message_id"],
                       "source_size": source_size},
                 headers={"X-Runner-Key": os.environ.get("RUNNER_KEY", "")},
@@ -240,19 +248,47 @@ def run_job(payload: dict) -> None:
         print("preview sent + buttons attached OK")
     except Exception as e:  # diagnostic to admin, never fake success
         traceback.print_exc()
-        try:
-            tg_api(token, "sendMessage", data={
-                "chat_id": chat_id,
-                "text": "❌ پردازش کاور ناموفق بود.\n🔍 خطا: <code>"
-                        + str(e).replace("&", "&amp;").replace("<", "&lt;")[:300] + "</code>",
-                "parse_mode": "HTML",
-                "reply_markup": json.dumps({"inline_keyboard": [
-                    [{"text": "🔁 تلاش دوباره", "callback_data": "retry_preview", "style": "primary"}],
-                    [{"text": "❌ لغو", "callback_data": "cancel", "style": "danger"}],
-                ]}),
-            })
-        except Exception:
-            traceback.print_exc()
+        cover_job = str(payload.get("cover_job") or "")
+        draft_id = cover_job.rpartition(".")[0]
+        reported = False
+        if cover_job and payload.get("base"):
+            try:
+                r = requests.post(
+                    payload["base"].rstrip("/") + "/runner/done",
+                    json={"kind": "cover_failed", "user_id": payload["user_id"],
+                          "chat_id": chat_id, "cover_job": cover_job,
+                          "error": str(e)[:500]},
+                    headers={"X-Runner-Key": os.environ.get("RUNNER_KEY", "")},
+                    timeout=30,
+                )
+                reported = r.status_code == 200
+                print(f"worker cover_failed HTTP {r.status_code}")
+            except Exception as re_:
+                print(f"worker cover_failed report failed: {re_}")
+        if not reported:
+            try:
+                if draft_id and draft_id != "manual":
+                    kb = {"inline_keyboard": [
+                        [{"text": "🔁 تلاش دوباره پردازش کاور",
+                          "callback_data": f"cover_retry:{draft_id}", "style": "success"}],
+                        [{"text": "🖼 تعویض کاور",
+                          "callback_data": f"cover_replace:{draft_id}", "style": "primary"},
+                         {"text": "🗓 صف انتشار", "callback_data": "queue_list"}],
+                    ]}
+                else:
+                    kb = {"inline_keyboard": [
+                        [{"text": "🔁 تلاش دوباره", "callback_data": "retry_preview", "style": "primary"}],
+                        [{"text": "❌ لغو", "callback_data": "cancel", "style": "danger"}],
+                    ]}
+                tg_api(token, "sendMessage", data={
+                    "chat_id": chat_id,
+                    "text": "❌ پردازش کاور ناموفق بود.\n🔍 خطا: <code>"
+                            + str(e).replace("&", "&amp;").replace("<", "&lt;")[:300] + "</code>",
+                    "parse_mode": "HTML",
+                    "reply_markup": json.dumps(kb),
+                })
+            except Exception:
+                traceback.print_exc()
         sys.exit(1)
 
 

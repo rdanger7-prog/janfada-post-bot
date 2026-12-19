@@ -830,10 +830,91 @@ function freshData() {
   };
 }
 
+// Processed-cover identity: the runner result belongs to one exact
+// cover source + watermark corner. It is persisted on the draft itself
+// (coverPhotoId/coverPhotoKey), never only in the single user session:
+// opening another queue item must not lose or cross-wire this photo.
+export function coverSourceKey(data = {}) {
+  if (!data.coverFileId && !data.coverUrl) return '';
+  return [
+    data.coverFileId || '', data.coverUrl || '',
+    WM_POSITIONS.includes(data.wmPos) ? data.wmPos : 'tl',
+  ].join('|');
+}
+
+export function storedCoverPhotoId(draft, data = {}) {
+  if (!draft) return '';
+  const key = coverSourceKey(data);
+  if (!key) return '';
+  if (draft.coverPhotoId && draft.coverPhotoKey === key) return draft.coverPhotoId;
+  const pd = draft.publishData;
+  if (pd?.photoId && coverSourceKey(pd.data || {}) === key) return pd.photoId;
+  return '';
+}
+
+function draftDataSnapshot(draft) {
+  if (draft?.pendingPublish?.data) return { ...freshData(), ...draft.pendingPublish.data };
+  if (draft?.publishData?.data) return { ...freshData(), ...draft.publishData.data };
+  const meta = draft?.meta || {};
+  return {
+    ...freshData(),
+    studio: meta.studio || '', series: meta.series || '',
+    title: meta.title || draft?.title || '', stars: meta.stars || [],
+    date: meta.date || '', coverUrl: meta.coverUrl || '',
+    coverFileId: meta.coverFileId || '', newRelease: meta.newRelease !== false,
+    note: meta.note || '', spoiler: !!meta.spoiler, wmPos: meta.wmPos || 'tl',
+    screenshots: draft?.links?.screenshot || '', teaser: draft?.links?.teaser || '',
+    qualityMode: 'single',
+    downloads: [{
+      label: draft?.label || '', fileUrl: draft?.links?.video || '',
+      directUrl: draft?.links?.direct || '',
+    }],
+  };
+}
+
+const coverRetryKeyboard = (draftJobId) => ({ inline_keyboard: [
+  [btn('🔁 تلاش دوباره پردازش کاور', `cover_retry:${draftJobId}`, 'success')],
+  [btn('🖼 تعویض کاور', `cover_replace:${draftJobId}`, 'primary'),
+   btn('🗓 صف انتشار', 'queue_list')],
+] });
+
 // ---------------------------------------------------------------- dispatch
 async function dispatchCover(env, origin, userId, sess, opts = {}) {
+  const coverKey = coverSourceKey(sess.data);
+  const jobId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  const coverJob = `${sess.draftJobId || 'manual'}.${jobId}`;
+  sess.coverJobId = jobId;
+  sess.previewCoverKey = coverKey;
+  sess.previewPending = true;
+  sess.coverDispatchAt = Date.now();
+  let draft = null;
+  if (sess.draftJobId) {
+    draft = await loadDraft(env, sess.draftJobId).catch(() => null);
+    if (draft && draft.status !== 'published') {
+      const prev = draft.coverProcessing || {};
+      draft.coverProcessing = {
+        id: jobId, coverKey, status: 'processing',
+        startedAt: prev.coverKey === coverKey ? (prev.startedAt || Date.now()) : Date.now(),
+        lastDispatchAt: Date.now(),
+        attempts: (prev.coverKey === coverKey ? (prev.attempts || 0) : 0) + 1,
+        error: '',
+      };
+      await saveDraft(env, draft).catch(() => {});
+    }
+  }
+  const fail = async (error) => {
+    sess.previewPending = false;
+    if (draft && draft.coverProcessing?.id === jobId) {
+      draft.coverProcessing = {
+        ...draft.coverProcessing, status: 'failed', error,
+        failedAt: Date.now(),
+      };
+      await saveDraft(env, draft).catch(() => {});
+    }
+    return { ok: false, error, coverJob };
+  };
   if (!env.GH_TOKEN || !env.GH_REPO) {
-    return { ok: false, error: 'GH_TOKEN یا GH_REPO روی ورکر تنظیم نشده است.' };
+    return fail('GH_TOKEN یا GH_REPO روی ورکر تنظیم نشده است.');
   }
   const r = await fetch(`${GH_API}/repos/${env.GH_REPO}/dispatches`, {
     method: 'POST',
@@ -855,16 +936,18 @@ async function dispatchCover(env, origin, userId, sess, opts = {}) {
         // cover with his own photo. NOTE: GitHub client_payload allows at
         // most 10 top-level properties — this payload is exactly 10.
         cover_url: sess.data.coverFileId ? '' : (opts.coverUrl ?? sess.data.coverUrl ?? ''),
-        spoiler: sess.data.spoiler ? '1' : '0',
-        wm_pos: WM_POSITIONS.includes(sess.data.wmPos) ? sess.data.wmPos : 'tl',
+        // Still exactly 10 payload properties: spoiler rides in wm_pos
+        // ("tl:1") so cover_job can route the runner result to its draft.
+        cover_job: coverJob,
+        wm_pos: `${WM_POSITIONS.includes(sess.data.wmPos) ? sess.data.wmPos : 'tl'}:${sess.data.spoiler ? '1' : '0'}`,
         caption: sess.caption,
         reply_markup: opts.replyMarkup || null,
         base: origin,
       },
     }),
   });
-  if (r.status === 204) return { ok: true };
-  return { ok: false, error: `GitHub dispatch HTTP ${r.status}: ${(await r.text()).slice(0, 200)}` };
+  if (r.status === 204) return { ok: true, coverJob };
+  return fail(`GitHub dispatch HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`);
 }
 
 async function dispatchCoverMaker(env, origin, payload) {
@@ -1398,6 +1481,7 @@ function kickJob(env, origin, kind, nonce, ctx) {
 
 // Per-minute cron driver: advance any running backup/restore job one batch.
 export async function driveJobs(env) {
+  await driveCoverPending(env).catch((e) => console.error(`cover pending: ${e.message}`));
   await driveQueue(env).catch((e) => console.error(`queue publish: ${e.message}`));
   await driveCaptchaRetries(env).catch((e) => console.error(`captcha retries: ${e.message}`));
   await driveCoverWatches(env, env.WORKER_URL || '').catch((e) => console.error(`cover watches: ${e.message}`));
@@ -1985,7 +2069,8 @@ async function activateDraft(env, userId, chatId, draft, origin, opts = {}) {
       fromQueue: !!opts.fromQueue,
       scheduledAt: draft.publishState === 'scheduled' ? draft.scheduledAt : null,
       publishError: draft.publishState === 'error' ? (draft.publishError || 'خطای انتشار') : '',
-      previewFileId: draft.publishData?.photoId || '',
+      previewFileId: '',
+      previewCoverKey: '',
       auto: {
         filmKey: draft.filmKey || '',
         nbUrl: draft.nbUrl || '',
@@ -1997,12 +2082,13 @@ async function activateDraft(env, userId, chatId, draft, origin, opts = {}) {
         extractPending: !draft.meta && !failed,
         extractDiag: draft.metaError || '',
       },
-      data: draft.publishData?.data
-        ? { ...freshData(), ...draft.publishData.data }
-        : dataFromMeta(meta, draft.waitingMagnet ? null
-          : { ...draft.links, label: draft.label || '' }),
+      data: draftDataSnapshot(draft),
     };
     if (!sess.data.title && draft.title) sess.data.title = draft.title;
+    sess.previewFileId = storedCoverPhotoId(draft, sess.data);
+    sess.previewCoverKey = sess.previewFileId ? coverSourceKey(sess.data) : '';
+    sess.previewIsPhoto = !!sess.previewFileId;
+    sess.previewPending = false;
     await saveSession(env, userId, sess);
     if (!draft.waitingMagnet) draft.status = 'active';
     draft.claimedBy = String(userId);
@@ -2022,6 +2108,7 @@ async function activateDraft(env, userId, chatId, draft, origin, opts = {}) {
       await send(env, chatId,
         `⚠️ این مشخصات پیدا نشد: <b>${escapeHtml(missingText(meta.missing))}</b>\nبا دکمه‌های زیر پیش‌نمایش می‌تونی کاملشون کنی 👇`);
     }
+    if (opts.render === false) return sess;
     return renderEditPreview(env, origin, userId, sess, { forceNew: true });
   }
   const sess = {
@@ -2213,15 +2300,29 @@ async function syncMetaFromSession(env, userId, sess) {
         missing: computeMissing(d, { underCover: false }),
       };
       draft.title = d.title || draft.title;
-      if (draft.publishData) {
-        const coverChanged = draft.publishData.data?.coverFileId !== d.coverFileId
-          || draft.publishData.data?.coverUrl !== d.coverUrl;
+      const coverKey = coverSourceKey(d);
+      const storedPhoto = storedCoverPhotoId(draft, d)
+        || ((!sess.previewCoverKey || sess.previewCoverKey === coverKey) ? sess.previewFileId : '');
+      if (storedPhoto) {
+        draft.coverPhotoId = storedPhoto;
+        draft.coverPhotoKey = coverKey;
+      } else if (draft.coverPhotoKey !== coverKey) {
+        draft.coverPhotoId = '';
+        draft.coverPhotoKey = '';
+      }
+      if (draft.publishData || draft.pendingPublish) {
         draft.publishData = {
-          ...draft.publishData,
+          ...(draft.publishData || {}),
           data: { ...d },
           caption: buildCaption(d),
           spoiler: !!d.spoiler,
-          photoId: coverChanged ? '' : (sess.previewFileId || draft.publishData.photoId || ''),
+          photoId: storedPhoto || '',
+        };
+      }
+      if (draft.pendingPublish) {
+        draft.pendingPublish = {
+          ...draft.pendingPublish, data: { ...d },
+          caption: buildCaption(d), spoiler: !!d.spoiler, coverKey,
         };
       }
       await saveDraft(env, draft).catch(() => {});
@@ -2248,7 +2349,38 @@ async function renderEditPreview(env, origin, userId, sess, opts = {}) {
   sess.caption = buildCaption(d);
   const kb = editPreviewKeyboard(d, linksComplete(d), previewOpts(sess));
   const hasCover = !!(d.coverFileId || d.coverUrl);
+  const coverKey = coverSourceKey(d);
+  if (sess.previewFileId && sess.previewCoverKey && sess.previewCoverKey !== coverKey) {
+    sess.previewFileId = '';
+    sess.previewMsgId = null;
+    sess.previewIsPhoto = false;
+  }
+  if (hasCover && !sess.previewFileId && sess.draftJobId) {
+    const draft = await loadDraft(env, sess.draftJobId).catch(() => null);
+    sess.previewFileId = storedCoverPhotoId(draft, d);
+    if (sess.previewFileId) sess.previewCoverKey = coverKey;
+  }
   if (hasCover && captionVisibleLength(sess.caption) <= CAPTION_LIMIT) {
+    if (sess.previewFileId && opts.forceNew) {
+      try {
+        const msg = await tg(env, 'sendPhoto', {
+          chat_id: sess.chatId, photo: sess.previewFileId,
+          caption: captionVisibleLength(sess.caption) <= 990
+            ? `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}` : sess.caption,
+          parse_mode: 'HTML', ...(d.spoiler ? { has_spoiler: true } : {}),
+          reply_markup: kb,
+        });
+        sess.previewMsgId = msg?.message_id || null;
+        sess.previewIsPhoto = true;
+        sess.previewPending = false;
+        await saveSession(env, userId, sess);
+        return;
+      } catch (e) {
+        console.error(`stored preview send: ${e.message}`);
+        sess.previewFileId = '';
+        sess.previewCoverKey = '';
+      }
+    }
     if (sess.previewFileId && sess.previewMsgId && !opts.forceNew) {
       try {
         await tg(env, 'editMessageCaption', {
@@ -2272,7 +2404,8 @@ async function renderEditPreview(env, origin, userId, sess, opts = {}) {
     }
     sess.previewPending = false;
     await send(env, sess.chatId,
-      `⚠️ پردازش کاور شروع نشد؛ پیش‌نمایش متنی رو می‌فرستم.\n🔍 خطا: <code>${escapeHtml(res.error)}</code>`);
+      `⚠️ پردازش کاور شروع نشد؛ پیش‌نمایش متنی رو می‌فرستم.\n🔍 خطا: <code>${escapeHtml(res.error)}</code>`,
+      sess.draftJobId ? coverRetryKeyboard(sess.draftJobId) : undefined);
   } else if (hasCover) {
     await send(env, sess.chatId,
       '⚠️ کپشن از سقف کپشن عکس تلگرام بلندتره؛ پی‌نوشت رو کوتاه کن. فعلاً پیش‌نمایش متنیه.');
@@ -2316,6 +2449,115 @@ async function updateEditPreviewCaption(env, origin, userId, sess) {
   return renderEditPreview(env, origin, userId, sess, { forceNew: !!sess.previewMsgId });
 }
 
+// Carter's publish choice while the cover is still processing is
+// stored on the draft; the runner callback executes it automatically.
+// No «دوباره بزن» loop, and the choice survives session replacement.
+async function ensureCoverProcessing(env, origin, userId, chatId, draft, data, caption) {
+  const stored = storedCoverPhotoId(draft, data);
+  if (stored) return { ok: true, photoId: stored, already: true };
+  const coverKey = coverSourceKey(data);
+  const proc = draft.coverProcessing || {};
+  if (proc.status === 'processing' && proc.coverKey === coverKey
+    && Date.now() - (proc.lastDispatchAt || 0) < 4 * 60 * 1000) {
+    return { ok: true, processing: true, already: true };
+  }
+  const sess = {
+    step: 'edit_preview', chatId, draftJobId: draft.jobId, editFlow: true,
+    data: { ...data }, caption: caption || buildCaption(data),
+    auto: { filmKey: draft.filmKey || '', nbUrl: draft.nbUrl || '' },
+    scheduledAt: draft.publishState === 'scheduled' ? draft.scheduledAt : null,
+    publishError: draft.publishState === 'error' ? (draft.publishError || '') : '',
+  };
+  const kb = editPreviewKeyboard(data, linksComplete(data), previewOpts(sess));
+  return dispatchCover(env, origin, userId, sess, { replyMarkup: kb });
+}
+
+async function queuePendingPublish(env, origin, userId, chatId, draft, data, action, opts = {}) {
+  const caption = buildCaption(data);
+  draft.pendingPublish = {
+    action, data: { ...data }, caption, spoiler: !!data.spoiler,
+    coverKey: coverSourceKey(data), userId: String(userId), chatId,
+    requestedAt: Date.now(),
+  };
+  draft.publishData = {
+    data: { ...data }, caption, spoiler: !!data.spoiler,
+    photoId: storedCoverPhotoId(draft, data),
+  };
+  draft.publishError = '';
+  await saveDraft(env, draft);
+  const res = await ensureCoverProcessing(
+    env, origin, userId, chatId, draft, data, caption);
+  if (!opts.silent) {
+    const actionFa = action === 'schedule' ? 'زمان‌بندی انتشار' : 'انتشار فوری';
+    if (res.ok) {
+      await send(env, chatId,
+        `✅ <b>انتخابت ثبت شد: ${actionFa}</b>\n` +
+        '⏳ کاور فول‌اچ‌دی در حال پردازشه؛ به محض آماده شدن، همین انتخاب خودکار انجام می‌شه و لازم نیست دوباره بزنی 👀',
+        { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] });
+    } else {
+      await send(env, chatId,
+        `✅ <b>انتخابت ثبت شد: ${actionFa}</b>\n` +
+        `❌ ولی پردازش کاور شروع نشد.\n🔍 خطا: <code>${escapeHtml(res.error)}</code>\n` +
+        'با دکمه زیر دوباره تلاش کن یا کاور رو عوض کن؛ انتخابت سر جاش می‌مونه 👇',
+        coverRetryKeyboard(draft.jobId));
+    }
+  }
+  return res;
+}
+
+async function scheduleDraft(env, draft, userId, chatId) {
+  const fresh = await loadDraft(env, draft.jobId).catch(() => null) || draft;
+  if (fresh.status === 'published') return { skipped: 'published' };
+  fresh.publishError = '';
+  let slot;
+  if (fresh.publishState === 'scheduled' && fresh.scheduledAt) {
+    slot = fresh.scheduledAt;
+  } else {
+    const [drafts, settings] = await Promise.all([
+      listQueueDrafts(env), loadQueueSettings(env),
+    ]);
+    slot = nextSlotAt({
+      now: Date.now(), intervalMin: settings.intervalMin,
+      startAt: settings.startAt,
+      scheduledAts: drafts.filter((x) => x.jobId !== fresh.jobId
+        && x.publishState === 'scheduled').map((x) => x.scheduledAt),
+    });
+    fresh.scheduledAt = slot;
+  }
+  fresh.publishState = 'scheduled';
+  fresh.pendingPublish = null;
+  await saveDraft(env, fresh);
+  if (userId) {
+    const cur = await loadSession(env, userId).catch(() => null);
+    if (cur?.draftJobId === fresh.jobId) await clearSession(env, userId).catch(() => {});
+  }
+  const settings = await loadQueueSettings(env);
+  await send(env, chatId,
+    `🗓 <b>رفت تو صف زمان‌بندی</b>\n🎬 <code>${escapeHtml(queueItemTitle(fresh))}</code>\n` +
+    `🕐 انتشار: <b>${tehranDayLabel(slot)} ساعت ${tehranHHMM(slot)} تهران</b> (${escapeHtml(tehranTime(slot))})\n` +
+    (settings.paused
+      ? '⏸ ولی انتشار زمان‌بندی‌شده الان متوقفه؛ از صف «▶️ ادامه» رو بزن تا سر وقت منتشر بشه.'
+      : 'سر وقت خودش منتشر می‌شه؛ از صف می‌تونی لغوش کنی یا همین حالا منتشرش کنی 👀'),
+    { inline_keyboard: [
+      [btn('🗓 صف انتشار', 'queue_list', 'primary'), btn('🏠 پنل', 'panel')],
+    ] });
+  return { scheduled: true, scheduledAt: slot };
+}
+
+async function executePendingDraft(env, origin, draft, userId, chatId) {
+  const pending = draft?.pendingPublish;
+  if (!pending) return null;
+  if (pending.action === 'schedule'
+    && !(draft.publishState === 'scheduled' && draft.scheduledAt <= Date.now())) {
+    return scheduleDraft(env, draft, userId, chatId);
+  }
+  draft.pendingPublish = null;
+  await saveDraft(env, draft);
+  return publishQueuedDraft(env, draft, Date.now(), {
+    origin, userId, chatId, action: 'now',
+  });
+}
+
 // Shared publish path (manual preview + edit-flow «ثبت»).
 // authoritative=true (edit flow): caption + spoiler come from session
 // data only — toggling spoiler OFF must publish unspoilered even though
@@ -2341,11 +2583,20 @@ async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts
       prevPublishState = draft.publishState || '';
       draft.publishState = 'publishing';
       draft.publishingAt = Date.now();
+      const storedPhoto = storedCoverPhotoId(draft, d);
+      const sessionPhoto = (!sess.previewCoverKey || sess.previewCoverKey === coverSourceKey(d))
+        ? sess.previewFileId : '';
+      const clickedPhoto = (!sess.previewMsgId
+        || cqMessage?.message_id === sess.previewMsgId)
+        ? (cqMessage?.photo?.at(-1)?.file_id || '') : '';
       draft.publishData = {
         data: { ...d }, caption: buildCaption(d), spoiler: !!d.spoiler,
-        photoId: sess.previewFileId || cqMessage?.photo?.at(-1)?.file_id
-          || draft.publishData?.photoId || '',
+        photoId: storedPhoto || sessionPhoto || clickedPhoto || '',
       };
+      if (draft.publishData.photoId && coverSourceKey(d)) {
+        draft.coverPhotoId = draft.publishData.photoId;
+        draft.coverPhotoKey = coverSourceKey(d);
+      }
       await saveDraft(env, draft).catch(() => {});
     }
   }
@@ -2354,27 +2605,45 @@ async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts
     lockDraft.publishState = prevPublishState;
     await saveDraft(env, lockDraft).catch(() => {});
   };
-  const msgPhotoId = cqMessage?.photo?.at(-1)?.file_id || '';
-  const photoId = sess.previewFileId || msgPhotoId;
+  const msgPhotoId = (!sess.previewMsgId
+    || cqMessage?.message_id === sess.previewMsgId)
+    ? (cqMessage?.photo?.at(-1)?.file_id || '') : '';
+  const photoId = (lockDraft ? storedCoverPhotoId(lockDraft, d) : '')
+    || ((!sess.previewCoverKey || sess.previewCoverKey === coverSourceKey(d)) ? sess.previewFileId : '')
+    || (!sess.draftJobId ? sess.previewFileId : '')
+    || msgPhotoId;
   const caption = opts.authoritative
     ? buildCaption(d)
     : (sess.caption || captionFromMessage(cqMessage));
   const spoiler = opts.authoritative ? !!d.spoiler : (d.spoiler || !!cqMessage?.has_media_spoiler);
   const retryCb = opts.authoritative ? 'edit_submit' : 'publish';
   if ((d.coverFileId || d.coverUrl) && !photoId) {
-    const now = Date.now();
-    if (sess.recoverAt && now - sess.recoverAt < 120000) {
-      await send(env, chatId, '⏳ پیش‌نمایش در حال ساخته شدنه؛ چند لحظه صبر کن و دوباره بزن.',
-        { inline_keyboard: [[btn('✅ ثبت', retryCb, 'success')], cancelRow()] });
-      await releaseLock();
+    if (lockDraft) {
+      lockDraft.publishState = prevPublishState;
+      await queuePendingPublish(env, origin, userId, chatId, lockDraft, d, 'now');
       return false;
     }
-    sess.recoverAt = now;
-    await releaseLock();
+    if (sess.pendingPublish === 'now' && sess.previewPending
+      && Date.now() - (sess.coverDispatchAt || 0) < 4 * 60 * 1000) {
+      await send(env, chatId,
+        '✅ انتخاب انتشار فوری قبلاً ثبت شده؛ کاور آماده که شد خودش منتشر می‌شه 👀');
+      return false;
+    }
+    sess.pendingPublish = 'now';
+    sess.caption = buildCaption(d);
     await saveSession(env, userId, sess);
-    await send(env, chatId, '⏳ عکس پیش‌نمایش پیدا نشد؛ خودکار دوباره پردازشش می‌کنم، پیش‌نمایش جدید که اومد دوباره بزن.');
-    if (opts.authoritative) await renderEditPreview(env, origin, userId, sess, { forceNew: true });
-    else await startProcessing(env, origin, userId, sess);
+    const res = opts.authoritative
+      ? await dispatchCover(env, origin, userId, sess, {
+          replyMarkup: editPreviewKeyboard(d, linksComplete(d), previewOpts(sess)),
+        })
+      : await dispatchCover(env, origin, userId, sess);
+    await saveSession(env, userId, sess);
+    await send(env, chatId, res.ok
+      ? '✅ <b>انتخابت ثبت شد: انتشار فوری</b>\n⏳ کاور در حال پردازشه؛ آماده که شد خودش منتشر می‌شه و لازم نیست دوباره بزنی 👀'
+      : `✅ <b>انتخابت ثبت شد: انتشار فوری</b>\n❌ ولی پردازش کاور شروع نشد.\n🔍 خطا: <code>${escapeHtml(res.error)}</code>`,
+      res.ok ? undefined : { inline_keyboard: [
+        [btn('🔁 تلاش دوباره پردازش کاور', 'retry_preview', 'success')], cancelRow(),
+      ] });
     return false;
   }
   if (!caption) {
@@ -2403,6 +2672,8 @@ async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts
       lockDraft.publishedAt = Date.now();
       lockDraft.channelMessageId = msg.message_id;
       lockDraft.publishError = '';
+      lockDraft.pendingPublish = null;
+      lockDraft.coverProcessing = null;
       await saveDraft(env, lockDraft).catch(() => {});
     }
     const filmKey = sess.auto?.filmKey;
@@ -3198,54 +3469,35 @@ async function scheduleSession(env, origin, userId, chatId, sess, cqMessage) {
     return send(env, chatId, '✅ این فیلم قبلاً منتشر شده؛ دوباره تو صف نمی‌ره.',
       await panelKeyboardFor(env));
   }
-  const photoId = sess.previewFileId || cqMessage?.photo?.at(-1)?.file_id
-    || draft.publishData?.photoId || '';
-  if ((d.coverFileId || d.coverUrl) && !photoId) {
-    await send(env, chatId,
-      '⏳ عکس پیش‌نمایش هنوز آماده نیست؛ خودکار دوباره پردازشش می‌کنم، پیش‌نمایش جدید که اومد دوباره «✅ ثبت» رو بزن.');
-    return renderEditPreview(env, origin, userId, sess, { forceNew: true });
-  }
   await syncMetaFromSession(env, userId, sess);
-  const fresh = await loadDraft(env, sess.draftJobId);
+  const fresh = await loadDraft(env, sess.draftJobId) || draft;
+  const clickedPhoto = (!sess.previewMsgId
+    || cqMessage?.message_id === sess.previewMsgId)
+    ? (cqMessage?.photo?.at(-1)?.file_id || '') : '';
+  const photoId = storedCoverPhotoId(fresh, d)
+    || ((!sess.previewCoverKey || sess.previewCoverKey === coverSourceKey(d)) ? sess.previewFileId : '')
+    || clickedPhoto;
+  if ((d.coverFileId || d.coverUrl) && !photoId) {
+    await queuePendingPublish(env, origin, userId, chatId, fresh, d, 'schedule');
+    return;
+  }
+  if (photoId && coverSourceKey(d)) {
+    fresh.coverPhotoId = photoId;
+    fresh.coverPhotoKey = coverSourceKey(d);
+  }
   fresh.publishData = {
     data: { ...d }, caption: buildCaption(d), spoiler: !!d.spoiler, photoId,
   };
-  fresh.publishError = '';
-  let slot;
-  if (fresh.publishState === 'scheduled' && fresh.scheduledAt) {
-    slot = fresh.scheduledAt; // keep his existing slot, payload refreshed
-  } else {
-    const [drafts, settings] = await Promise.all([
-      listQueueDrafts(env), loadQueueSettings(env),
-    ]);
-    slot = nextSlotAt({
-      now: Date.now(), intervalMin: settings.intervalMin,
-      startAt: settings.startAt,
-      scheduledAts: drafts.filter((x) => x.jobId !== fresh.jobId
-        && x.publishState === 'scheduled').map((x) => x.scheduledAt),
-    });
-    fresh.scheduledAt = slot;
-  }
-  fresh.publishState = 'scheduled';
+  fresh.pendingPublish = null;
   await saveDraft(env, fresh);
-  await clearSession(env, userId);
-  const settings = await loadQueueSettings(env);
-  return send(env, chatId,
-    `🗓 <b>رفت تو صف زمان‌بندی</b>\n🎬 <code>${escapeHtml(queueItemTitle(fresh))}</code>\n` +
-    `🕐 انتشار: <b>${tehranDayLabel(slot)} ساعت ${tehranHHMM(slot)} تهران</b> (${escapeHtml(tehranTime(slot))})\n` +
-    (settings.paused
-      ? '⏸ ولی انتشار زمان‌بندی‌شده الان متوقفه؛ از صف «▶️ ادامه» رو بزن تا سر وقت منتشر بشه.'
-      : 'سر وقت خودش منتشر می‌شه؛ از صف می‌تونی لغوش کنی یا همین حالا منتشرش کنی 👀'),
-    { inline_keyboard: [
-      [btn('🗓 صف انتشار', 'queue_list', 'primary'), btn('🏠 پنل', 'panel')],
-    ] });
+  return scheduleDraft(env, fresh, userId, chatId);
 }
 
 // Publish one queued draft from its stored payload (cron / retry).
 // In-flight guard + KV publishing state = no double publish, even if
 // two cron invocations overlap in the same isolate.
 const queuePublishing = new Set();
-export async function publishQueuedDraft(env, draft, now = Date.now()) {
+export async function publishQueuedDraft(env, draft, now = Date.now(), opts = {}) {
   if (queuePublishing.has(draft.jobId)) return { skipped: 'in_flight' };
   queuePublishing.add(draft.jobId);
   try {
@@ -3255,22 +3507,40 @@ export async function publishQueuedDraft(env, draft, now = Date.now()) {
       && now - (fresh.publishingAt || 0) < 10 * 60 * 1000) {
       return { skipped: 'publishing' };
     }
-    const payload = fresh.publishData || {
-      data: dataFromMeta(fresh.meta || {}, fresh.waitingMagnet ? null
-        : { ...fresh.links, label: fresh.label || '' }),
-      caption: '', photoId: '', spoiler: !!fresh.meta?.spoiler,
-    };
+    const payload = fresh.pendingPublish?.data
+      ? {
+          data: fresh.pendingPublish.data,
+          caption: fresh.pendingPublish.caption,
+          spoiler: !!fresh.pendingPublish.spoiler,
+          photoId: fresh.publishData?.photoId || '',
+        }
+      : fresh.publishData || {
+          data: draftDataSnapshot(fresh),
+          caption: '', photoId: '', spoiler: !!fresh.meta?.spoiler,
+        };
     const data = payload.data || {};
     const caption = payload.caption || buildCaption(data);
-    const photoId = payload.photoId || '';
+    const photoId = storedCoverPhotoId(fresh, data) || payload.photoId || '';
+    if ((data.coverFileId || data.coverUrl) && !photoId) {
+      const admin = opts.userId || admins(env)[0];
+      const action = fresh.publishState === 'scheduled'
+        && fresh.scheduledAt && fresh.scheduledAt <= now
+        ? 'scheduled_due' : 'now';
+      await queuePendingPublish(
+        env, opts.origin || env.WORKER_URL || '', admin,
+        opts.chatId || admin, fresh, data, action,
+        { silent: !!opts.silent });
+      return { waiting_cover: true };
+    }
+    if (photoId && coverSourceKey(data)) {
+      fresh.coverPhotoId = photoId;
+      fresh.coverPhotoKey = coverSourceKey(data);
+    }
     fresh.publishState = 'publishing';
     fresh.publishingAt = now;
-    fresh.publishData = { ...payload, data, caption };
+    fresh.publishData = { ...payload, data, caption, photoId };
     await saveDraft(env, fresh);
     try {
-      if ((data.coverFileId || data.coverUrl) && !photoId) {
-        throw new Error('عکس پیش‌نمایش کاور آماده نیست؛ فیلم رو از صف باز کن تا کاور دوباره پردازش بشه');
-      }
       const buttons = channelButtons(data);
       const msg = photoId
         ? await tg(env, 'sendPhoto', {
@@ -3290,6 +3560,8 @@ export async function publishQueuedDraft(env, draft, now = Date.now()) {
       fresh.publishedAt = Date.now();
       fresh.channelMessageId = msg.message_id;
       fresh.publishError = '';
+      fresh.pendingPublish = null;
+      fresh.coverProcessing = null;
       await saveDraft(env, fresh);
       if (fresh.filmKey) {
         const rec = await loadMetaRec(env, fresh.filmKey).catch(() => null);
@@ -3302,7 +3574,7 @@ export async function publishQueuedDraft(env, draft, now = Date.now()) {
         const cur = await loadSession(env, admin).catch(() => null);
         if (cur?.draftJobId === fresh.jobId) await clearSession(env, admin).catch(() => {});
         await send(env, admin,
-          `🗓✅ <b>پست زمان‌بندی‌شده منتشر شد</b>\n🎬 <code>${escapeHtml(queueItemTitle(fresh))}</code>`,
+          `${opts.action === 'now' ? '🚀✅ <b>پست منتشر شد</b>' : '🗓✅ <b>پست زمان‌بندی‌شده منتشر شد</b>'}\n🎬 <code>${escapeHtml(queueItemTitle(fresh))}</code>`,
           { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] },
         ).catch(() => {});
       }
@@ -3318,7 +3590,7 @@ export async function publishQueuedDraft(env, draft, now = Date.now()) {
           'پست از صف حذف نشد؛ با وضعیت «خطای انتشار» مونده. مطمئن شو ربات ادمین کاناله و اجازه ارسال پست داره، بعد تلاش دوباره رو بزن 👇',
           { inline_keyboard: [
             [btn('🔁 تلاش دوباره / انتشار فوری', `queue_pubdraft:${fresh.jobId}`, 'success')],
-            [btn('✏️ باز کردن فیلم', `queue_open:${fresh.jobId}`),
+            [btn('🖼 تعویض کاور', `cover_replace:${fresh.jobId}`),
              btn('🗓 صف انتشار', 'queue_list')],
           ] }).catch(() => {});
       }
@@ -3342,6 +3614,62 @@ export async function driveQueue(env, now = Date.now()) {
       || (a.createdAt || 0) - (b.createdAt || 0));
   if (!due.length) return { skipped: 'none_due' };
   return publishQueuedDraft(env, due[0], now);
+}
+
+// Cover rescue cron: pending publish choices and queue items whose
+// processed photo was never persisted (pre-fix records) get their cover
+// (re)processed automatically. At most 2 dispatches per minute; a
+// failed cover retries after 5 minutes, max 3 attempts, then waits for
+// Carter's retry/replace button with the diagnostic already sent.
+export async function driveCoverPending(env, now = Date.now()) {
+  const drafts = await listQueueDrafts(env);
+  let dispatched = 0;
+  for (const draft of drafts) {
+    if (dispatched >= 2) break;
+    if (draft.status === 'published' || draft.waitingMagnet) continue;
+    const data = draftDataSnapshot(draft);
+    if (!data.coverFileId && !data.coverUrl) continue;
+    if (storedCoverPhotoId(draft, data)) continue;
+    const dueScheduled = draft.publishState === 'scheduled'
+      && draft.scheduledAt && draft.scheduledAt <= now;
+    const needsCover = !!draft.pendingPublish || dueScheduled
+      || (linksComplete(data) && draft.metaStatus === 'ok');
+    if (!needsCover) continue;
+    // Heal from a live session first (pre-fix preview photo may exist
+    // only there) instead of dispatching another runner.
+    let healed = false;
+    for (const admin of admins(env)) {
+      const sess = await loadSession(env, admin).catch(() => null);
+      if (sess?.draftJobId === draft.jobId && sess.previewFileId
+        && (!sess.previewCoverKey
+          || sess.previewCoverKey === coverSourceKey(data))) {
+        draft.coverPhotoId = sess.previewFileId;
+        draft.coverPhotoKey = coverSourceKey(data);
+        draft.publishData = {
+          data: { ...data }, caption: buildCaption(data),
+          spoiler: !!data.spoiler, photoId: sess.previewFileId,
+        };
+        await saveDraft(env, draft);
+        healed = true;
+        break;
+      }
+    }
+    if (healed) continue;
+    const proc = draft.coverProcessing || {};
+    if (proc.status === 'processing'
+      && now - (proc.lastDispatchAt || 0) < 4 * 60 * 1000) continue;
+    if (proc.status === 'failed') {
+      if ((proc.attempts || 0) >= 3) continue;
+      if (now - (proc.failedAt || proc.lastDispatchAt || 0) < 5 * 60 * 1000) continue;
+    }
+    const pending = draft.pendingPublish;
+    const admin = pending?.userId || admins(env)[0];
+    const res = await ensureCoverProcessing(
+      env, env.WORKER_URL || '', admin, pending?.chatId || admin,
+      draft, data, buildCaption(data));
+    if (res.ok && !res.already) dispatched++;
+  }
+  return { dispatched };
 }
 
 // Captcha: failed metas of queue items re-read every 3h, max 8 tries.
@@ -3512,15 +3840,60 @@ async function handleQueueCallback(env, origin, cq) {
       return send(env, chatId, '✅ این فیلم قبلاً منتشر شده یا پیدا نشد.',
         await panelKeyboardFor(env));
     }
-    if (!draft.publishData) {
+    if (!draft.publishData && !draft.pendingPublish) {
       return openQueueItem(env, origin, userId, chatId, draft.jobId, false);
     }
-    const out = await publishQueuedDraft(env, draft);
+    const out = await publishQueuedDraft(env, draft, Date.now(), {
+      origin, userId, chatId, action: 'now',
+    });
     if (out.skipped) {
       return send(env, chatId, '⏳ این پست همین الان در حال انتشاره.',
         { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] });
     }
+    if (out.waiting_cover) return;
     return showQueue(env, chatId);
+  }
+  const coverMatch = data.match(/^cover_(retry|replace):([A-Za-z0-9_-]{1,40})$/);
+  if (coverMatch) {
+    const draft = await loadDraft(env, coverMatch[2]).catch(() => null);
+    if (!draft || draft.status === 'published') {
+      return send(env, chatId, '✅ این فیلم قبلاً منتشر شده یا پیدا نشد.',
+        await panelKeyboardFor(env));
+    }
+    if (coverMatch[1] === 'replace') {
+      const sess = await activateDraft(env, userId, chatId, draft, origin,
+        { fromQueue: true, render: false });
+      if (!sess?.data) return sess;
+      sess.step = 'edit_cover';
+      await saveSession(env, userId, sess);
+      return ask(env, sess,
+        '🖼 عکس کاور جدید رو بفرست؛ فول‌اچ‌دی با واترمارک کوچیک جانفدا پردازش می‌شه.\nاگه کاور نمی‌خوای «-» بفرست تا پست متنی بشه.',
+        { inline_keyboard: [
+          [btn('↩️ برگشت به پیش‌نمایش', 'edit_back', 'primary')],
+          [btn('🗓 صف انتشار', 'queue_list')],
+        ] });
+    }
+    const dataSnap = draftDataSnapshot(draft);
+    if (!dataSnap.coverFileId && !dataSnap.coverUrl) {
+      return send(env, chatId,
+        '⚠️ کاوری برای پردازش ثبت نشده؛ با «تعویض کاور» عکس جدید بفرست 👇',
+        coverRetryKeyboard(draft.jobId));
+    }
+    if (draft.coverProcessing) {
+      draft.coverProcessing = {
+        ...draft.coverProcessing, status: 'failed',
+        lastDispatchAt: 0, error: '',
+      };
+      await saveDraft(env, draft);
+    }
+    const res = await ensureCoverProcessing(
+      env, origin, userId, chatId, draft, dataSnap, buildCaption(dataSnap));
+    return send(env, chatId, res.ok
+      ? '🔁 پردازش کاور دوباره شروع شد؛ آماده که شد پیش‌نمایش میاد' +
+        (draft.pendingPublish ? ' و انتخاب انتشار ذخیره‌شده‌ت خودکار انجام می‌شه 👀' : ' 👀')
+      : `❌ پردازش کاور شروع نشد.\n🔍 خطا: <code>${escapeHtml(res.error)}</code>`,
+      res.ok ? { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] }
+        : coverRetryKeyboard(draft.jobId));
   }
   return null;
 }
@@ -3533,7 +3906,7 @@ async function handleCallback(env, origin, cq, ctx) {
   await tg(env, 'answerCallbackQuery', { callback_query_id: cq.id }).catch(() => {});
 
   if (data === 'help') return send(env, chatId, HELP, await panelKeyboardFor(env));
-  if (data.startsWith('queue_')
+  if ((data.startsWith('queue_') || data.startsWith('cover_'))
     && !['queue_choice_now', 'queue_choice_schedule', 'queue_pubnow',
       'queue_unschedule'].includes(data)) {
     const handled = await handleQueueCallback(env, origin, cq);
@@ -3778,9 +4151,11 @@ async function handleCallback(env, origin, cq, ctx) {
     case 'queue_unschedule': {
       if (sess.draftJobId) {
         const draft = await loadDraft(env, sess.draftJobId).catch(() => null);
-        if (draft && draft.publishState === 'scheduled') {
+        if (draft && (draft.publishState === 'scheduled'
+          || draft.pendingPublish?.action === 'schedule')) {
           draft.publishState = '';
           draft.scheduledAt = null;
+          if (draft.pendingPublish?.action === 'schedule') draft.pendingPublish = null;
           await saveDraft(env, draft);
         }
       }
@@ -4080,7 +4455,14 @@ async function handleMessage(env, origin, msg, ctx) {
         sess.previewFileId = '';
         sess.previewMsgId = null;
         sess.previewIsPhoto = false;
+        sess.previewCoverKey = '';
         await syncMetaFromSession(env, userId, sess);
+        if (sess.draftJobId) {
+          const draft = await loadDraft(env, sess.draftJobId).catch(() => null);
+          if (draft?.pendingPublish) {
+            return executePendingDraft(env, origin, draft, userId, chatId);
+          }
+        }
         return renderEditPreview(env, origin, userId, sess, { forceNew: true });
       }
       const photo = msg.photo?.[msg.photo.length - 1];
@@ -4093,6 +4475,7 @@ async function handleMessage(env, origin, msg, ctx) {
       d.coverFileId = fileId;
       d.coverUrl = '';
       sess.previewFileId = '';
+      sess.previewCoverKey = '';
       sess.previewMsgId = null;
       sess.previewIsPhoto = false;
       await syncMetaFromSession(env, userId, sess);
@@ -4427,18 +4810,94 @@ export async function handleRunnerDone(request, env) {
     await saveWatches(env, list.filter((w) => w.id !== body.job_id));
     return Response.json({ ok: true });
   }
-  const sess = await loadSession(env, body.user_id);
-  if (!sess) return new Response('no session', { status: 404 });
-  sess.previewFileId = body.file_id;
-  if (body.message_id) sess.previewMsgId = body.message_id;
-  if (body.source_size) sess.previewSourceSize = String(body.source_size);
-  sess.previewIsPhoto = true;
-  sess.previewPending = false;
-  // Edit-flow previews return to edit_preview (buttons already attached
-  // by the runner); manual flow keeps the classic preview step.
-  sess.step = (sess.editFlow || sess.auto) ? 'edit_preview' : 'preview';
-  await saveSession(env, body.user_id, sess);
-  return Response.json({ ok: true });
+  const coverJob = String(body.cover_job || '');
+  const dot = coverJob.lastIndexOf('.');
+  const draftJobId = dot > 0 ? coverJob.slice(0, dot) : '';
+  const jobId = dot > 0 ? coverJob.slice(dot + 1) : '';
+  const draft = draftJobId && draftJobId !== 'manual'
+    ? await loadDraft(env, draftJobId).catch(() => null) : null;
+
+  if (body.kind === 'cover_failed') {
+    const error = String(body.error || 'خطای نامشخص پردازش کاور').slice(0, 500);
+    if (draft && draft.status !== 'published'
+      && (!jobId || draft.coverProcessing?.id === jobId)) {
+      draft.coverProcessing = {
+        ...(draft.coverProcessing || {}), id: jobId || draft.coverProcessing?.id,
+        status: 'failed', error, failedAt: Date.now(),
+      };
+      await saveDraft(env, draft).catch(() => {});
+      const pending = draft.pendingPublish;
+      const chatId = pending?.chatId || body.chat_id || admins(env)[0];
+      await send(env, chatId,
+        `❌ <b>پردازش کاور ناموفق بود</b>\n🎬 <code>${escapeHtml(queueItemTitle(draft))}</code>\n` +
+        `🔍 خطا: <code>${escapeHtml(error)}</code>\n` +
+        (pending
+          ? 'انتخاب انتشار ذخیره‌شده‌ت سر جاشه؛ تلاش دوباره که موفق بشه خودش انجام می‌شه 👇'
+          : 'با دکمه زیر دوباره تلاش کن یا کاور رو عوض کن 👇'),
+        coverRetryKeyboard(draft.jobId)).catch(() => {});
+    }
+    const sess = await loadSession(env, body.user_id).catch(() => null);
+    if (sess && (!jobId || sess.coverJobId === jobId)
+      && (!draftJobId || draftJobId === 'manual' || sess.draftJobId === draftJobId)) {
+      sess.previewPending = false;
+      await saveSession(env, body.user_id, sess).catch(() => {});
+    }
+    return Response.json({ ok: true, failed: true });
+  }
+
+  if (!body.file_id) return Response.json({ ok: false, error: 'no_file_id' }, { status: 400 });
+  let pending = null;
+  if (draft && draft.status !== 'published') {
+    const data = draftDataSnapshot(draft);
+    const coverKey = coverSourceKey(data);
+    const proc = draft.coverProcessing || {};
+    // A stale runner for an older cover must not overwrite the current
+    // cover or execute a pending choice made for a different cover.
+    if (proc.coverKey && coverKey && proc.coverKey !== coverKey) {
+      return Response.json({ ok: true, stale: true });
+    }
+    draft.coverPhotoId = body.file_id;
+    draft.coverPhotoKey = coverKey;
+    draft.coverProcessing = null;
+    draft.publishData = {
+      data: { ...data }, caption: buildCaption(data),
+      spoiler: !!data.spoiler, photoId: body.file_id,
+    };
+    pending = draft.pendingPublish?.coverKey === coverKey
+      ? draft.pendingPublish : null;
+    if (draft.pendingPublish && !pending) draft.pendingPublish = null;
+    await saveDraft(env, draft);
+  }
+
+  const sess = await loadSession(env, body.user_id).catch(() => null);
+  const sessMatches = sess && (!draftJobId
+    || (draftJobId === 'manual' ? !sess.draftJobId : sess.draftJobId === draftJobId))
+    && (!jobId || !sess.coverJobId || sess.coverJobId === jobId);
+  if (sessMatches) {
+    sess.previewFileId = body.file_id;
+    sess.previewCoverKey = coverSourceKey(sess.data || {});
+    if (body.message_id) sess.previewMsgId = body.message_id;
+    if (body.source_size) sess.previewSourceSize = String(body.source_size);
+    sess.previewIsPhoto = true;
+    sess.previewPending = false;
+    sess.step = (sess.editFlow || sess.auto) ? 'edit_preview' : 'preview';
+    await saveSession(env, body.user_id, sess);
+    if (!draft && sess.pendingPublish === 'now') {
+      sess.pendingPublish = null;
+      await saveSession(env, body.user_id, sess);
+      await publishSession(env, env.WORKER_URL || '', body.user_id,
+        sess.chatId, sess, { message_id: body.message_id,
+          photo: [{ file_id: body.file_id }] },
+        { authoritative: !!(sess.editFlow || sess.auto) });
+    }
+  }
+
+  if (draft && pending) {
+    const userId = pending.userId || body.user_id;
+    const chatId = pending.chatId || body.chat_id || userId;
+    await executePendingDraft(env, env.WORKER_URL || '', draft, userId, chatId);
+  }
+  return Response.json({ ok: true, pending_executed: !!pending });
 }
 
 
