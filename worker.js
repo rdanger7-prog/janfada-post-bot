@@ -259,9 +259,9 @@ const skipKeyboard = (cb) => ({ inline_keyboard: [[btn('⏭ رد کن', cb)], ca
 const cancelKeyboard = () => ({ inline_keyboard: [cancelRow()] });
 
 // ================================================================ Phase 2
-// NaughtyBlog extraction, Worker-side (synchronous) so the downloader can
-// prefill the film filename from the /internal/extract response. Cover
-// processing stays in the runner (process_cover.py, Full HD + watermark).
+// NaughtyBlog extraction runs in the GitHub runner (nb_extract); the
+// Worker only parses the returned page text. Cover processing also
+// stays in the runner (process_cover.py, Full HD + watermark).
 // Carter rules 1-9: Site 1 name = main studio, 2 names = first sub-series
 // + second main, site names written joined everywhere; stars keep spaces
 // and under-cover-line order; date from Released; cover = first content
@@ -571,89 +571,20 @@ export function parseNaughtyBlogPage(input, url = '') {
   return meta;
 }
 
-export function nbUrlVariants(url) {
-  let u;
-  try { u = new URL(String(url).trim()); } catch { return []; }
-  const hosts = [];
-  for (const h of [u.hostname.toLowerCase(), 'naughtyblog.st', 'www.naughtyblog.st',
-    'naughtyblog.me', 'www.naughtyblog.me']) {
-    if (!hosts.includes(h)) hosts.push(h);
-  }
-  return hosts.map((h) => `https://${h}${u.pathname}`);
-}
-
-function nbMarkerCount(text) {
-  const plain = /</.test(text) ? htmlToLines(text).join('\n') : String(text);
-  const found = new Set();
-  for (const m of plain.matchAll(/(?:^|\n|\s)(Site|Cast|Released)\s*:/gi)) {
-    found.add(m[1].toLowerCase());
-  }
-  return found.size;
-}
-
 const metaScore = (meta) => ['studio', 'title', 'date', 'coverUrl']
   .filter((k) => meta?.[k]).length + (meta?.stars?.length ? 1 : 0);
 
-// Fetch + parse a NaughtyBlog page from the Worker: domain variants with
-// browser headers, marker validation (not just HTTP 200), r.jina.ai
-// markdown fallback. Returns { meta|null, diag[] }.
-export async function fetchNaughtyBlog(env, url) {
-  const diag = [];
-  const timeout = Number(env?.NB_TIMEOUT_MS) || 8000;
-  const headers = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-    'Accept-Language': 'en-US,en;q=0.9',
-    'Referer': 'https://www.google.com/',
-  };
-  let best = null;
-  const consider = (text, finalUrl) => {
-    const meta = parseNaughtyBlogPage(text, finalUrl);
-    const score = metaScore(meta);
-    if (!best || score > best.score) best = { meta, score };
-    return score;
-  };
-  for (const variant of nbUrlVariants(url)) {
-    const host = new URL(variant).hostname;
-    try {
-      const res = await fetch(variant, {
-        headers, redirect: 'follow', signal: AbortSignal.timeout(timeout),
-      });
-      const text = (await res.text()).slice(0, 2 * 1024 * 1024);
-      const markers = nbMarkerCount(text);
-      diag.push(`${host} → ${res.status}${markers >= 2 ? '، نشانگرها هست' : `، نشانگر کافی نیست (${markers})`}`);
-      if (res.status !== 200 || markers < 2) continue;
-      if (consider(text, res.url || variant) >= 5) break;
-    } catch (e) {
-      diag.push(`${host} → خطا: ${String(e.message || e).slice(0, 120)}`);
-    }
-  }
-  if (!best || best.score < 4) {
-    try {
-      const res = await fetch(`https://r.jina.ai/${url}`, {
-        headers: { ...headers, Accept: 'text/plain' },
-        redirect: 'follow', signal: AbortSignal.timeout(Math.max(timeout, 12000)),
-      });
-      const text = (await res.text()).slice(0, 2 * 1024 * 1024);
-      const markers = nbMarkerCount(text);
-      diag.push(`r.jina.ai → ${res.status}${markers >= 2 ? '، نشانگرها هست' : `، نشانگر کافی نیست (${markers})`}`);
-      if (res.status === 200 && markers >= 2) consider(text, url);
-    } catch (e) {
-      diag.push(`r.jina.ai → خطا: ${String(e.message || e).slice(0, 120)}`);
-    }
-  }
-  return { meta: best?.meta || null, diag };
-}
-
-// ---- Runner extraction fallback (live fix 2026-12-19) ----
+// ---- Runner extraction (only route; Carter removed the direct one) ----
 // Evidence: NaughtyBlog sits behind a Cloudflare challenge (403
 // 'Just a moment...' for datacenter IPs incl. the Worker edge on all
 // domain variants; .me redirects to www.st) and r.jina.ai rate-limits
-// the shared Workers egress IP (429), while r.jina.ai from a normal IP
-// returns 200 with all Site/Cast/Released markers. So when the Worker
-// fast path fails, the GitHub runner fetches the page (curl_cffi
-// direct, then r.jina.ai direct from the runner IP) and posts the raw
-// text back to /runner/done; parsing stays here, single source.
+// the shared Workers egress IP (429). The GitHub runner route got the
+// metadata right live (Carter, 2026-12-19: «مسیر دوم اطلاعات رو درست
+// گرفت») and he asked to remove the direct Worker route entirely
+// («مسیر مستقیم رو کلا بگیر حذف کن»). So extraction always dispatches
+// nb_extract: the runner fetches the page (curl_cffi direct, then
+// r.jina.ai direct from the runner IP) and posts the raw text back to
+// /runner/done; parsing stays here, single source.
 const nbJobKey = (filmKey) => `nbjob:${filmKey}`;
 const NB_JOB_FRESH_MS = 10 * 60 * 1000;
 
@@ -676,7 +607,7 @@ function nbRunnerBase(env, origin) {
   return origin && !origin.includes('://internal') ? origin : '';
 }
 
-async function ensureNbExtractJob(env, origin, { filmKey, nbUrl, userId, chatId, purpose, diag }) {
+async function ensureNbExtractJob(env, origin, { filmKey, nbUrl, userId, chatId, purpose }) {
   const existing = await loadNbJob(env, filmKey);
   if (existing?.status === 'pending'
     && Date.now() - (existing.createdAt || 0) < NB_JOB_FRESH_MS) {
@@ -687,7 +618,7 @@ async function ensureNbExtractJob(env, origin, { filmKey, nbUrl, userId, chatId,
   const job = {
     filmKey, jobId: Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
     nbUrl, userId: userId ? String(userId) : '', chatId: chatId ? String(chatId) : '',
-    purpose: purpose || '', status: 'pending', diag: diag || [],
+    purpose: purpose || '', status: 'pending', diag: [],
     createdAt: Date.now(), updatedAt: Date.now(),
   };
   await saveNbJob(env, job);
@@ -705,8 +636,13 @@ async function ensureNbExtractJob(env, origin, { filmKey, nbUrl, userId, chatId,
 }
 
 // Shared extraction: cached meta -> pending runner job -> recent
-// failure (no hammering) -> Worker fast path -> runner fallback.
+// failure (no hammering) -> dispatch runner nb_extract immediately.
+// No Worker direct fetch, no Worker r.jina.ai attempt.
 // Returns { status: 'ok'|'pending'|'failed', filmKey, rec?, job?, diag }.
+// Diag lines are runner routes only (legacy direct-route lines from
+// pre-removal jobs are filtered out).
+const runnerDiagOnly = (diag) => (Array.isArray(diag) ? diag : [])
+  .filter((x) => String(x).startsWith('رانر'));
 async function extractMeta(env, origin, nbUrl, opts = {}) {
   const filmKey = await filmKeyFromNbUrl(nbUrl);
   const rec = await loadMetaRec(env, filmKey);
@@ -721,25 +657,20 @@ async function extractMeta(env, origin, nbUrl, opts = {}) {
       job.purpose = opts.purpose || job.purpose;
       await saveNbJob(env, job);
     }
-    return { status: 'pending', filmKey, job, diag: job.diag || [] };
+    return { status: 'pending', filmKey, job, diag: runnerDiagOnly(job.diag) };
   }
   if (job?.status === 'failed' && !opts.retry
     && Date.now() - (job.updatedAt || 0) < NB_JOB_FRESH_MS) {
-    return { status: 'failed', filmKey, job, diag: job.diag || [] };
-  }
-  const { meta, diag } = await fetchNaughtyBlog(env, nbUrl);
-  if (meta) {
-    const up = await upsertMeta(env, { filmKey, slug: slugFromNbUrl(nbUrl), nbUrl, meta });
-    return { status: 'ok', filmKey, rec: up.rec, deduped: up.deduped, diag };
+    return { status: 'failed', filmKey, job, diag: runnerDiagOnly(job.diag) };
   }
   const ensured = await ensureNbExtractJob(env, origin, {
     filmKey, nbUrl, userId: opts.userId, chatId: opts.chatId,
-    purpose: opts.purpose, diag,
+    purpose: opts.purpose,
   });
   if (ensured.dispatched) {
-    return { status: 'pending', filmKey, job: ensured.job, diag };
+    return { status: 'pending', filmKey, job: ensured.job, diag: [] };
   }
-  return { status: 'failed', filmKey, job: ensured.job, diag: ensured.job.diag };
+  return { status: 'failed', filmKey, job: ensured.job, diag: runnerDiagOnly(ensured.job.diag) };
 }
 
 // ---------------------------------------------------------------- telegram
@@ -2167,8 +2098,9 @@ async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts
   }
 }
 
-// POST /internal/extract { nb_url } — downloader (or intake) gets meta +
-// filename synchronously; meta:<film_key> is upserted for the merge.
+// POST /internal/extract { nb_url } — downloader (or intake) gets
+// pending + film_key immediately (or cached meta); caller polls until
+// the runner callback upserts meta:<film_key> for the merge.
 export async function handleInternalExtract(request, env, origin = '') {
   if (!env.AUTO_KEY || request.headers.get('x-auto-key') !== env.AUTO_KEY) {
     return Response.json({ ok: false, error: 'forbidden' }, { status: 403 });
@@ -2180,7 +2112,7 @@ export async function handleInternalExtract(request, env, origin = '') {
   }
   const out = await extractMeta(env, origin, nbUrl, { purpose: 'downloader' });
   if (out.status === 'pending') {
-    // Runner fallback in flight; caller polls this endpoint again.
+    // Runner extraction in flight; caller polls this endpoint again.
     return Response.json({
       ok: true, pending: true, film_key: out.filmKey, meta: null, diag: out.diag,
     });
@@ -2216,7 +2148,6 @@ async function startNbIntake(env, origin, userId, chatId, url, opts = {}) {
         [btn('🏠 پنل', 'panel')],
       ] });
   }
-  await send(env, chatId, '⏳ دارم اطلاعات فیلم رو از ناتی‌بلاگ می‌خونم…');
   const out = await extractMeta(env, origin, url,
     { userId, chatId, purpose: 'intake', retry: true });
   if (out.status === 'pending') {
@@ -2226,9 +2157,7 @@ async function startNbIntake(env, origin, userId, chatId, url, opts = {}) {
     };
     await saveSession(env, userId, sess);
     return send(env, chatId,
-      '⏳ مسیر مستقیم ناتی‌بلاگ جواب نداد؛ دارم از مسیر دوم (رانر) می‌خونمش، حدود یک دقیقه صبر کن…\n🔍 تشخیص مسیر مستقیم:\n' +
-      out.diag.map((x) => `• <code>${escapeHtml(x)}</code>`).join('\n') +
-      '\n\nپیش‌نمایش خودش میاد؛ لازم نیست کاری کنی 👀',
+      '⏳ در حال خواندن اطلاعات از ناتی‌بلاگ… حدود یک دقیقه صبر کن، پیش‌نمایش خودش میاد 👀',
       cancelKeyboard());
   }
   if (out.status !== 'ok') {
@@ -3323,7 +3252,7 @@ async function handleNbExtractDone(env, body) {
   if (!job || job.jobId !== body.job_id) {
     return Response.json({ ok: true, skipped: true });
   }
-  const diag = [...(job.diag || []), ...(Array.isArray(body.diag) ? body.diag : [])];
+  const diag = Array.isArray(body.diag) ? body.diag : []; // runner routes only
   let meta = null;
   if (body.ok && body.text) {
     const parsed = parseNaughtyBlogPage(String(body.text).slice(0, 1024 * 1024),
@@ -3340,7 +3269,7 @@ async function handleNbExtractDone(env, body) {
     if (waiting) {
       await saveSession(env, job.userId, { step: 'nb_link', chatId: sess.chatId, data: freshData() });
       await send(env, sess.chatId,
-        '❌ اطلاعات فیلم از ناتی‌بلاگ خونده نشد (مسیر رانر هم جواب نداد).\n🔍 تشخیص:\n' +
+        '❌ اطلاعات فیلم از ناتی‌بلاگ خونده نشد.\n🔍 تشخیص:\n' +
         diag.map((x) => `• <code>${escapeHtml(x)}</code>`).join('\n') +
         '\n\nیه لینک دیگه بفرست یا لغو کن.',
         cancelKeyboard()).catch(() => {});
