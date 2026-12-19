@@ -824,10 +824,15 @@ async function loadSession(env, userId) {
   const raw = await env.POSTBOT_KV.get(sessKey(userId));
   return raw ? JSON.parse(raw) : null;
 }
+const sessionWriteCache = new Map();
 async function saveSession(env, userId, sess) {
-  await env.POSTBOT_KV.put(sessKey(userId), JSON.stringify(sess), { expirationTtl: SESSION_TTL });
+  const raw = JSON.stringify(sess);
+  if (sessionWriteCache.get(String(userId))?.kv === env.POSTBOT_KV && sessionWriteCache.get(String(userId))?.raw === raw) return;
+  await env.POSTBOT_KV.put(sessKey(userId), raw, { expirationTtl: SESSION_TTL });
+  sessionWriteCache.set(String(userId), { kv: env.POSTBOT_KV, raw });
 }
 async function clearSession(env, userId) {
+  sessionWriteCache.delete(String(userId));
   await env.POSTBOT_KV.delete(sessKey(userId));
 }
 
@@ -1232,13 +1237,16 @@ export const COMMANDS = [
   { command: 'cancel', description: '❌ لغو ساخت پست' },
 ];
 export const COMMANDS_VERSION = 'v7-queue';
+const commandsEnsuredFor = new WeakSet();
 export async function ensureCommands(env) {
+  if (commandsEnsuredFor.has(env.POSTBOT_KV)) return false;
   const key = `cmds:${COMMANDS_VERSION}`;
   try {
-    if (await env.POSTBOT_KV.get(key)) return false;
+    if (await env.POSTBOT_KV.get(key)) { commandsEnsuredFor.add(env.POSTBOT_KV); return false; }
     await tg(env, 'setMyCommands', { commands: COMMANDS });
     await tg(env, 'setChatMenuButton', { menu_button: { type: 'commands' } }).catch(() => {});
     await env.POSTBOT_KV.put(key, '1');
+    commandsEnsuredFor.add(env.POSTBOT_KV);
     return true;
   } catch (e) { console.error(`ensureCommands: ${e.message}`); return false; }
 }
@@ -1570,10 +1578,11 @@ async function captureChannelPost(env, msg) {
 }
 
 // Make sure the webhook receives channel_post + edited_channel_post.
+const webhookEnsured = new Set();
 async function ensureWebhook(env, origin) {
-  if (!origin || !env.WEBHOOK_SECRET) return;
+  if (!origin || !env.WEBHOOK_SECRET || webhookEnsured.has(origin)) return;
   const key = `bk:wh:v2:${origin}`;
-  if (await env.POSTBOT_KV.get(key)) return;
+  if (await env.POSTBOT_KV.get(key)) { webhookEnsured.add(origin); return; }
   try {
     await tg(env, 'setWebhook', {
       url: `${origin}/webhook`, secret_token: env.WEBHOOK_SECRET,
@@ -1582,6 +1591,7 @@ async function ensureWebhook(env, origin) {
     await tg(env, 'setMyCommands', { commands: COMMANDS });
     await tg(env, 'setChatMenuButton', { menu_button: { type: 'commands' } }).catch(() => {});
     await env.POSTBOT_KV.put(key, '1');
+    webhookEnsured.add(origin);
   } catch (e) { console.error(`ensureWebhook: ${e.message}`); }
 }
 
@@ -1626,11 +1636,16 @@ function kickJob(env, origin, kind, nonce, ctx) {
 }
 
 // Per-minute cron driver: advance any running backup/restore job one batch.
-export async function driveJobs(env) {
-  await driveCoverPending(env).catch((e) => console.error(`cover pending: ${e.message}`));
-  await driveQueue(env).catch((e) => console.error(`queue publish: ${e.message}`));
-  await driveCaptchaRetries(env).catch((e) => console.error(`captcha retries: ${e.message}`));
-  await driveCoverWatches(env, env.WORKER_URL || '').catch((e) => console.error(`cover watches: ${e.message}`));
+export async function driveJobs(env, now = Date.now()) {
+  // KV free tier: list is capped at 1,000/day. Load the queue ONCE via
+  // the single-key index and share it across all minute drivers.
+  const drafts = await listQueueDrafts(env).catch(() => []);
+  await driveCoverPending(env, now, drafts).catch((e) => console.error(`cover pending: ${e.message}`));
+  await driveQueue(env, now, drafts).catch((e) => console.error(`queue publish: ${e.message}`));
+  if (new Date(now).getUTCMinutes() % 30 === 0) {
+    await driveCaptchaRetries(env, now, drafts).catch((e) => console.error(`captcha retries: ${e.message}`));
+    await driveCoverWatches(env, env.WORKER_URL || '').catch((e) => console.error(`cover watches: ${e.message}`));
+  }
   const bk = await loadJob(env, 'bk');
   if (bk?.status === 'running') await runBackfillBatch(env);
   const rs = await loadJob(env, 'rs');
@@ -1923,8 +1938,70 @@ async function loadDraft(env, jobId) {
   const raw = await env.POSTBOT_KV.get(draftKey(jobId));
   return raw ? JSON.parse(raw) : null;
 }
+// Single-key queue index. KV list() free cap is 1,000/day, so the
+// per-minute cron must never scan draft:* (that alone was ~5,760
+// list/day and exhausted the account limit on 2026-12-19).
+const QUEUE_INDEX_KEY = 'queue:index';
+const QUEUE_INDEX_REBUILD_MS = 6 * 3600 * 1000;
+let queueIndexCache = null; // { at, entries }
+const queueEntryOf = (d) => ({
+  id: d.jobId, status: d.status || '', createdAt: d.createdAt || 0, filmKey: d.filmKey || null,
+});
+async function rebuildQueueIndex(env) {
+  const entries = [];
+  if (env.POSTBOT_KV.list) {
+    let cursor;
+    for (let page = 0; page < 10; page++) {
+      const res = await env.POSTBOT_KV.list({ prefix: 'draft:', ...(cursor ? { cursor } : {}) });
+      for (const k of res.keys || []) {
+        const d = await loadDraft(env, k.name.slice('draft:'.length)).catch(() => null);
+        if (d) entries.push(queueEntryOf(d));
+      }
+      if (res.list_complete || !res.cursor) break;
+      cursor = res.cursor;
+    }
+  }
+  const rec = { updatedAt: Date.now(), entries };
+  await env.POSTBOT_KV.put(QUEUE_INDEX_KEY, JSON.stringify(rec)).catch(() => {});
+  queueIndexCache = { kv: env.POSTBOT_KV, at: Date.now(), entries };
+  return entries;
+}
+async function loadQueueIndex(env) {
+  let rec = null;
+  try {
+    const raw = await env.POSTBOT_KV.get(QUEUE_INDEX_KEY);
+    rec = raw ? JSON.parse(raw) : null;
+  } catch { /* rebuild below */ }
+  if (!rec || !Array.isArray(rec.entries)
+      || Date.now() - (rec.updatedAt || 0) > QUEUE_INDEX_REBUILD_MS) {
+    return rebuildQueueIndex(env);
+  }
+  queueIndexCache = { kv: env.POSTBOT_KV, at: Date.now(), entries: rec.entries };
+  return rec.entries;
+}
+async function touchQueueIndex(env, draft) {
+  const entries = await loadQueueIndex(env).catch(() => null);
+  if (!entries) return;
+  const entry = queueEntryOf(draft);
+  const i = entries.findIndex((e) => e.id === entry.id);
+  if (i >= 0 && entries[i].status === entry.status
+      && entries[i].createdAt === entry.createdAt
+      && (entries[i].filmKey || null) === entry.filmKey) return;
+  const next = i >= 0
+    ? entries.map((e, j) => (j === i ? entry : e))
+    : [...entries, entry];
+  await env.POSTBOT_KV.put(QUEUE_INDEX_KEY,
+    JSON.stringify({ updatedAt: Date.now(), entries: next }));
+  queueIndexCache = { kv: env.POSTBOT_KV, at: Date.now(), entries: next };
+}
+const draftWriteCache = new Map();
 async function saveDraft(env, draft) {
-  await env.POSTBOT_KV.put(draftKey(draft.jobId), JSON.stringify(draft), { expirationTtl: DRAFT_TTL });
+  const raw = JSON.stringify(draft);
+  if (!(draftWriteCache.get(draft.jobId)?.kv === env.POSTBOT_KV && draftWriteCache.get(draft.jobId)?.raw === raw)) {
+    await env.POSTBOT_KV.put(draftKey(draft.jobId), raw, { expirationTtl: DRAFT_TTL });
+    draftWriteCache.set(draft.jobId, { kv: env.POSTBOT_KV, raw });
+  }
+  await touchQueueIndex(env, draft).catch(() => {});
 }
 
 async function notifyDraft(env, draft) {
@@ -3386,37 +3463,33 @@ function tehranDayLabel(ts, now = Date.now()) {
   return tehranTime(ts);
 }
 
+let queueSettingsCache = null;
 async function loadQueueSettings(env) {
   let raw = null;
   try { raw = await env.POSTBOT_KV.get(QUEUE_SETTINGS_KEY); } catch { /* defaults */ }
   const s = raw ? JSON.parse(raw) : {};
-  return {
+  const value = {
     intervalMin: QUEUE_INTERVALS.includes(s.intervalMin) ? s.intervalMin : 60,
     paused: !!s.paused,
     startAt: Number.isFinite(s.startAt) && s.startAt > 0 ? s.startAt : null,
   };
+  queueSettingsCache = { kv: env.POSTBOT_KV, at: Date.now(), value };
+  return value;
 }
 async function saveQueueSettings(env, settings) {
+  queueSettingsCache = { kv: env.POSTBOT_KV, at: Date.now(), value: settings };
   await env.POSTBOT_KV.put(QUEUE_SETTINGS_KEY,
     JSON.stringify({ ...settings, updatedAt: Date.now() }));
 }
 
 export async function listQueueDrafts(env, { includePublished = false } = {}) {
-  if (!env.POSTBOT_KV.list) return [];
-  const drafts = [];
-  let cursor;
-  for (let page = 0; page < 10; page++) {
-    const res = await env.POSTBOT_KV.list({ prefix: 'draft:', ...(cursor ? { cursor } : {}) });
-    for (const k of res.keys || []) {
-      const draft = await loadDraft(env, k.name.slice('draft:'.length)).catch(() => null);
-      if (draft && (includePublished || draft.status !== 'published')) drafts.push(draft);
-    }
-    if (res.list_complete || !res.cursor) break;
-    cursor = res.cursor;
-  }
+  const entries = await loadQueueIndex(env);
+  const wanted = entries.filter((e) => includePublished || e.status !== 'published');
+  const drafts = (await Promise.all(
+    wanted.map((e) => loadDraft(env, e.id).catch(() => null)),
+  )).filter((d) => d && (includePublished || d.status !== 'published'));
   return drafts.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
 }
-
 export function queueStateOf(draft, now = Date.now()) {
   if (draft.waitingMagnet || draft.status === 'waiting_magnet') {
     return { key: 'waiting_magnet', label: 'منتظر مگنت 🧲' };
@@ -3470,8 +3543,10 @@ function queueItemTitle(draft) {
 }
 
 async function panelKeyboardFor(env) {
-  const drafts = await listQueueDrafts(env).catch(() => []);
-  return panelKeyboard(drafts.length);
+  const entries = await loadQueueIndex(env).catch(() => []);
+  const fresh = entries.filter((e) => e.status !== 'published'
+    && Date.now() - (e.createdAt || 0) < DRAFT_TTL * 1000);
+  return panelKeyboard(fresh.length);
 }
 
 const intervalLabel = (min) => (min === 30 ? '۳۰ دقیقه'
@@ -3788,10 +3863,10 @@ export async function publishQueuedDraft(env, draft, now = Date.now(), opts = {}
 
 // Per-minute cron: publish at most ONE due item (order + spacing kept
 // even after a pause); paused queue publishes nothing automatically.
-export async function driveQueue(env, now = Date.now()) {
+export async function driveQueue(env, now = Date.now(), sharedDrafts = null) {
   const settings = await loadQueueSettings(env);
   if (settings.paused) return { skipped: 'paused' };
-  const drafts = await listQueueDrafts(env);
+  const drafts = sharedDrafts || await listQueueDrafts(env);
   const due = drafts
     .filter((d) => d.publishState === 'scheduled' && d.scheduledAt
       && d.scheduledAt <= now)
@@ -3806,8 +3881,8 @@ export async function driveQueue(env, now = Date.now()) {
 // rescue stuck jobs with bounded retries, and surface failures once
 // with the instant watermark-off escape. Legacy pending choices
 // (pre-toggle) still execute instantly with the existing cover.
-export async function driveCoverPending(env, now = Date.now()) {
-  const drafts = await listQueueDrafts(env);
+export async function driveCoverPending(env, now = Date.now(), sharedDrafts = null) {
+  const drafts = sharedDrafts || await listQueueDrafts(env);
   let executed = 0;
   let dispatched = 0;
   for (const draft of drafts) {
@@ -3871,8 +3946,8 @@ export async function driveCoverPending(env, now = Date.now()) {
 // Captcha: failed metas of queue items re-read every 3h, max 8 tries.
 // Success lands through handleNbExtractDone (edits preserved, main-
 // body cover rule) and notifies/presents like a manual retry.
-export async function driveCaptchaRetries(env, now = Date.now()) {
-  const drafts = await listQueueDrafts(env);
+export async function driveCaptchaRetries(env, now = Date.now(), sharedDrafts = null) {
+  const drafts = sharedDrafts || await listQueueDrafts(env);
   let dispatched = 0;
   for (const draft of drafts) {
     if (draft.metaStatus !== 'failed' || !draft.filmKey || !draft.nbUrl) continue;
@@ -3926,10 +4001,13 @@ export async function handleInternalFilmStatus(request, env) {
     return Response.json({ ok: false, error: 'bad_film_key' }, { status: 400 });
   }
   const rec = await loadMetaRec(env, filmKey).catch(() => null);
-  const drafts = await listQueueDrafts(env, { includePublished: true }).catch(() => []);
-  const queued = drafts.find((d) => d.filmKey === filmKey && d.status !== 'published');
-  const publishedDraft = drafts.find(
-    (d) => d.filmKey === filmKey && d.status === 'published') || null;
+  const entries = await loadQueueIndex(env).catch(() => []);
+  const match = entries.filter((e) => e.filmKey === filmKey);
+  const loaded = (await Promise.all(
+    match.map((e) => loadDraft(env, e.id).catch(() => null)),
+  )).filter(Boolean);
+  const queued = loaded.find((d) => d.status !== 'published');
+  const publishedDraft = loaded.find((d) => d.status === 'published') || null;
   if (rec?.status === 'published' || publishedDraft) {
     return Response.json({
       ok: true, status: 'published',
@@ -5406,7 +5484,10 @@ async function handleSetup(request, env, origin) {
 // Per-minute rescue: an nb_extract job left 'pending' without a
 // dispatch (lost dispatch / externally queued re-extract, e.g. wrong
 // cover rescue) is dispatched by cron so the preview heals itself.
-async function driveNbJobs(env) {
+async function driveNbJobs(env, now = Date.now()) {
+  // Rescue only; normal extraction dispatches immediately. Scanning
+  // nbjob:* every minute burned the KV list quota, so scan every 10m.
+  if (new Date(now).getUTCMinutes() % 10 !== 0) return;
   if (!env.POSTBOT_KV.list) return;
   const { keys } = await env.POSTBOT_KV.list({ prefix: 'nbjob:' });
   for (const k of keys.slice(0, 20)) {

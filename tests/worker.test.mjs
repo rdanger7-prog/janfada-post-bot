@@ -1762,6 +1762,12 @@ function seedDraft(env, over = {}) {
     ...over,
   };
   env._store.set(draftKey(draft.jobId), JSON.stringify(draft));
+  // Mirror saveDraft's single-key queue index maintenance.
+  const idx = JSON.parse(env._store.get('queue:index') || '{"entries":[]}');
+  idx.entries = [...idx.entries.filter((e) => e.id !== draft.jobId),
+    { id: draft.jobId, status: draft.status, createdAt: draft.createdAt, filmKey: draft.filmKey || null }];
+  idx.updatedAt = Date.now();
+  env._store.set('queue:index', JSON.stringify(idx));
   return draft;
 }
 const getDraft = (env, id) => JSON.parse(env._store.get(draftKey(id)));
@@ -2430,5 +2436,26 @@ test('instant cover: cron executes legacy pending choices, no dispatch', async (
     assert.equal(channelSends(calls).at(-1).body.photo,
       'https://img.example.com/cover.jpg');
     assert.ok(!calls.some((c) => c.url.includes('/dispatches')));
+  } finally { restore(); }
+});
+
+test('kv budget: idle minute cron does zero KV list calls', async () => {
+  const env = mockEnv(); const calls = []; const restore = mockFetch(calls);
+  let lists = 0; let gets = 0; let puts = 0;
+  const kv = env.POSTBOT_KV;
+  env.POSTBOT_KV = {
+    get: async (k) => { gets++; return kv.get(k); },
+    put: async (k, v) => { puts++; return kv.put(k, v); },
+    delete: kv.delete,
+    list: async (o) => { lists++; return kv.list(o); },
+  };
+  try {
+    seedDraft(env, { jobId: 'qkv1' });
+    seedDraft(env, { jobId: 'qkv2', status: 'published' });
+    // 10:01 UTC: not a 10m nbjob scan minute, not a 30m captcha/watch minute.
+    await driveJobs(env, Date.UTC(2026, 11, 19, 10, 1));
+    assert.equal(lists, 0, 'no KV list in idle cron');
+    assert.ok(gets <= 8, `idle cron gets bounded, got ${gets}`);
+    assert.equal(puts, 0, 'no KV writes when idle');
   } finally { restore(); }
 });
