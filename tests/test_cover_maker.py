@@ -467,15 +467,15 @@ def test_album_links_message():
 
 
 def test_process_cover_phase2():
-    """Phase 2: 800px source -> 1920 Full HD output, watermark top-left,
-    JPEG q96; reply_markup passthrough; cover_url direct download."""
+    """Native dimensions preserved (no Full HD upscale): 800x450 source
+    stays 800x450, watermark top-left, JPEG q96; exact cover_url."""
     import io
     import process_cover as pc
     src = Image.new("RGB", (800, 450), (30, 60, 90))
     out = pc.process_cover(src, watermark=pc.load_watermark(), wm_pos="tl")
-    assert out.width == 1920 and out.height == 1080, out.size
+    assert out.width == 800 and out.height == 450, out.size
     # Watermark composited top-left: that region is no longer solid color.
-    region = out.crop((0, 0, 400, 200))
+    region = out.crop((0, 0, 200, 100))
     colors = region.getcolors(maxcolors=100000)
     assert colors is None or len(colors) > 20, "watermark missing top-left"
     buf = io.BytesIO(); pc.save_jpeg(out, buf)
@@ -501,6 +501,7 @@ def test_process_cover_phase2():
     finally:
         pc.requests.get = orig_get
     assert size == "800x450", size
+    assert seen["url"] == "https://www.naughtyblog.st/wp-content/uploads/c.jpg", seen
     assert "Mozilla" in seen["headers"]["User-Agent"]
     assert seen["headers"]["Referer"].startswith("https://www.naughtyblog")
 
@@ -538,6 +539,26 @@ def test_process_cover_job_contract():
     assert sent["sendPhoto"]["data"]["has_spoiler"] == "true"
     assert sent["done"]["cover_job"] == "draft123.job456"
     assert sent["done"]["file_id"] == "PHOTO1"
+    # store_only: silent temp photo -> file_id reported -> temp deleted,
+    # no caption/preview keyboard.
+    sent.clear()
+    pc.load_cover = lambda payload, token: (Image.new("RGB", (800, 450)), "800x450")
+    pc.tg_api = fake_tg
+    pc.requests.post = lambda url, json=None, headers=None, timeout=None: (
+        sent.update(done_url=url, done=json), _Resp())[1]
+    try:
+        pc.run_job({
+            "chat_id": "1", "user_id": "2", "mode": "store_only",
+            "cover_job": "draft123.job789", "wm_pos": "tl",
+            "base": "https://example.workers.dev",
+        })
+    finally:
+        pc.load_cover = orig_load
+        pc.tg_api = orig_tg
+        pc.requests.post = orig_post
+    assert "caption" not in sent["sendPhoto"]["data"]
+    assert sent["done"]["file_id"] == "PHOTO1"
+    assert sent["deleteMessage"]["data"]["message_id"] == 55
 
 if __name__ == "__main__":
     test_parse(); test_extract(); test_compose(); test_pick_and_diag(); test_strict_and_parse2(); test_sweet_lika(); test_diag_detail(); test_final_fix(); test_caption_and_chunks(); test_principled_fix(); test_gallery_links_and_jina(); test_worker_fetch_first(); test_quality_fix(); test_album_links_message(); test_process_cover_phase2(); test_process_cover_job_contract()

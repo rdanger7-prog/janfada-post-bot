@@ -13,8 +13,10 @@ Local test: python3 process_cover.py --input in.jpg --output out.jpg [--wm-pos t
 
 Phase 2: payload may carry cover_url (NaughtyBlog first image) instead of
 cover_file_id (Carter's own photo), plus reply_markup (editable-preview
-keyboard). Either way output is Full HD 1920, JPEG q96 4:4:4, tiny
-watermark (default top-left), always on.
+keyboard). Source dimensions are preserved (no Full HD upscale); only the
+tiny watermark (default top-left) is composited, JPEG q96 4:4:4.
+mode=store_only silently stores the watermarked photo file_id on the
+draft via the Worker and deletes the temporary admin-chat photo.
 """
 import argparse
 import base64
@@ -35,7 +37,6 @@ except ImportError:  # nb_extract path needs no Pillow
     Image = ImageFilter = None
 
 ROOT = Path(__file__).resolve().parent
-TARGET_WIDTH = 1920  # Full HD output width (Carter round-2: watermark quality)
 JPEG_QUALITY = 96
 JPEG_SUBSAMPLING = 0  # 4:4:4, no chroma smearing on the small watermark text
 WM_WIDTH_RATIO = 0.17   # tiny/minimal watermark (~half the old 0.34), still readable
@@ -59,17 +60,12 @@ def save_jpeg(img, buf) -> None:
 def process_cover(img, watermark, wm_pos: str = "tl"):
     """Watermark only (censoring is Telegram has_spoiler, not pixel blur).
 
-    Full HD: cover is scaled to 1920px wide (Lanczos up or down) BEFORE the
-    watermark is composited, so the 860px-wide watermark source is only ever
-    downscaled (1920*0.17=326px) and stays sharp instead of being baked into
-    a small 1280px cover and re-compressed."""
+    Native dimensions are preserved exactly: no upscale/downscale, only
+    the small watermark is composited in the chosen corner."""
     img = img.convert("RGB")
-    if img.width != TARGET_WIDTH:
-        h = max(1, round(img.height * TARGET_WIDTH / img.width))
-        img = img.resize((TARGET_WIDTH, h), Image.LANCZOS)
     if wm_pos not in WM_POSITIONS:
         wm_pos = "tl"
-    wm_w = max(WM_MIN_WIDTH, int(img.width * WM_WIDTH_RATIO))
+    wm_w = min(img.width, max(WM_MIN_WIDTH, int(img.width * WM_WIDTH_RATIO)))
     wm_h = int(watermark.height * wm_w / watermark.width)
     wm = watermark.resize((wm_w, wm_h), Image.LANCZOS)
     # Gentle sharpen of the downscaled banner (alpha preserved) so the
@@ -124,58 +120,35 @@ BROWSER_HEADERS = {
 
 
 def download_cover_url(payload):
-    """Download the NaughtyBlog cover: direct with browser headers first
-    (largest upgraded variant wins, for Full HD), then the Worker
-    /runner/fetch binary proxy via cover_maker (CDN may block runner IP).
-    Lazy cover_maker import: it imports this module, so a top-level
-    import here would be circular.
-    Returns (image, source_size_str)."""
+    """Download exactly the supplied NaughtyBlog cover URL (source
+    dimensions preserved; no upgraded-variant hunt), then the Worker
+    /runner/fetch binary proxy for the same URL if the CDN blocks the
+    runner IP. Returns (image, source_size_str)."""
     url = payload["cover_url"]
-    candidates = [url]
-    cm = None
+    errors = []
+    try:
+        r = requests.get(url, headers=BROWSER_HEADERS, timeout=60)
+        r.raise_for_status()
+        img = Image.open(io.BytesIO(r.content))
+        img.load()
+        if img.width >= 50 and img.height >= 50:
+            return img, f"{img.width}x{img.height}"
+        errors.append(f"tiny {img.size}")
+    except Exception as e:
+        errors.append(f"{type(e).__name__} {str(e)[:100]}")
     try:
         import cover_maker as cm
         cm.WORKER_BASE = payload.get("base") or ""
-        candidates = cm.upgrade_image_urls(url) or [url]
-    except Exception as e:
-        print(f"cover_maker import failed, direct only: {e}")
-    errors = []
-    best = None
-    for cand in candidates[:6]:
-        try:
-            r = requests.get(cand, headers=BROWSER_HEADERS, timeout=60)
-            r.raise_for_status()
-            img = Image.open(io.BytesIO(r.content))
+        img = cm.worker_fetch_image(url)
+        if img is not None:
             img.load()
-            if img.width < 50 or img.height < 50:
-                errors.append(f"{cand[:80]}: tiny {img.size}")
-                continue
-            if best is None or img.width * img.height > best.width * best.height:
-                best = img
-            if best.width >= TARGET_WIDTH:
-                break
-        except Exception as e:
-            errors.append(f"{cand[:80]}: {type(e).__name__} {str(e)[:100]}")
-    if best is None and cm is not None:
-        for cand in candidates[:6]:
-            img = cm.worker_fetch_image(cand)
-            if img is None:
-                continue
-            try:
-                img.load()
-            except Exception:
-                continue
-            if img.width < 50 or img.height < 50:
-                continue
-            if best is None or img.width * img.height > best.width * best.height:
-                best = img
-            if best.width >= TARGET_WIDTH:
-                break
-    if best is None:
-        raise RuntimeError("کاور از لینک ناتی‌بلاگ دانلود نشد: "
-                           + " | ".join(errors[:3]))
-    return best, f"{best.width}x{best.height}"
-
+            if img.width >= 50 and img.height >= 50:
+                return img, f"{img.width}x{img.height}"
+            errors.append(f"proxy tiny {img.size}")
+    except Exception as e:
+        errors.append(f"proxy {type(e).__name__} {str(e)[:100]}")
+    raise RuntimeError("کاور از لینک ناتی‌بلاگ دانلود نشد: "
+                       + " | ".join(errors[:3]))
 
 def load_cover(payload, token):
     """(image, source_size) from Carter's photo file_id or cover_url."""
@@ -203,11 +176,40 @@ def run_job(payload: dict) -> None:
     spoiler = payload.get("spoiler") == "1" or wm_spoiler == "1"
     try:
         cover, source_size = load_cover(payload, token)
-        print(f"cover source {source_size} -> Full HD {TARGET_WIDTH}px")
+        print(f"cover source {source_size} -> native size + watermark")
         out = process_cover(cover, watermark=load_watermark(), wm_pos=wm_pos or "tl")
         buf = io.BytesIO()
         save_jpeg(out, buf)
         buf.seek(0)
+        if payload.get("mode") == "store_only":
+            msg = tg_api(
+                token, "sendPhoto",
+                data={"chat_id": chat_id, "disable_notification": "true"},
+                files={"photo": ("cover.jpg", buf, "image/jpeg")},
+            )
+            file_id = msg["photo"][-1]["file_id"]
+            try:
+                r = requests.post(
+                    payload["base"].rstrip("/") + "/runner/done",
+                    json={"kind": "cover", "user_id": payload["user_id"],
+                          "chat_id": chat_id,
+                          "cover_job": payload.get("cover_job") or "",
+                          "file_id": file_id, "message_id": msg["message_id"],
+                          "source_size": source_size},
+                    headers={"X-Runner-Key": os.environ.get("RUNNER_KEY", "")},
+                    timeout=30,
+                )
+                print(f"worker /runner/done HTTP {r.status_code}")
+                if r.status_code != 200:
+                    raise RuntimeError(f"worker /runner/done HTTP {r.status_code}")
+            finally:
+                try:
+                    tg_api(token, "deleteMessage", data={
+                        "chat_id": chat_id, "message_id": msg["message_id"]})
+                except Exception as de:
+                    print(f"temporary cover delete failed: {de}")
+            print("watermarked cover stored on draft OK")
+            return
         # Preview header only if it cannot push the caption past Telegram's 1024 cap.
         visible = len(re.sub(r"<[^>]+>", "", payload["caption"]))
         caption = ("👀 <b>پیش‌نمایش پست</b>\n\n" + payload["caption"]) if visible <= 990 else payload["caption"]
@@ -273,20 +275,25 @@ def run_job(payload: dict) -> None:
             try:
                 if draft_id and draft_id != "manual":
                     kb = {"inline_keyboard": [
-                        [{"text": "🔁 تلاش دوباره پردازش کاور",
-                          "callback_data": f"cover_retry:{draft_id}", "style": "success"}],
+                        [{"text": "💧 خاموش کردن واترمارک و ادامه",
+                          "callback_data": f"wm_off_draft:{draft_id}", "style": "success"}],
+                        [{"text": "🔁 تلاش دوباره واترمارک",
+                          "callback_data": f"wm_retry_draft:{draft_id}", "style": "primary"}],
                         [{"text": "🖼 تعویض کاور",
-                          "callback_data": f"cover_replace:{draft_id}", "style": "primary"},
+                          "callback_data": f"cover_replace:{draft_id}"},
                          {"text": "🗓 صف انتشار", "callback_data": "queue_list"}],
                     ]}
                 else:
                     kb = {"inline_keyboard": [
-                        [{"text": "🔁 تلاش دوباره", "callback_data": "retry_preview", "style": "primary"}],
+                        [{"text": "💧 خاموش کردن واترمارک و ادامه",
+                          "callback_data": "wm_off_continue", "style": "success"}],
+                        [{"text": "🔁 تلاش دوباره واترمارک",
+                          "callback_data": "wm_retry", "style": "primary"}],
                         [{"text": "❌ لغو", "callback_data": "cancel", "style": "danger"}],
                     ]}
                 tg_api(token, "sendMessage", data={
                     "chat_id": chat_id,
-                    "text": "❌ پردازش کاور ناموفق بود.\n🔍 خطا: <code>"
+                    "text": "❌ پردازش واترمارک کاور ناموفق بود.\n🔍 خطا: <code>"
                             + str(e).replace("&", "&amp;").replace("<", "&lt;")[:300] + "</code>",
                     "parse_mode": "HTML",
                     "reply_markup": json.dumps(kb),

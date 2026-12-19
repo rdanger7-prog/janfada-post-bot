@@ -134,11 +134,20 @@ export function panelKeyboard(queueCount = 0) {
 }
 
 // Cover spoiler toggle: Telegram has_spoiler (tap to reveal), NOT pixel blur.
-export function coverOptionsKeyboard(spoiler) {
+// Watermark defaults ON (Carter 2026-12-19); the toggle is the instant
+// escape hatch if watermark processing errors or gets stuck.
+export function watermarkToggleButton(data = {}) {
+  const on = data.watermark !== false;
+  return btn(`💧 واترمارک: ${on ? 'روشن ✅' : 'خاموش ⬜'}`,
+    'edit_watermark', on ? 'success' : undefined);
+}
+
+export function coverOptionsKeyboard(spoiler, watermark = true) {
   return {
     inline_keyboard: [
       [btn(spoiler ? '🙈 سانسور (اسپویلر): روشن ✅' : '🙈 سانسور (اسپویلر): خاموش ⬜',
         'spoiler_toggle', spoiler ? 'success' : undefined)],
+      [watermarkToggleButton({ watermark })],
       [btn('➡️ ادامه', 'cover_done', 'primary')],
       cancelRow(),
     ],
@@ -172,6 +181,7 @@ export function newReleaseKeyboard(on = true) {
 export function previewKeyboard(opts = {}) {
   return {
     inline_keyboard: [
+      [watermarkToggleButton(opts.data || {})],
       [btn('📢 انتشار در کانال', 'publish', 'success')],
       ...(opts.backToQueue ? [[btn('🗓 برگشت به صف انتشار', 'queue_list')]] : []),
       [btn('✏️ ساخت از اول', 'restart', 'primary'), btn('❌ لغو', 'cancel', 'danger')],
@@ -194,6 +204,7 @@ export function editPreviewKeyboard(data = {}, hasLinks = false, opts = {}) {
       [btn('📅 تاریخ', 'edit_date')],
       [btn(`🔥 فیلم جدید: ${newOn ? 'روشن ✅' : 'خاموش ⬜'}`, 'edit_new', newOn ? 'success' : undefined)],
       [btn(`🙈 سانسور: ${spoilerOn ? 'روشن ✅' : 'خاموش ⬜'}`, 'edit_spoiler', spoilerOn ? 'success' : undefined)],
+      [watermarkToggleButton(data)],
       [btn('📌 پی‌نوشت', 'edit_note')],
       [btn('✅ ثبت', 'edit_submit', 'success')],
       ...(opts.scheduledAt ? [[
@@ -826,17 +837,21 @@ function admins(env) {
 
 function freshData() {
   return {
-    coverFileId: '', coverUrl: '', spoiler: false, wmPos: 'tl', newRelease: true,
+    coverFileId: '', coverUrl: '', spoiler: false, watermark: true,
+    wmPos: 'tl', newRelease: true,
     studio: '', series: '', title: '', date: '', stars: [],
     qualityMode: '', screenshots: '', teaser: '', downloads: [], note: '',
   };
 }
 
-// Existing processed-cover identity: older drafts may already carry a
-// watermarked photo for one exact cover source + watermark corner. It
-// stays preferred when it matches, but Carter removed cover processing
-// from the publish path (2026-12-19): a missing processed photo must
-// never block preview/publish/schedule again.
+export const watermarkOn = (data = {}) => data.watermark !== false;
+export const originalCoverPhoto = (data = {}) =>
+  data.coverFileId || data.coverUrl || '';
+
+// Processed-cover identity: one exact cover source + watermark corner.
+// Watermark processing starts as soon as a cover enters the queue /
+// preview (never at publish time) and the result lives on the draft.
+// No Full HD upscale: source dimensions/quality are preserved.
 export function coverSourceKey(data = {}) {
   if (!data.coverFileId && !data.coverUrl) return '';
   return [
@@ -846,24 +861,39 @@ export function coverSourceKey(data = {}) {
 }
 
 export function storedCoverPhotoId(draft, data = {}) {
-  if (!draft) return '';
+  if (!draft || !watermarkOn(data)) return '';
   const key = coverSourceKey(data);
   if (!key) return '';
   if (draft.coverPhotoId && draft.coverPhotoKey === key) return draft.coverPhotoId;
   const pd = draft.publishData;
-  if (pd?.photoId && coverSourceKey(pd.data || {}) === key) return pd.photoId;
+  if (pd?.photoId && watermarkOn(pd.data || {})
+    && coverSourceKey(pd.data || {}) === key) return pd.photoId;
   return '';
 }
 
-// Instant cover for preview/publish/schedule: an already-processed
-// (watermarked) photo when one exists for this exact cover, otherwise
-// Carter's own cover file or the NaughtyBlog cover URL as-is. Telegram
-// sendPhoto accepts a file_id or a public URL, so no runner, no Full HD
-// upscale and no waiting. New covers therefore publish without the
-// Janfada watermark until/unless a processed photo already exists.
+// Selected cover right now: watermark OFF -> original instantly;
+// watermark ON -> processed photo when ready, otherwise the original
+// for preview display only (publish/schedule gate on readiness and
+// always offer the instant watermark-off escape).
 export function instantCoverPhoto(data = {}, draft = null) {
-  return storedCoverPhotoId(draft, data)
-    || data.coverFileId || data.coverUrl || '';
+  if (!watermarkOn(data)) return originalCoverPhoto(data);
+  return storedCoverPhotoId(draft, data) || originalCoverPhoto(data);
+}
+
+export function watermarkReady(data = {}, draft = null, sess = null) {
+  if (!originalCoverPhoto(data) || !watermarkOn(data)) return true;
+  if (storedCoverPhotoId(draft, data)) return true;
+  return !!(sess?.watermarkPhotoId
+    && sess.watermarkCoverKey === coverSourceKey(data));
+}
+
+export function selectedCoverPhoto(data = {}, draft = null, sess = null) {
+  if (!watermarkOn(data)) return originalCoverPhoto(data);
+  if (sess?.watermarkPhotoId
+    && sess.watermarkCoverKey === coverSourceKey(data)) {
+    return sess.watermarkPhotoId;
+  }
+  return storedCoverPhotoId(draft, data);
 }
 
 function draftDataSnapshot(draft) {
@@ -876,7 +906,8 @@ function draftDataSnapshot(draft) {
     title: meta.title || draft?.title || '', stars: meta.stars || [],
     date: meta.date || '', coverUrl: meta.coverUrl || '',
     coverFileId: meta.coverFileId || '', newRelease: meta.newRelease !== false,
-    note: meta.note || '', spoiler: !!meta.spoiler, wmPos: meta.wmPos || 'tl',
+    note: meta.note || '', spoiler: !!meta.spoiler,
+    watermark: meta.watermark !== false, wmPos: meta.wmPos || 'tl',
     screenshots: draft?.links?.screenshot || '', teaser: draft?.links?.teaser || '',
     qualityMode: 'single',
     downloads: [{
@@ -909,6 +940,162 @@ async function dispatchCoverMaker(env, origin, payload) {
   });
   if (r.status === 204) return { ok: true };
   return { ok: false, error: `GitHub dispatch HTTP ${r.status}: ${(await r.text()).slice(0, 200)}` };
+}
+
+// ------------------------------------------------------- cover watermark
+// Default ON, native source dimensions (no upscale). Processing starts
+// when the cover enters the queue/preview, never at publish time, and
+// the result is stored on the draft (or manual session). Every wait /
+// error state carries the instant «خاموش کردن واترمارک و ادامه» exit.
+const WM_STALE_MS = 10 * 60 * 1000;
+const WM_MAX_ATTEMPTS = 3;
+
+export function watermarkWaitKeyboard(draftJobId = '') {
+  return { inline_keyboard: [
+    [btn('💧 خاموش کردن واترمارک و ادامه',
+      draftJobId ? `wm_off_draft:${draftJobId}` : 'wm_off_continue', 'success')],
+    [btn('🔁 تلاش دوباره واترمارک',
+      draftJobId ? `wm_retry_draft:${draftJobId}` : 'wm_retry', 'primary')],
+    ...(draftJobId
+      ? [[btn('🖼 تعویض کاور', `cover_replace:${draftJobId}`),
+          btn('🗓 صف انتشار', 'queue_list')]]
+      : [[btn('↩️ برگشت به پیش‌نمایش', 'edit_back')]]),
+  ] };
+}
+
+async function sendWatermarkWait(env, chatId, draftJobId = '', opts = {}) {
+  const actionText = opts.action === 'schedule'
+    ? 'زمان‌بندی' : opts.action === 'now' ? 'انتشار فوری' : 'ادامه';
+  const head = opts.error
+    ? '❌ <b>واترمارک کاور ارور داد</b>'
+    : '⏳ <b>واترمارک کاور در حال پردازشه</b>';
+  return send(env, chatId,
+    `${head}\n` +
+    (opts.error ? `🔍 خطا: <code>${escapeHtml(String(opts.error).slice(0, 300))}</code>\n` : '') +
+    (opts.pending
+      ? `✅ انتخابت ثبت شد: ${actionText}؛ به محض آماده شدن واترمارک خودش انجام می‌شه.\n`
+      : '') +
+    'اگه نمی‌خوای صبر کنی، واترمارک رو خاموش کن تا با کاور اصلی آنی ادامه بدیم 👇',
+    watermarkWaitKeyboard(draftJobId));
+}
+
+async function dispatchWatermark(env, origin, { draftJobId, userId, chatId, data, jobId }) {
+  return dispatchCoverMaker(env, origin || env.WORKER_URL || '', {
+    kind: 'cover', mode: 'store_only',
+    user_id: String(userId || admins(env)[0] || ''),
+    chat_id: String(chatId || userId || admins(env)[0] || ''),
+    cover_job: `${draftJobId || 'manual'}.${jobId}`,
+    cover_file_id: data.coverFileId || '',
+    cover_url: data.coverUrl || '',
+    wm_pos: WM_POSITIONS.includes(data.wmPos) ? data.wmPos : 'tl',
+  });
+}
+
+async function ensureDraftWatermark(env, origin, draft, opts = {}) {
+  if (!draft || draft.status === 'published') return { status: 'none' };
+  const data = opts.data || draftDataSnapshot(draft);
+  if (!originalCoverPhoto(data)) return { status: 'none' };
+  if (!watermarkOn(data)) return { status: 'off' };
+  if (storedCoverPhotoId(draft, data)) return { status: 'ready' };
+  const key = coverSourceKey(data);
+  const proc = draft.coverProcessing || {};
+  const same = proc.coverKey === key;
+  const now = Date.now();
+  if (same && proc.status === 'processing' && !opts.force
+    && now - (proc.lastDispatchAt || proc.startedAt || 0) < WM_STALE_MS) {
+    return { status: 'processing', processing: proc };
+  }
+  if (same && proc.status === 'failed' && !opts.force) {
+    return { status: 'failed', error: proc.error || 'پردازش واترمارک ناموفق بود' };
+  }
+  const attempts = same ? (proc.attempts || 0) : 0;
+  if (attempts >= WM_MAX_ATTEMPTS && !opts.force) {
+    return { status: 'failed', error: proc.error || 'پردازش واترمارک چند بار ناموفق بود' };
+  }
+  const jobId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  draft.coverProcessing = {
+    id: jobId, status: 'processing', coverKey: key,
+    startedAt: now, lastDispatchAt: now, attempts: attempts + 1,
+    error: '', notifiedAt: null,
+  };
+  await saveDraft(env, draft);
+  const res = await dispatchWatermark(env, origin, {
+    draftJobId: draft.jobId,
+    userId: opts.userId || draft.claimedBy || admins(env)[0],
+    chatId: opts.chatId || opts.userId || draft.claimedBy || admins(env)[0],
+    data, jobId,
+  });
+  if (!res.ok) {
+    draft.coverProcessing = {
+      ...draft.coverProcessing, status: 'failed', error: res.error,
+    };
+    await saveDraft(env, draft).catch(() => {});
+    if (opts.notify) {
+      await sendWatermarkWait(env,
+        opts.chatId || opts.userId || admins(env)[0], draft.jobId,
+        { error: res.error, pending: !!draft.pendingPublish,
+          action: draft.pendingPublish?.action }).catch(() => {});
+    }
+    return { status: 'failed', error: res.error };
+  }
+  return { status: 'processing', processing: draft.coverProcessing };
+}
+
+async function ensureSessionWatermark(env, origin, userId, sess, opts = {}) {
+  const data = sess?.data || {};
+  if (!originalCoverPhoto(data)) return { status: 'none' };
+  if (!watermarkOn(data)) return { status: 'off' };
+  if (sess.draftJobId) {
+    const draft = await loadDraft(env, sess.draftJobId).catch(() => null);
+    if (draft) {
+      const out = await ensureDraftWatermark(env, origin, draft,
+        { ...opts, data, userId, chatId: sess.chatId });
+      const stored = storedCoverPhotoId(draft, data);
+      if (stored) {
+        sess.watermarkPhotoId = stored;
+        sess.watermarkCoverKey = coverSourceKey(data);
+      }
+      return out;
+    }
+  }
+  if (watermarkReady(data, null, sess)) return { status: 'ready' };
+  const key = coverSourceKey(data);
+  const proc = sess.coverProcessing || {};
+  const same = proc.coverKey === key;
+  const now = Date.now();
+  if (same && proc.status === 'processing' && !opts.force
+    && now - (proc.lastDispatchAt || proc.startedAt || 0) < WM_STALE_MS) {
+    return { status: 'processing', processing: proc };
+  }
+  if (same && proc.status === 'failed' && !opts.force) {
+    return { status: 'failed', error: proc.error || 'پردازش واترمارک ناموفق بود' };
+  }
+  const attempts = same ? (proc.attempts || 0) : 0;
+  if (attempts >= WM_MAX_ATTEMPTS && !opts.force) {
+    return { status: 'failed', error: proc.error || 'پردازش واترمارک چند بار ناموفق بود' };
+  }
+  const jobId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  sess.coverProcessing = {
+    id: jobId, status: 'processing', coverKey: key,
+    startedAt: now, lastDispatchAt: now, attempts: attempts + 1,
+    error: '', notifiedAt: null,
+  };
+  sess.coverJobId = jobId;
+  await saveSession(env, userId, sess);
+  const res = await dispatchWatermark(env, origin, {
+    draftJobId: '', userId, chatId: sess.chatId, data, jobId,
+  });
+  if (!res.ok) {
+    sess.coverProcessing = { ...sess.coverProcessing, status: 'failed', error: res.error };
+    await saveSession(env, userId, sess).catch(() => {});
+    if (opts.notify) {
+      await sendWatermarkWait(env, sess.chatId, '',
+        { error: res.error, pending: !!sess.pendingPublish,
+          action: sess.pendingPublish }).catch(() => {});
+    }
+    return { status: 'failed', error: res.error };
+  }
+  return { status: 'processing', processing: sess.coverProcessing };
 }
 
 const coverJobKey = (id) => `coverjob:${id}`;
@@ -984,21 +1171,25 @@ async function startProcessing(env, origin, userId, sess) {
     sess.previewIsPhoto = false;
     await saveSession(env, userId, sess);
     await send(env, sess.chatId, `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}`,
-      previewKeyboard({ backToQueue: !!sess.fromQueue }));
+      previewKeyboard({ backToQueue: !!sess.fromQueue, data: sess.data }));
     return;
   }
-  const photo = instantCoverPhoto(sess.data);
+  await ensureSessionWatermark(env, origin, userId, sess).catch(() => null);
+  const photo = selectedCoverPhoto(sess.data, null, sess)
+    || instantCoverPhoto(sess.data);
   try {
     const msg = await tg(env, 'sendPhoto', {
       chat_id: sess.chatId, photo,
       caption: captionVisibleLength(sess.caption) <= 990
         ? `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}` : sess.caption,
       parse_mode: 'HTML', ...(sess.data.spoiler ? { has_spoiler: true } : {}),
-      reply_markup: previewKeyboard({ backToQueue: !!sess.fromQueue }),
+      reply_markup: previewKeyboard({ backToQueue: !!sess.fromQueue, data: sess.data }),
     });
     sess.previewMsgId = msg?.message_id || null;
     sess.previewFileId = msg?.photo?.at(-1)?.file_id || photo;
     sess.previewCoverKey = coverSourceKey(sess.data);
+    sess.previewWatermark = watermarkOn(sess.data)
+      && photo === selectedCoverPhoto(sess.data, null, sess);
     sess.previewIsPhoto = true;
   } catch (e) {
     sess.previewFileId = '';
@@ -1007,7 +1198,7 @@ async function startProcessing(env, origin, userId, sess) {
       `⚠️ عکس کاور برای پیش‌نمایش ارسال نشد؛ پیش‌نمایش متنی رو می‌فرستم.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>`);
     const msg = await send(env, sess.chatId,
       `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}`,
-      previewKeyboard({ backToQueue: !!sess.fromQueue }));
+      previewKeyboard({ backToQueue: !!sess.fromQueue, data: sess.data }));
     sess.previewMsgId = msg?.message_id || null;
   }
   await saveSession(env, userId, sess);
@@ -1779,6 +1970,7 @@ async function presentDraft(env, origin, draft) {
   // Phase 3: Carter already approved this one into the schedule (or it
   // is mid-publish) — a late merge must not reopen its preview.
   if (draft.publishState === 'scheduled' || draft.publishState === 'publishing') return 1;
+  await ensureDraftWatermark(env, origin, draft).catch(() => null);
   let presented = 0;
   for (const admin of admins(env)) {
     const sess = await loadSession(env, admin).catch(() => null);
@@ -1897,6 +2089,7 @@ export async function handleInternalDraft(request, env, origin = '') {
       resolvedRec.draftJobId = jobId;
       await saveMetaRec(env, resolvedRec).catch(() => {});
     }
+    await ensureDraftWatermark(env, origin, existing).catch(() => null);
     if ((!existing.notified || newlyAttached || stateChanged)
       && existing.status !== 'published' && !existing.waitingMagnet) {
       const sent = existing.filmKey
@@ -1978,6 +2171,7 @@ export async function handleInternalDraft(request, env, origin = '') {
     }));
   }
   await saveDraft(env, draft);
+  await ensureDraftWatermark(env, origin, draft).catch(() => null);
   if (waitingMagnet) {
     // Queue-only notice; no preview auto-open until the magnet arrives.
     let sent = 0;
@@ -2040,8 +2234,11 @@ async function activateDraft(env, userId, chatId, draft, origin, opts = {}) {
       data: draftDataSnapshot(draft),
     };
     if (!sess.data.title && draft.title) sess.data.title = draft.title;
-    sess.previewFileId = storedCoverPhotoId(draft, sess.data);
+    sess.watermarkPhotoId = storedCoverPhotoId(draft, sess.data);
+    sess.watermarkCoverKey = sess.watermarkPhotoId ? coverSourceKey(sess.data) : '';
+    sess.previewFileId = sess.watermarkPhotoId;
     sess.previewCoverKey = sess.previewFileId ? coverSourceKey(sess.data) : '';
+    sess.previewWatermark = !!sess.watermarkPhotoId;
     sess.previewIsPhoto = !!sess.previewFileId;
     sess.previewPending = false;
     await saveSession(env, userId, sess);
@@ -2120,6 +2317,7 @@ function mergeMetaFields(base = {}, incoming = {}) {
   if (incoming.stars?.length) merged.stars = incoming.stars;
   if (incoming.newRelease !== undefined) merged.newRelease = incoming.newRelease;
   if (incoming.spoiler !== undefined) merged.spoiler = incoming.spoiler;
+  if (incoming.watermark !== undefined) merged.watermark = incoming.watermark !== false;
   merged.missing = computeMissing(merged);
   return merged;
 }
@@ -2177,6 +2375,7 @@ export function sanitizeMetadata(raw) {
     note: String(m.note || '').slice(0, 500),
     newRelease: m.newRelease !== false,
     spoiler: !!m.spoiler,
+    watermark: m.watermark !== false,
     wmPos: WM_POSITIONS.includes(m.wmPos) ? m.wmPos : 'tl',
   };
   if (!meta.filename) meta.filename = filmFilename(meta.stars, meta.title, meta.underCoverLine);
@@ -2204,7 +2403,8 @@ function dataFromMeta(meta, links) {
     title: meta.title || '', stars: meta.stars || [], date: meta.date || '',
     coverUrl: meta.coverUrl || '', coverFileId: meta.coverFileId || '',
     newRelease: meta.newRelease !== false, note: meta.note || '',
-    spoiler: !!meta.spoiler, wmPos: meta.wmPos || 'tl',
+    spoiler: !!meta.spoiler, watermark: meta.watermark !== false,
+    wmPos: meta.wmPos || 'tl',
   };
   if (links) {
     data.screenshots = links.screenshot || '';
@@ -2233,7 +2433,8 @@ async function syncMetaFromSession(env, userId, sess) {
         studio: d.studio, series: d.series, title: d.title, stars: d.stars,
         date: d.date, coverUrl: d.coverUrl || '', coverFileId: d.coverFileId || '',
         note: d.note || '', newRelease: d.newRelease !== false,
-        spoiler: !!d.spoiler, wmPos: d.wmPos || 'tl',
+        spoiler: !!d.spoiler, watermark: d.watermark !== false,
+        wmPos: d.wmPos || 'tl',
         filename: sess.auto.filename,
         missing: computeMissing(d, { underCover: false }),
       };
@@ -2250,14 +2451,18 @@ async function syncMetaFromSession(env, userId, sess) {
         studio: d.studio, series: d.series, title: d.title, stars: d.stars,
         date: d.date, coverUrl: d.coverUrl || '', coverFileId: d.coverFileId || '',
         note: d.note || '', newRelease: d.newRelease !== false,
-        spoiler: !!d.spoiler, wmPos: d.wmPos || 'tl',
+        spoiler: !!d.spoiler, watermark: d.watermark !== false,
+        wmPos: d.wmPos || 'tl',
         filename: sess.auto?.filename || draft.meta?.filename || '',
         missing: computeMissing(d, { underCover: false }),
       };
       draft.title = d.title || draft.title;
       const coverKey = coverSourceKey(d);
       const storedPhoto = storedCoverPhotoId(draft, d)
-        || ((!sess.previewCoverKey || sess.previewCoverKey === coverKey) ? sess.previewFileId : '');
+        || (watermarkOn(d) && sess.watermarkPhotoId
+          && sess.watermarkCoverKey === coverKey ? sess.watermarkPhotoId : '')
+        || (watermarkOn(d) && sess.previewWatermark
+          && sess.previewCoverKey === coverKey ? sess.previewFileId : '');
       if (storedPhoto) {
         draft.coverPhotoId = storedPhoto;
         draft.coverPhotoKey = coverKey;
@@ -2271,7 +2476,7 @@ async function syncMetaFromSession(env, userId, sess) {
           data: { ...d },
           caption: buildCaption(d),
           spoiler: !!d.spoiler,
-          photoId: storedPhoto || '',
+          photoId: watermarkOn(d) ? (storedPhoto || '') : originalCoverPhoto(d),
         };
       }
       if (draft.pendingPublish) {
@@ -2285,9 +2490,10 @@ async function syncMetaFromSession(env, userId, sess) {
   }
 }
 
-// Render (or re-render) the editable preview. With a cover, the runner
-// processes it (Full HD + tiny watermark top-left, always on) and sends
-// the photo with the edit keyboard attached; text-only renders inline.
+// Render (or re-render) the editable preview instantly with the
+// original cover while watermark processing (started early, native
+// dimensions, no upscale) runs in the background; when it lands the
+// preview media is swapped to the watermarked photo.
 function previewOpts(sess) {
   return {
     retry: !!(sess.auto?.extractFailed || sess.auto?.nbUrl),
@@ -2312,12 +2518,15 @@ async function renderEditPreview(env, origin, userId, sess, opts = {}) {
     sess.previewIsPhoto = false;
   }
   let draft = null;
-  if (hasCover && sess.draftJobId) {
-    draft = await loadDraft(env, sess.draftJobId).catch(() => null);
-    const stored = storedCoverPhotoId(draft, d);
-    if (stored) {
-      sess.previewFileId = stored;
-      sess.previewCoverKey = coverKey;
+  if (hasCover) {
+    await ensureSessionWatermark(env, origin, userId, sess).catch(() => null);
+    if (sess.draftJobId) {
+      draft = await loadDraft(env, sess.draftJobId).catch(() => null);
+      const stored = storedCoverPhotoId(draft, d);
+      if (stored) {
+        sess.watermarkPhotoId = stored;
+        sess.watermarkCoverKey = coverKey;
+      }
     }
   }
   if (hasCover && captionVisibleLength(sess.caption) <= CAPTION_LIMIT) {
@@ -2337,7 +2546,8 @@ async function renderEditPreview(env, origin, userId, sess, opts = {}) {
         }
       }
     }
-    const photo = sess.previewFileId || instantCoverPhoto(d, draft);
+    const photo = selectedCoverPhoto(d, draft, sess)
+      || instantCoverPhoto(d, draft);
     try {
       const msg = await tg(env, 'sendPhoto', {
         chat_id: sess.chatId, photo,
@@ -2349,6 +2559,8 @@ async function renderEditPreview(env, origin, userId, sess, opts = {}) {
       sess.previewMsgId = msg?.message_id || null;
       sess.previewFileId = msg?.photo?.at(-1)?.file_id || photo;
       sess.previewCoverKey = coverKey;
+      sess.previewWatermark = watermarkOn(d)
+        && photo === selectedCoverPhoto(d, draft, sess);
       sess.previewIsPhoto = true;
       await saveSession(env, userId, sess);
       return;
@@ -2378,6 +2590,14 @@ async function updateEditPreviewCaption(env, origin, userId, sess) {
   const d = sess.data;
   sess.step = 'edit_preview';
   sess.caption = buildCaption(d);
+  const draft = sess.draftJobId
+    ? await loadDraft(env, sess.draftJobId).catch(() => null) : null;
+  const desiredPhoto = selectedCoverPhoto(d, draft, sess)
+    || originalCoverPhoto(d);
+  if (desiredPhoto && sess.previewIsPhoto && sess.previewFileId
+    && desiredPhoto !== sess.previewFileId) {
+    return renderEditPreview(env, origin, userId, sess, { forceNew: true });
+  }
   const kb = editPreviewKeyboard(d, linksComplete(d), previewOpts(sess));
   if (sess.previewMsgId && !sess.previewPending) {
     try {
@@ -2402,27 +2622,39 @@ async function updateEditPreviewCaption(env, origin, userId, sess) {
   return renderEditPreview(env, origin, userId, sess, { forceNew: !!sess.previewMsgId });
 }
 
-// Legacy pending choices (saved while cover processing still gated
-// publishing) execute instantly now: the existing cover photo/URL is
-// enough, so nothing waits for a runner anymore.
-async function executeStoredPending(env, origin, draft, userId, chatId) {
+// Stored publish/schedule choice. New choices carry watermarkGate:
+// they execute when the watermarked cover lands, or instantly with the
+// original cover when Carter taps «خاموش کردن واترمارک و ادامه»
+// (forceOff). Legacy pending choices (pre-watermark-toggle) execute
+// instantly with the existing cover, exactly as before.
+async function executeStoredPending(env, origin, draft, userId, chatId, opts = {}) {
   const pending = draft?.pendingPublish;
   if (!pending) return null;
+  const data = { ...freshData(), ...(pending.data || {}) };
+  if (opts.forceOff || !pending.watermarkGate) data.watermark = false;
+  if (pending.watermarkGate && watermarkOn(data)
+    && originalCoverPhoto(data) && !storedCoverPhotoId(draft, data)) {
+    const out = await ensureDraftWatermark(env, origin, draft,
+      { data, userId, chatId, force: !!opts.forceRetry });
+    if (out.status === 'failed' && opts.notify !== false) {
+      await sendWatermarkWait(env, chatId, draft.jobId,
+        { error: out.error, pending: true, action: pending.action })
+        .catch(() => {});
+    }
+    return { waiting: 'watermark', status: out.status };
+  }
+  const photoId = selectedCoverPhoto(data, draft) || originalCoverPhoto(data);
+  draft.publishData = {
+    data, caption: pending.caption || buildCaption(data),
+    spoiler: !!pending.spoiler, photoId,
+  };
+  if (draft.meta) draft.meta = { ...draft.meta, watermark: data.watermark !== false };
+  draft.pendingPublish = null;
+  if (opts.forceOff) draft.coverProcessing = null;
+  await saveDraft(env, draft);
   if (pending.action === 'schedule') {
-    const data = { ...freshData(), ...(pending.data || {}) };
-    draft.publishData = {
-      data, caption: pending.caption || buildCaption(data),
-      spoiler: !!pending.spoiler,
-      photoId: instantCoverPhoto(data, draft),
-    };
-    draft.pendingPublish = null;
-    draft.coverProcessing = null;
-    await saveDraft(env, draft);
     return scheduleDraft(env, draft, userId, chatId);
   }
-  draft.pendingPublish = null;
-  draft.coverProcessing = null;
-  await saveDraft(env, draft);
   return publishQueuedDraft(env, draft, Date.now(), {
     origin, userId, chatId, action: 'now',
   });
@@ -2467,8 +2699,8 @@ async function scheduleDraft(env, draft, userId, chatId) {
   return { scheduled: true, scheduledAt: slot };
 }
 
-async function executePendingDraft(env, origin, draft, userId, chatId) {
-  return executeStoredPending(env, origin, draft, userId, chatId);
+async function executePendingDraft(env, origin, draft, userId, chatId, opts = {}) {
+  return executeStoredPending(env, origin, draft, userId, chatId, opts);
 }
 
 // Shared publish path (manual preview + edit-flow «ثبت»).
@@ -2491,26 +2723,62 @@ async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts
         { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] });
       return false;
     }
-    if (draft) {
+    if (draft && watermarkOn(d) && originalCoverPhoto(d)
+      && !watermarkReady(d, draft, sess)) {
+      const out = await ensureDraftWatermark(env, origin, draft,
+        { data: d, userId, chatId });
+      const fresh = await loadDraft(env, draft.jobId).catch(() => draft);
+      if (!storedCoverPhotoId(fresh, d)) {
+        fresh.pendingPublish = {
+          action: 'now', data: { ...d }, caption: buildCaption(d),
+          spoiler: !!d.spoiler, coverKey: coverSourceKey(d),
+          watermarkGate: true, userId: String(userId), chatId,
+          requestedAt: Date.now(),
+        };
+        fresh.publishData = {
+          data: { ...d }, caption: buildCaption(d),
+          spoiler: !!d.spoiler, photoId: '',
+        };
+        await saveDraft(env, fresh).catch(() => {});
+        await syncMetaFromSession(env, userId, sess).catch(() => {});
+        await sendWatermarkWait(env, chatId, fresh.jobId, {
+          error: out.status === 'failed' ? out.error : '',
+          pending: true, action: 'now',
+        });
+        return false;
+      }
+      lockDraft = fresh;
+    } else if (draft) {
       lockDraft = draft;
+    }
+    if (lockDraft) {
+      const draft = lockDraft;
       prevPublishState = draft.publishState || '';
       draft.publishState = 'publishing';
       draft.publishingAt = Date.now();
-      const storedPhoto = storedCoverPhotoId(draft, d);
-      const sessionPhoto = (!sess.previewCoverKey || sess.previewCoverKey === coverSourceKey(d))
-        ? sess.previewFileId : '';
-      const clickedPhoto = (!sess.previewMsgId
-        || cqMessage?.message_id === sess.previewMsgId)
-        ? (cqMessage?.photo?.at(-1)?.file_id || '') : '';
+      const photoId = selectedCoverPhoto(d, draft, sess)
+        || originalCoverPhoto(d);
       draft.publishData = {
         data: { ...d }, caption: buildCaption(d), spoiler: !!d.spoiler,
-        photoId: storedPhoto || sessionPhoto || clickedPhoto || instantCoverPhoto(d, draft),
+        photoId,
       };
-      if (draft.publishData.photoId && coverSourceKey(d)) {
-        draft.coverPhotoId = draft.publishData.photoId;
+      if (watermarkOn(d) && photoId && coverSourceKey(d)) {
+        draft.coverPhotoId = photoId;
         draft.coverPhotoKey = coverSourceKey(d);
       }
       await saveDraft(env, draft).catch(() => {});
+    }
+  } else if (watermarkOn(d) && originalCoverPhoto(d)
+    && !watermarkReady(d, null, sess)) {
+    const out = await ensureSessionWatermark(env, origin, userId, sess);
+    if (!watermarkReady(d, null, sess)) {
+      sess.pendingPublish = 'now';
+      await saveSession(env, userId, sess).catch(() => {});
+      await sendWatermarkWait(env, chatId, '', {
+        error: out.status === 'failed' ? out.error : '',
+        pending: true, action: 'now',
+      });
+      return false;
     }
   }
   const releaseLock = async () => {
@@ -2518,14 +2786,8 @@ async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts
     lockDraft.publishState = prevPublishState;
     await saveDraft(env, lockDraft).catch(() => {});
   };
-  const msgPhotoId = (!sess.previewMsgId
-    || cqMessage?.message_id === sess.previewMsgId)
-    ? (cqMessage?.photo?.at(-1)?.file_id || '') : '';
-  const photoId = (lockDraft ? storedCoverPhotoId(lockDraft, d) : '')
-    || ((!sess.previewCoverKey || sess.previewCoverKey === coverSourceKey(d)) ? sess.previewFileId : '')
-    || (!sess.draftJobId ? sess.previewFileId : '')
-    || msgPhotoId
-    || instantCoverPhoto(d, lockDraft);
+  const photoId = selectedCoverPhoto(d, lockDraft, sess)
+    || originalCoverPhoto(d);
   const caption = opts.authoritative
     ? buildCaption(d)
     : (sess.caption || captionFromMessage(cqMessage));
@@ -2646,10 +2908,17 @@ function fillSessionFromMeta(sess, meta) {
   // preview. A manually replaced cover (coverFileId) always wins.
   if (!d.coverFileId && meta.coverUrl && d.coverUrl !== meta.coverUrl) {
     d.coverUrl = meta.coverUrl;
+    d.watermark = true;
     sess.previewFileId = '';
+    sess.watermarkPhotoId = '';
+    sess.watermarkCoverKey = '';
+    sess.coverProcessing = null;
   } else if (!d.coverFileId && !meta.coverUrl && meta.coverDiag && d.coverUrl) {
     d.coverUrl = '';
     sess.previewFileId = '';
+    sess.watermarkPhotoId = '';
+    sess.watermarkCoverKey = '';
+    sess.coverProcessing = null;
   }
   if (!d.coverFileId && meta.coverFileId) d.coverFileId = meta.coverFileId;
   sess.auto = sess.auto || {};
@@ -3342,6 +3611,7 @@ async function showPublishChoice(env, chatId, sess) {
       [btn(already
         ? `🗓 تو صف بمونه (ساعت ${tehranHHMM(draft.scheduledAt)} تهران)`
         : '🗓 بذار تو صف زمان‌بندی', 'queue_choice_schedule', 'primary')],
+      [watermarkToggleButton(sess.data || {})],
       [btn('↩️ برگشت به پیش‌نمایش', 'edit_back')],
       [btn('🗓 صف انتشار', 'queue_list')],
     ] });
@@ -3356,14 +3626,34 @@ async function scheduleSession(env, origin, userId, chatId, sess, cqMessage) {
   }
   await syncMetaFromSession(env, userId, sess);
   const fresh = await loadDraft(env, sess.draftJobId) || draft;
-  const clickedPhoto = (!sess.previewMsgId
-    || cqMessage?.message_id === sess.previewMsgId)
-    ? (cqMessage?.photo?.at(-1)?.file_id || '') : '';
-  const photoId = storedCoverPhotoId(fresh, d)
-    || ((!sess.previewCoverKey || sess.previewCoverKey === coverSourceKey(d)) ? sess.previewFileId : '')
-    || clickedPhoto
-    || instantCoverPhoto(d, fresh);
-  if (photoId && coverSourceKey(d)) {
+  if (watermarkOn(d) && originalCoverPhoto(d)
+    && !watermarkReady(d, fresh, sess)) {
+    const out = await ensureDraftWatermark(env, origin, fresh,
+      { data: d, userId, chatId });
+    const reloaded = await loadDraft(env, fresh.jobId).catch(() => fresh);
+    if (!storedCoverPhotoId(reloaded, d)) {
+      reloaded.pendingPublish = {
+        action: 'schedule', data: { ...d }, caption: buildCaption(d),
+        spoiler: !!d.spoiler, coverKey: coverSourceKey(d),
+        watermarkGate: true, userId: String(userId), chatId,
+        requestedAt: Date.now(),
+      };
+      reloaded.publishData = {
+        data: { ...d }, caption: buildCaption(d),
+        spoiler: !!d.spoiler, photoId: '',
+      };
+      await saveDraft(env, reloaded);
+      await sendWatermarkWait(env, chatId, reloaded.jobId, {
+        error: out.status === 'failed' ? out.error : '',
+        pending: true, action: 'schedule',
+      });
+      return { waiting: 'watermark' };
+    }
+    Object.assign(fresh, reloaded);
+  }
+  const photoId = selectedCoverPhoto(d, fresh, sess)
+    || originalCoverPhoto(d);
+  if (watermarkOn(d) && photoId && coverSourceKey(d)) {
     fresh.coverPhotoId = photoId;
     fresh.coverPhotoKey = coverSourceKey(d);
   }
@@ -3371,7 +3661,6 @@ async function scheduleSession(env, origin, userId, chatId, sess, cqMessage) {
     data: { ...d }, caption: buildCaption(d), spoiler: !!d.spoiler, photoId,
   };
   fresh.pendingPublish = null;
-  fresh.coverProcessing = null;
   await saveDraft(env, fresh);
   return scheduleDraft(env, fresh, userId, chatId);
 }
@@ -3401,10 +3690,34 @@ export async function publishQueuedDraft(env, draft, now = Date.now(), opts = {}
           data: draftDataSnapshot(fresh),
           caption: '', photoId: '', spoiler: !!fresh.meta?.spoiler,
         };
-    const data = payload.data || {};
+    const data = { ...freshData(), ...(payload.data || {}) };
     const caption = payload.caption || buildCaption(data);
-    const photoId = storedCoverPhotoId(fresh, data) || payload.photoId || instantCoverPhoto(data, fresh);
-    if (photoId && coverSourceKey(data)) {
+    if (watermarkOn(data) && originalCoverPhoto(data)
+      && !storedCoverPhotoId(fresh, data)) {
+      const out = await ensureDraftWatermark(env, opts.origin || env.WORKER_URL || '',
+        fresh, { data, userId: opts.userId, chatId: opts.chatId });
+      const reloaded = await loadDraft(env, fresh.jobId).catch(() => fresh);
+      if (!storedCoverPhotoId(reloaded, data)) {
+        reloaded.publishState = 'error';
+        reloaded.publishError = out.status === 'failed'
+          ? `واترمارک کاور ارور داد: ${out.error}`
+          : 'واترمارک کاور هنوز آماده نشده';
+        reloaded.publishData = { ...payload, data, caption, photoId: '' };
+        await saveDraft(env, reloaded).catch(() => {});
+        for (const admin of admins(env)) {
+          await sendWatermarkWait(env, admin, reloaded.jobId, {
+            error: out.status === 'failed' ? out.error
+              : 'پردازش واترمارک هنوز تموم نشده',
+            pending: true, action: 'now',
+          }).catch(() => {});
+        }
+        return { waiting: 'watermark', error: reloaded.publishError };
+      }
+      Object.assign(fresh, reloaded);
+    }
+    const photoId = selectedCoverPhoto(data, fresh)
+      || originalCoverPhoto(data);
+    if (watermarkOn(data) && photoId && coverSourceKey(data)) {
       fresh.coverPhotoId = photoId;
       fresh.coverPhotoKey = coverSourceKey(data);
     }
@@ -3488,22 +3801,71 @@ export async function driveQueue(env, now = Date.now()) {
   return publishQueuedDraft(env, due[0], now);
 }
 
-// Legacy pending-choice rescue cron: choices saved while cover
-// processing gated publishing now execute instantly with the existing
-// cover photo/URL. No runner dispatch ever happens here.
+// Per-minute watermark driver: start processing early for queued
+// covers, execute stored choices when the watermarked cover lands,
+// rescue stuck jobs with bounded retries, and surface failures once
+// with the instant watermark-off escape. Legacy pending choices
+// (pre-toggle) still execute instantly with the existing cover.
 export async function driveCoverPending(env, now = Date.now()) {
   const drafts = await listQueueDrafts(env);
   let executed = 0;
+  let dispatched = 0;
   for (const draft of drafts) {
-    if (draft.status === 'published' || draft.waitingMagnet) continue;
-    if (!draft.pendingPublish) continue;
+    if (draft.status === 'published') continue;
     const pending = draft.pendingPublish;
-    const admin = pending.userId || admins(env)[0];
-    await executeStoredPending(
-      env, env.WORKER_URL || '', draft, admin, pending.chatId || admin);
-    executed++;
+    const admin = pending?.userId || draft.claimedBy || admins(env)[0];
+    const chatId = pending?.chatId || admin;
+    if (pending && !pending.watermarkGate) {
+      await executeStoredPending(env, env.WORKER_URL || '', draft, admin, chatId);
+      executed++;
+      continue;
+    }
+    const data = draftDataSnapshot(draft);
+    if (!watermarkOn(data) || !originalCoverPhoto(data)) continue;
+    if (storedCoverPhotoId(draft, data)) {
+      if (pending) {
+        await executeStoredPending(env, env.WORKER_URL || '', draft, admin, chatId);
+        executed++;
+      }
+      continue;
+    }
+    const proc = draft.coverProcessing || {};
+    const same = proc.coverKey === coverSourceKey(data);
+    if (same && proc.status === 'failed') {
+      if (pending && !proc.notifiedAt) {
+        draft.coverProcessing = { ...proc, notifiedAt: now };
+        await saveDraft(env, draft).catch(() => {});
+        await sendWatermarkWait(env, chatId, draft.jobId, {
+          error: proc.error || 'پردازش واترمارک ناموفق بود',
+          pending: true, action: pending.action,
+        }).catch(() => {});
+      }
+      continue;
+    }
+    if (same && proc.status === 'processing'
+      && now - (proc.lastDispatchAt || proc.startedAt || 0) < WM_STALE_MS) {
+      continue;
+    }
+    if (dispatched >= 2) continue;
+    const before = draft.coverProcessing?.attempts || 0;
+    const out = await ensureDraftWatermark(env, env.WORKER_URL || '', draft,
+      { data, userId: admin, chatId });
+    if (out.status === 'processing'
+      && (draft.coverProcessing?.attempts || 0) > before) dispatched++;
+    if (out.status === 'failed' && pending) {
+      const fresh = await loadDraft(env, draft.jobId).catch(() => draft);
+      if (!fresh.coverProcessing?.notifiedAt) {
+        fresh.coverProcessing = {
+          ...(fresh.coverProcessing || {}), notifiedAt: now,
+        };
+        await saveDraft(env, fresh).catch(() => {});
+        await sendWatermarkWait(env, chatId, draft.jobId, {
+          error: out.error, pending: true, action: pending.action,
+        }).catch(() => {});
+      }
+    }
   }
-  return { executed, dispatched: 0 };
+  return { executed, dispatched };
 }
 
 // Captcha: failed metas of queue items re-read every 3h, max 8 tries.
@@ -3619,12 +3981,85 @@ async function openQueueItem(env, origin, userId, chatId, jobId, force) {
   return activateDraft(env, userId, chatId, draft, origin, { fromQueue: true });
 }
 
+// Instant escape: watermark OFF -> original cover, stored choice (or
+// a watermark-blocked publish error) executes right now, no runner.
+async function turnOffDraftWatermark(env, origin, userId, chatId, draft) {
+  const data = draftDataSnapshot(draft);
+  data.watermark = false;
+  if (draft.meta) draft.meta = { ...draft.meta, watermark: false };
+  if (draft.publishData) {
+    draft.publishData = {
+      ...draft.publishData,
+      data: { ...(draft.publishData.data || data), watermark: false },
+      photoId: originalCoverPhoto(data),
+    };
+  }
+  if (draft.pendingPublish) {
+    draft.pendingPublish = {
+      ...draft.pendingPublish,
+      data: { ...(draft.pendingPublish.data || data), watermark: false },
+    };
+  }
+  draft.coverProcessing = null;
+  await saveDraft(env, draft);
+  const sess = await loadSession(env, userId).catch(() => null);
+  if (sess?.draftJobId === draft.jobId && sess.data) {
+    sess.data.watermark = false;
+    sess.pendingPublish = null;
+    await saveSession(env, userId, sess).catch(() => {});
+  }
+  if (draft.pendingPublish) {
+    return executeStoredPending(env, origin, draft, userId, chatId,
+      { forceOff: true });
+  }
+  if (draft.publishState === 'error' && draft.publishData) {
+    draft.publishState = '';
+    draft.publishError = '';
+    await saveDraft(env, draft);
+    return publishQueuedDraft(env, draft, Date.now(),
+      { origin, userId, chatId, action: 'now' });
+  }
+  await send(env, chatId,
+    '💧 واترمارک خاموش شد؛ کاور اصلی بدون واترمارک استفاده می‌شه و انتشار معطل پردازش نمی‌مونه ✅');
+  return openQueueItem(env, origin, userId, chatId, draft.jobId, true);
+}
+
 async function handleQueueCallback(env, origin, cq) {
   const userId = cq.from.id;
   const chatId = cq.message?.chat?.id;
   const data = cq.data || '';
   if (data === 'queue_list') return showQueue(env, chatId);
   if (data === 'queue_settings') return showQueueSettings(env, chatId);
+  const wmMatch = data.match(/^wm_(off|retry)_draft:([A-Za-z0-9_-]{1,40})$/);
+  if (wmMatch) {
+    const draft = await loadDraft(env, wmMatch[2]).catch(() => null);
+    if (!draft || draft.status === 'published') {
+      return send(env, chatId, '✅ این فیلم قبلاً منتشر شده یا پیدا نشد.',
+        await panelKeyboardFor(env));
+    }
+    if (wmMatch[1] === 'off') {
+      return turnOffDraftWatermark(env, origin, userId, chatId, draft);
+    }
+    const dataSnap = draftDataSnapshot(draft);
+    if (!watermarkOn(dataSnap)) {
+      return turnOffDraftWatermark(env, origin, userId, chatId, draft);
+    }
+    const out = await ensureDraftWatermark(env, origin, draft,
+      { data: dataSnap, userId, chatId, force: true });
+    const fresh = await loadDraft(env, draft.jobId).catch(() => draft);
+    if (storedCoverPhotoId(fresh, dataSnap)) {
+      if (fresh.pendingPublish) {
+        return executeStoredPending(env, origin, fresh, userId, chatId);
+      }
+      await send(env, chatId, '💧✅ واترمارک کاور آماده شد.');
+      return openQueueItem(env, origin, userId, chatId, fresh.jobId, true);
+    }
+    return sendWatermarkWait(env, chatId, fresh.jobId, {
+      error: out.status === 'failed' ? out.error : '',
+      pending: !!fresh.pendingPublish,
+      action: fresh.pendingPublish?.action,
+    });
+  }
   if (data.startsWith('queue_pause:')) {
     const settings = await loadQueueSettings(env);
     settings.paused = !settings.paused;
@@ -3700,7 +4135,7 @@ async function handleQueueCallback(env, origin, cq) {
       sess.step = 'edit_cover';
       await saveSession(env, userId, sess);
       return ask(env, sess,
-        '🖼 عکس کاور جدید رو بفرست؛ همون عکس آنی کاور پیش‌نمایش و انتشار می‌شه.\nاگه کاور نمی‌خوای «-» بفرست تا پست متنی بشه.',
+        '🖼 عکس کاور جدید رو بفرست؛ واترمارک پیش‌فرض روشنه و پردازشش همون لحظه شروع می‌شه. توی پیش‌نمایش دکمه خاموش کردنش هم هست.\nاگه کاور نمی‌خوای «-» بفرست تا پست متنی بشه.',
         { inline_keyboard: [
           [btn('↩️ برگشت به پیش‌نمایش', 'edit_back', 'primary')],
           [btn('🗓 صف انتشار', 'queue_list')],
@@ -3727,7 +4162,8 @@ async function handleCallback(env, origin, cq, ctx) {
   await tg(env, 'answerCallbackQuery', { callback_query_id: cq.id }).catch(() => {});
 
   if (data === 'help') return send(env, chatId, HELP, await panelKeyboardFor(env));
-  if ((data.startsWith('queue_') || data.startsWith('cover_'))
+  if ((data.startsWith('queue_') || data.startsWith('cover_')
+    || data.startsWith('wm_off_draft:') || data.startsWith('wm_retry_draft:'))
     && !['queue_choice_now', 'queue_choice_schedule', 'queue_pubnow',
       'queue_unschedule'].includes(data)) {
     const handled = await handleQueueCallback(env, origin, cq);
@@ -3776,6 +4212,7 @@ async function handleCallback(env, origin, cq, ctx) {
     draft.attachCandidates = [];
     if (!draft.title && rec.meta?.title) draft.title = rec.meta.title;
     await saveDraft(env, draft);
+    await ensureDraftWatermark(env, origin, draft).catch(() => null);
     if (!rec.draftJobId) { rec.draftJobId = draft.jobId; await saveMetaRec(env, rec).catch(() => {}); }
     const cur = await loadSession(env, userId);
     if (cur && cur.draftJobId === draft.jobId) {
@@ -3873,7 +4310,7 @@ async function handleCallback(env, origin, cq, ctx) {
 
     case 'edit_cover':
       return goEditStep('edit_cover',
-        '🖼 عکس کاور جدید رو بفرست؛ همون عکس آنی کاور پیش‌نمایش و انتشار می‌شه.\nاگه کاور نمی‌خوای «-» بفرست تا پست متنی بشه.');
+        '🖼 عکس کاور جدید رو بفرست؛ واترمارک پیش‌فرض روشنه و پردازشش همون لحظه شروع می‌شه. توی پیش‌نمایش دکمه خاموش کردنش هم هست.\nاگه کاور نمی‌خوای «-» بفرست تا پست متنی بشه.');
 
     case 'edit_studio':
       return goEditStep('edit_studio',
@@ -3935,6 +4372,86 @@ async function handleCallback(env, origin, cq, ctx) {
       if (sess.previewMsgId) await editKb(kb);
       return send(env, chatId,
         `🙈 سانسور کاور: <b>${d.spoiler ? 'روشن' : 'خاموش'}</b>${sess.previewIsPhoto ? '' : ' (پیش‌نمایش متنیه؛ وقتی کاور بیاد اعمال می‌شه)'}`);
+    }
+
+    case 'edit_watermark': {
+      d.watermark = !watermarkOn(d);
+      if (sess.step === 'cover_opts') {
+        if (watermarkOn(d)) {
+          await ensureSessionWatermark(env, origin, userId, sess).catch(() => null);
+        }
+        await saveSession(env, userId, sess);
+        return editKb(coverOptionsKeyboard(d.spoiler, d.watermark));
+      }
+      await syncMetaFromSession(env, userId, sess);
+      if (!watermarkOn(d)) {
+        if (sess.draftJobId) {
+          const draft = await loadDraft(env, sess.draftJobId).catch(() => null);
+          if (draft?.pendingPublish) {
+            return turnOffDraftWatermark(env, origin, userId, chatId, draft);
+          }
+        }
+        if (sess.pendingPublish === 'now') {
+          sess.pendingPublish = null;
+          await saveSession(env, userId, sess);
+          return publishSession(env, origin, userId, chatId, sess, cq.message,
+            { authoritative: !!(sess.editFlow || sess.auto) });
+        }
+        await send(env, chatId,
+          '💧 واترمارک خاموش شد؛ کاور اصلی بدون واترمارک آنی استفاده می‌شه ✅');
+      } else {
+        const out = await ensureSessionWatermark(env, origin, userId, sess)
+          .catch(() => null);
+        await send(env, chatId, out?.status === 'ready'
+          ? '💧 واترمارک روشن شد و کاور واترمارک‌دار آماده‌ست ✅'
+          : '💧 واترمارک روشن شد؛ پردازشش شروع شد و وقتی آماده شد روی پیش‌نمایش می‌شینه. اگه گیر کرد، همین دکمه رو خاموش کن تا آنی ادامه بدیم 👀');
+      }
+      if (sess.editFlow || sess.auto) {
+        return renderEditPreview(env, origin, userId, sess, { forceNew: true });
+      }
+      return startProcessing(env, origin, userId, sess);
+    }
+
+    case 'wm_off_continue': {
+      d.watermark = false;
+      await syncMetaFromSession(env, userId, sess);
+      if (sess.draftJobId) {
+        const draft = await loadDraft(env, sess.draftJobId).catch(() => null);
+        if (draft) return turnOffDraftWatermark(env, origin, userId, chatId, draft);
+      }
+      sess.pendingPublish = null;
+      await saveSession(env, userId, sess);
+      return publishSession(env, origin, userId, chatId, sess, cq.message,
+        { authoritative: !!(sess.editFlow || sess.auto) });
+    }
+
+    case 'wm_retry': {
+      d.watermark = true;
+      await syncMetaFromSession(env, userId, sess);
+      const out = await ensureSessionWatermark(env, origin, userId, sess,
+        { force: true });
+      const draft = sess.draftJobId
+        ? await loadDraft(env, sess.draftJobId).catch(() => null) : null;
+      if (watermarkReady(d, draft, sess)) {
+        if (draft?.pendingPublish) {
+          return executeStoredPending(env, origin, draft, userId, chatId);
+        }
+        if (sess.pendingPublish === 'now') {
+          sess.pendingPublish = null;
+          await saveSession(env, userId, sess);
+          return publishSession(env, origin, userId, chatId, sess, cq.message,
+            { authoritative: !!(sess.editFlow || sess.auto) });
+        }
+        await send(env, chatId, '💧✅ واترمارک کاور آماده شد.');
+        return (sess.editFlow || sess.auto)
+          ? renderEditPreview(env, origin, userId, sess, { forceNew: true })
+          : startProcessing(env, origin, userId, sess);
+      }
+      return sendWatermarkWait(env, chatId, sess.draftJobId || '', {
+        error: out.status === 'failed' ? out.error : '',
+        pending: !!(draft?.pendingPublish || sess.pendingPublish),
+        action: draft?.pendingPublish?.action || sess.pendingPublish,
+      });
     }
 
     case 'edit_submit': {
@@ -4178,15 +4695,21 @@ async function handleMessage(env, origin, msg, ctx) {
       const fileId = photo?.file_id || doc?.file_id;
       if (!fileId) return ask(env, sess, '🖼 لطفاً عکس کاور رو به‌صورت عکس بفرست یا «رد کن» رو بزن.', skipKeyboard('skip_cover'));
       d.coverFileId = fileId;
+      d.coverUrl = '';
+      d.watermark = true;
+      sess.watermarkPhotoId = '';
+      sess.watermarkCoverKey = '';
+      sess.coverProcessing = null;
       sess.step = 'cover_opts';
       await saveSession(env, userId, sess);
+      await ensureSessionWatermark(env, origin, userId, sess).catch(() => null);
       return ask(env, sess,
-        '✅ کاور رسید.\n\n🙈 اگه می‌خوای کاور سانسور بشه (اسپویلر تلگرام؛ با یه کلیک باز می‌شه) روشنش کن، پیش‌فرض خاموشه.\nکاور همون‌طور که فرستادی استفاده می‌شه و انتشار معطل پردازش نمی‌مونه.',
-        coverOptionsKeyboard(d.spoiler));
+        '✅ کاور رسید.\n\n💧 واترمارک پیش‌فرض روشنه و پردازشش از همین حالا شروع شد؛ توی پیش‌نمایش می‌تونی خاموشش کنی تا با کاور اصلی آنی منتشر بشه.\n🙈 سانسور اسپویلری پیش‌فرض خاموشه.',
+        coverOptionsKeyboard(d.spoiler, d.watermark));
     }
 
     case 'cover_opts':
-      return ask(env, sess, '👆 از دکمه‌های بالا ادامه بده.', coverOptionsKeyboard(d.spoiler));
+      return ask(env, sess, '👆 از دکمه‌های بالا ادامه بده.', coverOptionsKeyboard(d.spoiler, d.watermark));
 
     case 'wm_pos':
       return goNewRelease(env, userId, sess);
@@ -4291,11 +4814,26 @@ async function handleMessage(env, origin, msg, ctx) {
       }
       d.coverFileId = fileId;
       d.coverUrl = '';
+      d.watermark = true;
+      sess.watermarkPhotoId = '';
+      sess.watermarkCoverKey = '';
+      sess.coverProcessing = null;
       sess.previewFileId = '';
       sess.previewCoverKey = '';
+      sess.previewWatermark = false;
       sess.previewMsgId = null;
       sess.previewIsPhoto = false;
+      if (sess.draftJobId) {
+        const draft = await loadDraft(env, sess.draftJobId).catch(() => null);
+        if (draft) {
+          draft.coverPhotoId = '';
+          draft.coverPhotoKey = '';
+          draft.coverProcessing = null;
+          await saveDraft(env, draft).catch(() => {});
+        }
+      }
       await syncMetaFromSession(env, userId, sess);
+      await ensureSessionWatermark(env, origin, userId, sess).catch(() => null);
       return renderEditPreview(env, origin, userId, sess, { forceNew: true });
     }
 
@@ -4608,6 +5146,7 @@ async function handleNbExtractDone(env, body) {
     draft.captchaExhausted = false;
     if (!draft.title && rec.meta?.title) draft.title = rec.meta.title;
     await saveDraft(env, draft);
+    await ensureDraftWatermark(env, origin, draft).catch(() => null);
     let filled = false;
     for (const admin of admins(env)) {
       const cur = await loadSession(env, admin).catch(() => null);
@@ -4656,26 +5195,48 @@ export async function handleRunnerDone(request, env) {
     ? await loadDraft(env, draftJobId).catch(() => null) : null;
 
   if (body.kind === 'cover_failed') {
-    // Legacy runner failure: cover processing no longer gates anything.
-    // Clear the stale marker and execute any stored choice instantly
-    // with the existing cover photo/URL.
+    const error = String(body.error || 'پردازش واترمارک ناموفق بود');
+    let pending = null;
     if (draft && draft.status !== 'published') {
-      draft.coverProcessing = null;
-      await saveDraft(env, draft).catch(() => {});
-      if (draft.pendingPublish) {
-        const pending = draft.pendingPublish;
-        await executeStoredPending(env, env.WORKER_URL || '', draft,
-          pending.userId || body.user_id || admins(env)[0],
-          pending.chatId || body.chat_id || admins(env)[0]);
+      const data = draftDataSnapshot(draft);
+      const proc = draft.coverProcessing || {};
+      if ((proc.id && jobId && proc.id !== jobId)
+        || (proc.coverKey && proc.coverKey !== coverSourceKey(data))) {
+        return Response.json({ ok: true, stale: true });
       }
+      draft.coverProcessing = {
+        ...proc, status: 'failed', error, failedAt: Date.now(),
+        notifiedAt: Date.now(),
+      };
+      pending = draft.pendingPublish || null;
+      await saveDraft(env, draft).catch(() => {});
+      const chatId = pending?.chatId || body.chat_id
+        || pending?.userId || body.user_id || admins(env)[0];
+      await sendWatermarkWait(env, chatId, draft.jobId, {
+        error, pending: !!pending, action: pending?.action,
+      }).catch(() => {});
     }
     const sess = await loadSession(env, body.user_id).catch(() => null);
     if (sess && (!draftJobId || draftJobId === 'manual'
       || sess.draftJobId === draftJobId)) {
-      sess.previewPending = false;
-      await saveSession(env, body.user_id, sess).catch(() => {});
+      const proc = sess.coverProcessing || {};
+      if (!proc.id || !jobId || proc.id === jobId) {
+        sess.coverProcessing = {
+          ...proc, status: 'failed', error, failedAt: Date.now(),
+          notifiedAt: Date.now(),
+        };
+        sess.previewPending = false;
+        await saveSession(env, body.user_id, sess).catch(() => {});
+        if (!draft) {
+          await sendWatermarkWait(env, sess.chatId || body.chat_id,
+            sess.draftJobId || '', {
+              error, pending: sess.pendingPublish === 'now',
+              action: sess.pendingPublish,
+            }).catch(() => {});
+        }
+      }
     }
-    return Response.json({ ok: true, failed: true, instant: true });
+    return Response.json({ ok: true, failed: true, pending: !!pending });
   }
 
   if (!body.file_id) return Response.json({ ok: false, error: 'no_file_id' }, { status: 400 });
@@ -4684,18 +5245,21 @@ export async function handleRunnerDone(request, env) {
     const data = draftDataSnapshot(draft);
     const coverKey = coverSourceKey(data);
     const proc = draft.coverProcessing || {};
-    // A stale runner for an older cover must not overwrite the current
-    // cover or execute a pending choice made for a different cover.
-    if (proc.coverKey && coverKey && proc.coverKey !== coverKey) {
+    if ((proc.id && jobId && proc.id !== jobId)
+      || (proc.coverKey && coverKey && proc.coverKey !== coverKey)) {
       return Response.json({ ok: true, stale: true });
     }
     draft.coverPhotoId = body.file_id;
     draft.coverPhotoKey = coverKey;
-    draft.coverProcessing = null;
-    draft.publishData = {
-      data: { ...data }, caption: buildCaption(data),
-      spoiler: !!data.spoiler, photoId: body.file_id,
+    draft.coverProcessing = {
+      ...proc, status: 'ready', error: '', readyAt: Date.now(),
     };
+    if (watermarkOn(data)) {
+      draft.publishData = {
+        data: { ...data }, caption: buildCaption(data),
+        spoiler: !!data.spoiler, photoId: body.file_id,
+      };
+    }
     pending = draft.pendingPublish || null;
     await saveDraft(env, draft);
   }
@@ -4703,22 +5267,28 @@ export async function handleRunnerDone(request, env) {
   const sess = await loadSession(env, body.user_id).catch(() => null);
   const sessMatches = sess && (!draftJobId
     || (draftJobId === 'manual' ? !sess.draftJobId : sess.draftJobId === draftJobId))
-    && (!jobId || !sess.coverJobId || sess.coverJobId === jobId);
+    && (!sess.coverProcessing?.id || !jobId
+      || sess.coverProcessing.id === jobId);
   if (sessMatches) {
-    sess.previewFileId = body.file_id;
-    sess.previewCoverKey = coverSourceKey(sess.data || {});
-    if (body.message_id) sess.previewMsgId = body.message_id;
-    if (body.source_size) sess.previewSourceSize = String(body.source_size);
-    sess.previewIsPhoto = true;
+    sess.watermarkPhotoId = body.file_id;
+    sess.watermarkCoverKey = coverSourceKey(sess.data || {});
+    sess.coverProcessing = {
+      ...(sess.coverProcessing || {}), status: 'ready', error: '',
+      readyAt: Date.now(),
+    };
     sess.previewPending = false;
-    sess.step = (sess.editFlow || sess.auto) ? 'edit_preview' : 'preview';
     await saveSession(env, body.user_id, sess);
-    if (!draft && sess.pendingPublish === 'now') {
+    if (!pending && watermarkOn(sess.data || {})
+      && (sess.editFlow || sess.auto || sess.step === 'preview')
+      && sess.previewMsgId && sess.previewIsPhoto
+      && sess.previewCoverKey === coverSourceKey(sess.data || {})) {
+      await renderEditPreview(env, env.WORKER_URL || '', body.user_id, sess,
+        { forceNew: true }).catch(() => {});
+    } else if (!draft && sess.pendingPublish === 'now') {
       sess.pendingPublish = null;
       await saveSession(env, body.user_id, sess);
       await publishSession(env, env.WORKER_URL || '', body.user_id,
-        sess.chatId, sess, { message_id: body.message_id,
-          photo: [{ file_id: body.file_id }] },
+        sess.chatId, sess, null,
         { authoritative: !!(sess.editFlow || sess.auto) });
     }
   }

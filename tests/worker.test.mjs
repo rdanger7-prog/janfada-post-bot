@@ -147,9 +147,12 @@ test('channel buttons: skipped screenshot/teaser/downloads omitted', () => {
 test('keyboards: spoiler toggle, watermark corners, new-release toggle', () => {
   const off = coverOptionsKeyboard(false).inline_keyboard;
   assert.match(off[0][0].text, /سانسور \(اسپویلر\): خاموش/);
+  assert.match(off[1][0].text, /واترمارک: روشن/);
   const on = coverOptionsKeyboard(true).inline_keyboard;
   assert.match(on[0][0].text, /سانسور \(اسپویلر\): روشن/);
   assert.equal(on[0][0].style, 'success');
+  assert.match(coverOptionsKeyboard(false, false).inline_keyboard[1][0].text,
+    /واترمارک: خاموش/);
   assert.equal(on.at(-1)[0].style, 'danger');
 
   const wm = watermarkKeyboard('tl').inline_keyboard;
@@ -204,8 +207,22 @@ const cb = (data) => ({
   callback_query: { id: '1', from: { id: U }, data, message: { chat: { id: CHAT }, message_id: 9 } },
 });
 const ORIGIN = 'https://janfada-post-bot.r-danger7.workers.dev';
+const coverDispatches = (calls) => calls.filter(
+  (c) => c.body.client_payload?.kind === 'cover');
+const completeCover = (env, calls, fileId = 'WM1') => {
+  const p = coverDispatches(calls).at(-1).body.client_payload;
+  return handleRunnerDone(new Request('https://x/runner/done', {
+    method: 'POST',
+    headers: { 'x-runner-key': env.RUNNER_KEY, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      kind: 'cover', user_id: String(U), chat_id: String(CHAT),
+      cover_job: p.cover_job, file_id: fileId, message_id: 4242,
+      source_size: '800x450',
+    }),
+  }), env);
+};
 
-test('flow: cover->spoiler on->new on->fields->multi dual links->instant preview->publish spoiler', async () => {
+test('flow: cover watermark default on early->fields->preview->publish watermarked spoiler', async () => {
   const env = mockEnv();
   const calls = [];
   const restore = mockFetch(calls);
@@ -234,19 +251,23 @@ test('flow: cover->spoiler on->new on->fields->multi dual links->instant preview
     await handleUpdate(cb('dl_done'), env, ORIGIN);
     await handleUpdate(msg({ text: 'قسمت چهارم' }), env, ORIGIN);
 
-    assert.ok(!calls.some((c) => c.url.includes('/dispatches')),
-      'no cover-processing runner dispatch');
+    assert.equal(coverDispatches(calls).length, 1,
+      'watermark dispatched early at cover receipt');
+    assert.equal(coverDispatches(calls)[0].body.client_payload.mode, 'store_only');
     const preview = calls.filter((c) => c.url.endsWith('/sendPhoto')).at(-1);
-    assert.equal(preview.body.photo, 'COVER1', 'instant preview uses cover as-is');
+    assert.equal(preview.body.photo, 'COVER1', 'preview instant with original while watermark processes');
+    assert.match(JSON.stringify(preview.body.reply_markup), /واترمارک: روشن/);
     assert.ok(preview.body.caption.includes('📌 Note | نکته: قسمت چهارم'));
     const sess = JSON.parse(env._store.get(`sess:${U}`));
     assert.equal(sess.step, 'preview');
     assert.equal(sess.data.spoiler, true);
+    assert.equal(sess.data.watermark, true);
 
+    await completeCover(env, calls, 'WM_COVER1');
     await handleUpdate(cb('publish'), env, ORIGIN);
     const photo = calls.filter((c) => c.url.endsWith('/sendPhoto')).at(-1);
     assert.equal(photo.body.chat_id, '-1005947719477');
-    assert.equal(photo.body.photo, 'COVER1');
+    assert.equal(photo.body.photo, 'WM_COVER1', 'publishes watermarked cover');
     assert.equal(photo.body.has_spoiler, true);
     const texts = photo.body.reply_markup.inline_keyboard.map((r) => r[0].text);
     assert.deepEqual(texts, [
@@ -289,7 +310,7 @@ test('flow: skip cover -> text-only post, skips everywhere, new-release off, pub
     // preview was sent as a message with publish buttons
     const preview = calls.filter((c) => c.url.endsWith('/sendMessage')).at(-1);
     assert.match(preview.body.text, /پیش‌نمایش پست/);
-    assert.equal(preview.body.reply_markup.inline_keyboard[0][0].callback_data, 'publish');
+    assert.ok(preview.body.reply_markup.inline_keyboard.flat().some((b) => b.callback_data === 'publish'));
 
     await handleUpdate(cb('publish'), env, ORIGIN);
     const post = calls.filter((c) => c.url.endsWith('/sendMessage') && String(c.body.chat_id) === '-1005947719477').at(-1);
@@ -301,7 +322,7 @@ test('flow: skip cover -> text-only post, skips everywhere, new-release off, pub
   } finally { restore(); }
 });
 
-test('flow: skip quality -> no downloads; instant cover preview, no dispatch', async () => {
+test('flow: skip quality -> no downloads; watermark early, instant original preview', async () => {
   const env = mockEnv();
   const calls = [];
   const restore = mockFetch(calls);
@@ -319,8 +340,7 @@ test('flow: skip quality -> no downloads; instant cover preview, no dispatch', a
     await handleUpdate(msg({ text: 'https://e.com/s' }), env, ORIGIN);
     await handleUpdate(msg({ text: 'https://e.com/t' }), env, ORIGIN);
     await handleUpdate(cb('skip_note'), env, ORIGIN);
-    assert.ok(!calls.some((c) => c.url.includes('/dispatches')),
-      'no cover-processing runner dispatch');
+    assert.equal(coverDispatches(calls).length, 1, 'watermark dispatched early');
     const preview = calls.filter((c) => c.url.endsWith('/sendPhoto')).at(-1);
     assert.equal(preview.body.photo, 'C1');
     assert.ok(!preview.body.caption.includes('📅'), 'date skipped');
@@ -331,7 +351,7 @@ test('flow: skip quality -> no downloads; instant cover preview, no dispatch', a
   } finally { restore(); }
 });
 
-test('flow: non-admin rejected; instant preview needs no GitHub token', async () => {
+test('flow: non-admin rejected; preview still instant if watermark dispatch unavailable', async () => {
   const env = mockEnv();
   delete env.GH_TOKEN;
   const calls = [];
@@ -355,7 +375,8 @@ test('flow: non-admin rejected; instant preview needs no GitHub token', async ()
     await handleUpdate(cb('skip_note'), env, ORIGIN);
     const sess = JSON.parse(env._store.get(`sess:${U}`));
     assert.equal(sess.step, 'preview');
-    assert.ok(!calls.some((c) => c.url.includes('/dispatches')));
+    assert.equal(sess.coverProcessing.status, 'failed',
+      'dispatch failure recorded, preview not blocked');
   } finally { restore(); }
 });
 
@@ -393,7 +414,7 @@ const cbPhoto = (data, photoId, caption, entities) => ({
   },
 });
 
-test('publish BEFORE runner callback stored: uses preview message photo, instant', async () => {
+test('publish watermark OFF before runner callback: instant original cover', async () => {
   const env = mockEnv();
   const calls = [];
   const restore = mockFetch(calls);
@@ -401,12 +422,12 @@ test('publish BEFORE runner callback stored: uses preview message photo, instant
     // Session as seen by a stale KV read: still processing, no previewFileId.
     env._store.set(`sess:${U}`, JSON.stringify({
       step: 'processing', chatId: CHAT, caption: buildCaption(base),
-      data: { ...base, coverFileId: 'COVER1', spoiler: true },
+      data: { ...base, coverFileId: 'COVER1', spoiler: true, watermark: false },
     }));
     await handleUpdate(cbPhoto('publish', 'PREVIEW_MSG_PHOTO', 'x'), env, ORIGIN);
     const photo = calls.filter((c) => c.url.endsWith('/sendPhoto')).at(-1);
     assert.ok(photo, 'published despite missing KV previewFileId');
-    assert.equal(photo.body.photo, 'PREVIEW_MSG_PHOTO');
+    assert.equal(photo.body.photo, 'COVER1', 'watermark off uses original cover instantly');
     assert.equal(photo.body.chat_id, '-1005947719477');
     assert.equal(photo.body.has_spoiler, true);
     assert.ok(!calls.some((c) => /پیش‌نمایش آماده نیست/.test(c.body.text || '')));
@@ -422,7 +443,7 @@ test('publish with stale session caption: rebuilds caption from preview message 
   const restore = mockFetch(calls);
   try {
     env._store.set(`sess:${U}`, JSON.stringify({
-      step: 'processing', chatId: CHAT, data: { ...base, coverFileId: 'COVER1', spoiler: false },
+      step: 'processing', chatId: CHAT, data: { ...base, coverFileId: 'COVER1', spoiler: false, watermark: false },
     }));
     const cap = '👀 پیش‌نمایش پست\n\n🏢 Studio | شرکت:\nBrazzers';
     const entities = [
@@ -431,12 +452,12 @@ test('publish with stale session caption: rebuilds caption from preview message 
     ];
     await handleUpdate(cbPhoto('publish', 'P2', cap, entities), env, ORIGIN);
     const photo = calls.filter((c) => c.url.endsWith('/sendPhoto')).at(-1);
-    assert.equal(photo.body.photo, 'P2');
+    assert.equal(photo.body.photo, 'COVER1');
     assert.equal(photo.body.caption, '🏢 Studio | شرکت:\n<code>Brazzers</code>');
   } finally { restore(); }
 });
 
-test('publish with no preview photo: source cover publishes instantly, no dispatch', async () => {
+test('publish watermark not ready: wait message with off-and-continue, then instant original', async () => {
   const env = mockEnv();
   const calls = [];
   const restore = mockFetch(calls);
@@ -446,13 +467,14 @@ test('publish with no preview photo: source cover publishes instantly, no dispat
       data: { ...base, coverFileId: 'COVER1' },
     }));
     await handleUpdate(cb('publish'), env, ORIGIN);
-    assert.ok(!calls.some((c) => c.url.includes('/dispatches')),
-      'no cover-processing dispatch');
+    assert.equal(coverDispatches(calls).length, 1, 'watermark dispatched');
+    assert.ok(!calls.some((c) => c.url.endsWith('/sendPhoto')
+      && String(c.body.chat_id) === '-1005947719477'), 'not published before watermark ready');
+    assert.match(JSON.stringify(calls), /خاموش کردن واترمارک و ادامه/);
+    await handleUpdate(cb('wm_off_continue'), env, ORIGIN);
     const photo = calls.filter((c) => c.url.endsWith('/sendPhoto')).at(-1);
-    assert.equal(photo.body.photo, 'COVER1');
+    assert.equal(photo.body.photo, 'COVER1', 'off-and-continue publishes original instantly');
     assert.equal(String(photo.body.chat_id), '-1005947719477');
-    assert.ok(!/انتخابت ثبت شد|در حال پردازش/.test(
-      calls.map((c) => c.body.text || '').join('\n')));
   } finally { restore(); }
 });
 
@@ -1211,14 +1233,15 @@ test('downloader-only: links arrive while extracting -> preview auto, meta lands
     assert.equal(sess.data.studio, 'PornPros');
     assert.equal(sess.data.series, 'Cum4k');
     assert.equal(sess.auto.extractPending, false);
-    assert.ok(!calls.some((c) => c.body.client_payload?.kind === 'cover'),
-      'no cover-processing dispatch');
+    assert.equal(coverDispatches(calls).length, 1,
+      'watermark dispatched early when meta/cover lands');
     const preview = calls.filter((c) => c.url.endsWith('/sendPhoto')).at(-1);
     assert.equal(preview.body.photo,
       'https://cdn.example.com/wp-content/uploads/cover.jpg',
-      'instant preview uses NaughtyBlog cover URL as-is');
+      'preview instant with original cover while watermark processes');
     const kb = JSON.stringify(preview.body.reply_markup);
     assert.match(kb, /سانسور/);
+    assert.match(kb, /واترمارک: روشن/);
     assert.match(kb, /ثبت/);
   } finally { restore(); }
 });
@@ -1333,6 +1356,9 @@ test('downloader-only edit flow: field edits, spoiler authoritative, ثبت publ
     const sess0 = JSON.parse(env._store.get(`sess:${U}`));
     sess0.previewFileId = 'PREVIEW1'; sess0.previewMsgId = 42;
     sess0.previewIsPhoto = true; sess0.previewPending = false;
+    sess0.watermarkPhotoId = 'PREVIEW1';
+    sess0.watermarkCoverKey = sess0.previewCoverKey;
+    sess0.previewWatermark = true;
     env._store.set(`sess:${U}`, JSON.stringify(sess0));
     // Edit title
     await handleUpdate(cb('edit_title'), env, ORIGIN);
@@ -1368,12 +1394,14 @@ test('downloader-only edit flow: field edits, spoiler authoritative, ثبت publ
     await handleUpdate(msg({ text: '-' }), env, ORIGIN);
     sess = JSON.parse(env._store.get(`sess:${U}`));
     assert.equal(sess.data.note, '');
+    await completeCover(env, calls, 'WM_EDIT');
     // ثبت with links -> Phase 3 choice; publish-now publishes.
     await handleUpdate(cb('edit_submit'), env, ORIGIN);
     await handleUpdate(cb('queue_choice_now'), env, ORIGIN);
     const photo = calls.filter((c) => c.url.endsWith('/sendPhoto')
       && c.body.chat_id === '-1005947719477').at(-1);
     assert.ok(photo, 'published to channel');
+    assert.equal(photo.body.photo, 'WM_EDIT');
     assert.ok(photo.body.caption.includes('Wild Ride 2'), 'edited title published');
     assert.equal(photo.body.has_spoiler, undefined, 'spoiler OFF authoritative');
     assert.equal(env._store.get(`sess:${U}`), undefined, 'session cleared');
@@ -1424,6 +1452,7 @@ test('phase2 merge exact: extract then draft with film_key -> edit preview -> ث
     sess.previewFileId = 'PREVIEW9'; sess.previewMsgId = 42;
     sess.previewIsPhoto = true; sess.previewPending = false;
     env._store.set(`sess:${U}`, JSON.stringify(sess));
+    await completeCover(env, calls, 'WM_MERGE');
     await handleUpdate(cb('edit_spoiler'), env, ORIGIN);
     await handleUpdate(cb('edit_spoiler'), env, ORIGIN);
     await handleUpdate(cbPhoto('edit_submit', 'PREVIEW9', 'x'), env, ORIGIN);
@@ -1431,6 +1460,7 @@ test('phase2 merge exact: extract then draft with film_key -> edit preview -> ث
     const photo = calls.filter((c) => c.url.endsWith('/sendPhoto')
       && c.body.chat_id === '-1005947719477').at(-1);
     assert.ok(photo, 'published to channel');
+    assert.equal(photo.body.photo, 'WM_MERGE');
     assert.equal(photo.body.has_spoiler, undefined, 'authoritative spoiler OFF');
     assert.ok(photo.body.caption.includes('Wild Ride'));
     const styles = photo.body.reply_markup.inline_keyboard.map((b) => b[0].style);
@@ -1541,11 +1571,14 @@ test('phase2 edit keyboard labels reflect toggles', () => {
     .inline_keyboard.flat();
   assert.match(kb.find((b) => b.callback_data === 'edit_new').text, /فیلم جدید: روشن/);
   assert.match(kb.find((b) => b.callback_data === 'edit_spoiler').text, /سانسور: روشن/);
+  assert.match(kb.find((b) => b.callback_data === 'edit_watermark').text, /واترمارک: روشن/);
   assert.equal(kb.find((b) => b.callback_data === 'edit_submit').style, 'success');
   const kb2 = editPreviewKeyboard({ newRelease: false, spoiler: false }, false)
     .inline_keyboard.flat();
   assert.match(kb2.find((b) => b.callback_data === 'edit_new').text, /خاموش/);
   assert.match(kb2.find((b) => b.callback_data === 'edit_spoiler').text, /خاموش/);
+  assert.match(editPreviewKeyboard({ watermark: false }, true).inline_keyboard.flat()
+    .find((b) => b.callback_data === 'edit_watermark').text, /واترمارک: خاموش/);
 });
 
 test('phase2 preserve: /cover flow still dispatches cover_maker (not intake)', async () => {
@@ -1562,7 +1595,7 @@ test('phase2 preserve: /cover flow still dispatches cover_maker (not intake)', a
   } finally { restore(); }
 });
 
-test('phase2 edit_cover replace: own photo is instant cover, coverUrl cleared', async () => {
+test('phase2 edit_cover replace: watermark default on early, original preview instant, coverUrl cleared', async () => {
   const env = mockEnv(); env.AUTO_KEY = 'autokey';
   const calls = [];
   const restore = mockFetchNb(calls, CUM_HTML);
@@ -1590,9 +1623,11 @@ test('phase2 edit_cover replace: own photo is instant cover, coverUrl cleared', 
     assert.equal(sess.data.coverFileId, 'MYCOVER');
     assert.equal(sess.data.coverUrl, '');
     const dispatches = calls.filter((c) => c.url.includes('/dispatches'));
-    assert.equal(dispatches.length, before, 'no cover-processing dispatch');
+    assert.equal(dispatches.length, before + 1, 'watermark dispatched early for replaced cover');
+    assert.equal(sess.data.watermark, true);
     const preview = calls.filter((c) => c.url.endsWith('/sendPhoto')).at(-1);
     assert.equal(preview.body.photo, 'MYCOVER', 'replaced cover previews instantly');
+    assert.match(JSON.stringify(preview.body.reply_markup), /واترمارک: روشن/);
     const rec = JSON.parse(env._store.get(metaKey(sess.auto.filmKey)));
     assert.equal(rec.edited, true);
     assert.equal(rec.meta.coverFileId, 'MYCOVER');
@@ -1600,27 +1635,31 @@ test('phase2 edit_cover replace: own photo is instant cover, coverUrl cleared', 
 });
 
 import workerDefault from '../worker.js';
-test('phase2 runner/done: stores preview ids + source_size, returns to edit_preview', async () => {
+test('phase2 runner/done: stores watermarked cover, swaps preview, edit_preview', async () => {
   const env = mockEnv(); env.AUTO_KEY = 'autokey';
   env._store.set(`sess:${U}`, JSON.stringify({
     step: 'edit_preview', chatId: CHAT, editFlow: true, previewPending: true,
+    previewMsgId: 41, previewFileId: 'ORIG1', previewIsPhoto: true,
+    previewCoverKey: 'ORIG1||tl',
+    coverProcessing: { id: 'job1', status: 'processing', coverKey: 'ORIG1||tl' },
     auto: { filmKey: 'abc', nbUrl: '', filename: '', missing: [] },
-    data: { studio: 'PornPros', stars: [], downloads: [] },
+    data: { studio: 'PornPros', stars: [], downloads: [],
+      coverFileId: 'ORIG1', watermark: true },
   }));
   const ctx = { waitUntil() {} };
   const res = await workerDefault.fetch(new Request('https://x/runner/done', {
     method: 'POST', headers: { 'x-runner-key': 'rk', 'content-type': 'application/json' },
     body: JSON.stringify({
-      kind: 'cover', user_id: String(U), file_id: 'PV1',
-      message_id: 4242, source_size: '1600x900',
+      kind: 'cover', user_id: String(U), chat_id: String(CHAT),
+      cover_job: 'manual.job1', file_id: 'PV1',
+      message_id: 4242, source_size: '800x450',
     }),
   }), env, ctx);
   assert.equal(res.status, 200);
   const sess = JSON.parse(env._store.get(`sess:${U}`));
   assert.equal(sess.step, 'edit_preview');
-  assert.equal(sess.previewFileId, 'PV1');
-  assert.equal(sess.previewMsgId, 4242);
-  assert.equal(sess.previewSourceSize, '1600x900');
+  assert.equal(sess.watermarkPhotoId, 'PV1');
+  assert.equal(sess.coverProcessing.status, 'ready');
   assert.equal(sess.previewPending, false);
 });
 
@@ -2248,72 +2287,126 @@ test('cover loop fix: stored draft photo publishes/schedules with preview photo 
   } finally { restore(); }
 });
 
-test('instant cover: unprocessed cover URL publishes now with no dispatch/wait', async () => {
+test('watermark: queue entry dispatches early, publish waits then publishes watermarked', async () => {
   const env = mockEnv(); const calls = []; const restore = mockFetch(calls);
   try {
-    seedDraft(env, {
-      jobId: 'qinstantnow', meta: coverMeta('Instant Now'),
-      coverProcessing: { id: 'old', status: 'processing', lastDispatchAt: Date.now() },
-    });
-    await handleUpdate(cb('queue_open:qinstantnow'), env, ORIGIN);
+    seedDraft(env, { jobId: 'qwmnow', meta: coverMeta('WM Now') });
+    await handleUpdate(cb('queue_open:qwmnow'), env, ORIGIN);
+    assert.equal(coverDispatches(calls).length, 1, 'dispatched on queue/preview entry');
+    assert.equal(coverDispatches(calls)[0].body.client_payload.mode, 'store_only');
     const preview = calls.filter((c) => c.url.endsWith('/sendPhoto')).at(-1);
-    assert.equal(preview.body.photo, 'https://img.example.com/cover.jpg');
+    assert.equal(preview.body.photo, 'https://img.example.com/cover.jpg',
+      'original cover previews instantly');
+    assert.match(JSON.stringify(preview.body.reply_markup), /واترمارک: روشن/);
     await handleUpdate(cb('edit_submit'), env, ORIGIN);
     await handleUpdate(cb('queue_choice_now'), env, ORIGIN);
-    const draft = getDraft(env, 'qinstantnow');
-    assert.equal(draft.status, 'published');
-    assert.equal(draft.pendingPublish, null);
-    assert.equal(channelSends(calls).at(-1).body.photo,
-      'https://img.example.com/cover.jpg');
-    assert.ok(!calls.some((c) => c.body.client_payload?.kind === 'cover'));
-    assert.ok(!/انتخابت ثبت شد|در حال پردازش|فول‌اچ‌دی/.test(sentTexts(calls)));
+    let draft = getDraft(env, 'qwmnow');
+    assert.notEqual(draft.status, 'published', 'waits for watermark');
+    assert.equal(draft.pendingPublish.watermarkGate, true);
+    assert.match(JSON.stringify(calls), /خاموش کردن واترمارک و ادامه/);
+    await completeCover(env, calls, 'WM_QNOW');
+    draft = getDraft(env, 'qwmnow');
+    assert.equal(draft.status, 'published', 'stored choice executes when ready');
+    assert.equal(draft.coverPhotoId, 'WM_QNOW', 'stored on draft');
+    assert.equal(channelSends(calls).at(-1).body.photo, 'WM_QNOW');
   } finally { restore(); }
 });
 
-test('instant cover: unprocessed cover URL schedules with no dispatch/wait', async () => {
+test('watermark: toggle off in preview publishes instantly with original', async () => {
   const env = mockEnv(); const calls = []; const restore = mockFetch(calls);
   try {
-    seedDraft(env, { jobId: 'qinstantsched', meta: coverMeta('Instant Sched') });
-    await handleUpdate(cb('queue_open:qinstantsched'), env, ORIGIN);
+    seedDraft(env, { jobId: 'qwmoff', meta: coverMeta('WM Off') });
+    await handleUpdate(cb('queue_open:qwmoff'), env, ORIGIN);
+    await handleUpdate(cb('edit_watermark'), env, ORIGIN);
+    const sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.data.watermark, false);
     await handleUpdate(cb('edit_submit'), env, ORIGIN);
-    await handleUpdate(cb('queue_choice_schedule'), env, ORIGIN);
-    const draft = getDraft(env, 'qinstantsched');
-    assert.equal(draft.publishState, 'scheduled');
-    assert.ok(draft.scheduledAt > Date.now());
-    assert.equal(draft.publishData.photoId, 'https://img.example.com/cover.jpg');
-    assert.equal(draft.pendingPublish, null);
-    assert.equal(channelSends(calls).length, 0, 'scheduled, not published now');
-    assert.ok(!calls.some((c) => c.body.client_payload?.kind === 'cover'));
-    assert.match(sentTexts(calls), /رفت تو صف زمان‌بندی/);
+    await handleUpdate(cb('queue_choice_now'), env, ORIGIN);
+    assert.equal(getDraft(env, 'qwmoff').status, 'published');
+    assert.equal(channelSends(calls).at(-1).body.photo,
+      'https://img.example.com/cover.jpg', 'original cover, no runner wait');
   } finally { restore(); }
 });
 
-test('instant cover: legacy pending choice + cover failure executes now', async () => {
+test('watermark: schedule waits for ready cover, then schedules watermarked', async () => {
+  const env = mockEnv(); const calls = []; const restore = mockFetch(calls);
+  try {
+    seedDraft(env, { jobId: 'qwmsched', meta: coverMeta('WM Sched') });
+    await handleUpdate(cb('queue_open:qwmsched'), env, ORIGIN);
+    await handleUpdate(cb('edit_submit'), env, ORIGIN);
+    await handleUpdate(cb('queue_choice_schedule'), env, ORIGIN);
+    let draft = getDraft(env, 'qwmsched');
+    assert.notEqual(draft.publishState, 'scheduled');
+    assert.equal(draft.pendingPublish.action, 'schedule');
+    assert.match(JSON.stringify(calls), /خاموش کردن واترمارک و ادامه/);
+    await completeCover(env, calls, 'WM_SCHED');
+    draft = getDraft(env, 'qwmsched');
+    assert.equal(draft.publishState, 'scheduled');
+    assert.equal(draft.publishData.photoId, 'WM_SCHED');
+    assert.ok(draft.scheduledAt > Date.now());
+    assert.equal(channelSends(calls).length, 0);
+  } finally { restore(); }
+});
+
+test('watermark: schedule after toggle off is instant with original', async () => {
+  const env = mockEnv(); const calls = []; const restore = mockFetch(calls);
+  try {
+    seedDraft(env, { jobId: 'qwmschedoff', meta: coverMeta('WM Sched Off') });
+    await handleUpdate(cb('queue_open:qwmschedoff'), env, ORIGIN);
+    await handleUpdate(cb('edit_watermark'), env, ORIGIN);
+    await handleUpdate(cb('edit_submit'), env, ORIGIN);
+    await handleUpdate(cb('queue_choice_schedule'), env, ORIGIN);
+    const draft = getDraft(env, 'qwmschedoff');
+    assert.equal(draft.publishState, 'scheduled');
+    assert.equal(draft.publishData.photoId, 'https://img.example.com/cover.jpg');
+    assert.equal(draft.pendingPublish, null);
+  } finally { restore(); }
+});
+
+test('watermark: processing error shows off-and-continue; tap executes saved choice', async () => {
   const env = mockEnv(); env.RUNNER_KEY = 'runnerkey'; env.WORKER_URL = ORIGIN;
   const calls = []; const restore = mockFetch(calls);
   try {
-    const data = coverData('Legacy Pending');
-    seedDraft(env, {
-      jobId: 'qlegacy', meta: coverMeta('Legacy Pending'),
-      coverProcessing: { id: 'oldjob', status: 'processing' },
-      pendingPublish: {
-        action: 'now', data, caption: buildCaption(data), spoiler: false,
-        coverKey: '|https://img.example.com/cover.jpg|tl',
-        userId: String(U), chatId: CHAT, requestedAt: Date.now() - 60000,
-      },
-      publishData: { data, caption: buildCaption(data), photoId: '', spoiler: false },
-    });
-    const res = await runnerDone(env, {
+    seedDraft(env, { jobId: 'qwmerr', meta: coverMeta('WM Error') });
+    await handleUpdate(cb('queue_open:qwmerr'), env, ORIGIN);
+    await handleUpdate(cb('edit_submit'), env, ORIGIN);
+    await handleUpdate(cb('queue_choice_now'), env, ORIGIN);
+    const payload = coverDispatches(calls).at(-1).body.client_payload;
+    await runnerDone(env, {
       kind: 'cover_failed', user_id: String(U), chat_id: String(CHAT),
-      cover_job: 'qlegacy.oldjob', error: 'runner timeout',
+      cover_job: payload.cover_job, error: 'runner timeout',
     });
-    assert.equal(res.status, 200);
-    const draft = getDraft(env, 'qlegacy');
-    assert.equal(draft.status, 'published', 'stored choice rescued instantly');
-    assert.equal(draft.pendingPublish, null);
+    let draft = getDraft(env, 'qwmerr');
+    assert.notEqual(draft.status, 'published', 'error does not auto-publish original');
+    assert.equal(draft.coverProcessing.status, 'failed');
+    assert.match(JSON.stringify(calls), /خاموش کردن واترمارک و ادامه/);
+    assert.match(JSON.stringify(calls), /wm_off_draft:qwmerr/);
+    await handleUpdate(cb('wm_off_draft:qwmerr'), env, ORIGIN);
+    draft = getDraft(env, 'qwmerr');
+    assert.equal(draft.status, 'published', 'off-and-continue executes saved choice');
     assert.equal(channelSends(calls).at(-1).body.photo,
       'https://img.example.com/cover.jpg');
-    assert.ok(!/پردازش کاور ناموفق/.test(sentTexts(calls)));
+  } finally { restore(); }
+});
+
+test('watermark: stale runner result ignored', async () => {
+  const env = mockEnv(); env.RUNNER_KEY = 'runnerkey'; env.WORKER_URL = ORIGIN;
+  const calls = []; const restore = mockFetch(calls);
+  try {
+    seedDraft(env, {
+      jobId: 'qwmstale', meta: coverMeta('WM Stale'),
+      coverProcessing: {
+        id: 'newjob', status: 'processing',
+        coverKey: '|https://img.example.com/cover.jpg|tl',
+        lastDispatchAt: Date.now(), attempts: 1,
+      },
+    });
+    const res = await runnerDone(env, {
+      kind: 'cover', user_id: String(U), chat_id: String(CHAT),
+      cover_job: 'qwmstale.oldjob', file_id: 'STALE_PHOTO',
+    });
+    assert.equal((await res.json()).stale, true);
+    assert.notEqual(getDraft(env, 'qwmstale').coverPhotoId, 'STALE_PHOTO');
   } finally { restore(); }
 });
 
