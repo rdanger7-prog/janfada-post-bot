@@ -1233,20 +1233,34 @@ test('phase2 intake: runner failure -> diagnostic with runner routes only', asyn
   try {
     await handleUpdate(msg({ text: 'https://www.naughtyblog.st/evil-angel-x-y/' }), env, ORIGIN);
     const dispatch = calls.find((c) => c.body.client_payload?.kind === 'nb_extract');
-    await handleRunnerDone(new Request('https://x/runner/done', {
+    const failCb = (jobId, filmKey) => handleRunnerDone(new Request('https://x/runner/done', {
       method: 'POST', headers: { 'x-runner-key': 'runnerkey', 'content-type': 'application/json' },
       body: JSON.stringify({
-        kind: 'nb_extract', job_id: dispatch.body.client_payload.job_id,
-        film_key: dispatch.body.client_payload.film_key, ok: false, text: '',
-        diag: ['رانر www.naughtyblog.st → 403، نشانگر کافی نیست (0)',
-          'رانر r.jina.ai → 429، نشانگر کافی نیست (0)'],
+        kind: 'nb_extract', job_id: jobId, film_key: filmKey, ok: false, text: '',
+        diag: ['رانر www.naughtyblog.st → 403، نشانگر 0 (Site 0، Cast 0، Released 0)، حجم 5KB، عنوان «Just a moment...»',
+          'رانر r.jina.ai → 200، نشانگر 0 (Site 0، Cast 0، Released 0)، حجم 0KB، عنوان «Just a moment...»'],
       }),
     }), env);
+    // First failure auto-redispatches a fresh runner (new IP), no
+    // failure message to Carter yet.
+    const r1 = await failCb(dispatch.body.client_payload.job_id,
+      dispatch.body.client_payload.film_key);
+    assert.equal((await r1.json()).retrying, true, 'auto retry dispatched');
+    assert.equal(JSON.parse(env._store.get(`sess:${U}`)).step, 'nb_extracting');
+    const dispatch2 = calls.filter((c) => c.body.client_payload?.kind === 'nb_extract').at(-1);
+    assert.notEqual(dispatch2.body.client_payload.job_id,
+      dispatch.body.client_payload.job_id);
+    await failCb(dispatch2.body.client_payload.job_id,
+      dispatch2.body.client_payload.film_key);
     const sess = JSON.parse(env._store.get(`sess:${U}`));
-    assert.equal(sess.step, 'nb_link', 'back to link prompt for retry');
+    assert.equal(sess.step, 'edit_preview', 'manual editable fallback preview');
+    assert.deepEqual(sess.auto.missing, ['studio', 'title', 'stars', 'date', 'coverUrl']);
     const sent = calls.filter((c) => c.url.includes('api.telegram.org'))
       .map((c) => c.body.text || '').join('\n');
-    assert.match(sent, /رانر r\.jina\.ai → 429/);
+    assert.match(sent, /تلاش اول خواندن ناتی‌بلاگ جواب نداد/);
+    assert.match(sent, /کپچای/);
+    assert.match(JSON.stringify(calls), /nb_retry/);
+    assert.match(sent, /رانر r\.jina\.ai → 200، نشانگر 0/);
     assert.match(sent, /رانر www\.naughtyblog\.st → 403/);
     assert.ok(!sent.includes('مسیر مستقیم'), 'no direct-route wording');
     assert.equal(directNbCalls(calls).length, 0, 'zero Worker NB/jina fetch');

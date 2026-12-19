@@ -23,6 +23,7 @@ import json
 import os
 import re
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -272,74 +273,129 @@ NB_BROWSER_HEADERS = {
 }
 
 
+def nb_marker_counts(text):
+    t = text or ""
+    return {m: len(re.findall(m + r"\s*:", t, re.I))
+            for m in ("Site", "Cast", "Released")}
+
+
 def nb_marker_count(text):
-    found = set()
-    for m in re.finditer(r"(Site|Cast|Released)\s*:", text or "", re.I):
-        found.add(m.group(1).lower())
-    return len(found)
+    return sum(1 for v in nb_marker_counts(text).values() if v)
+
+
+def nb_page_title(text):
+    t = text or ""
+    m = re.search(r"^Title:\s*(.+)$", t, re.M)
+    if not m:
+        m = re.search(r"<title[^>]*>([^<]+)</title>", t, re.I)
+    if not m:
+        m = re.search(r"^#\s+(.+)$", t, re.M)
+    return re.sub(r"\s+", " ", m.group(1)).strip()[:80] if m else ""
+
+
+def nb_diag_line(label, status, text):
+    counts = nb_marker_counts(text)
+    markers = sum(1 for v in counts.values() if v)
+    title = nb_page_title(text)
+    return (f"رانر {label} → {status}، نشانگر {markers} "
+            f"(Site {counts['Site']}، Cast {counts['Cast']}، "
+            f"Released {counts['Released']})، حجم {len(text or '') // 1024}KB"
+            + (f"، عنوان «{title}»" if title else "، بدون عنوان"))
+
+
+def nb_path(url):
+    m = re.match(r"https?://[^/]+(/.*)", url or "")
+    return m.group(1) if m else "/"
 
 
 def nb_variants(url):
-    m = re.match(r"https?://[^/]+(/.*)", url or "")
-    path = m.group(1) if m else "/"
+    # .me first: it is the only direct variant proven live (MomSwapped
+    # 2026-12-19: runner naughtyblog.me -> 200 with markers, while
+    # www.st 403d; the next film 403d on both — the CF challenge is
+    # per-runner-IP, so every variant gets a fresh-session attempt).
+    path = nb_path(url)
     out = []
-    for cand in (url, "https://www.naughtyblog.st" + path,
-                 "https://naughtyblog.me" + path):
+    for cand in ("https://naughtyblog.me" + path,
+                 "https://www.naughtyblog.st" + path,
+                 "https://naughtyblog.st" + path,
+                 "https://www.naughtyblog.me" + path, url):
         if cand and cand not in out:
             out.append(cand)
     return out
 
 
-def nb_fetch_routes(url, get):
-    """Try direct variants then jina; `get(url, headers, timeout)` ->
-    (status, text, final_url). Returns (text, final_url, diag)."""
+def nb_fetch_routes(url, get, sleep=lambda s: None):
+    """Direct variants (fresh session per attempt via `get`), then jina
+    variants, then one direct retry round. `get(url, headers, timeout)`
+    -> (status, text, final_url). Returns (text, final_url, diag).
+    Evidence 2026-12-19: direct .me 200/markers for one film, 403 for
+    the next; jina 200 with 0 markers (challenge body) — so a single
+    attempt per route is not enough, and diag carries body size/title
+    to tell a challenge page from a real unparsed page."""
     diag = []
-    for variant in nb_variants(url)[:2]:
-        host = re.match(r"https?://([^/]+)", variant).group(1)
+
+    def attempt(label, target, headers, timeout):
         try:
-            status, text, final = get(variant, NB_BROWSER_HEADERS, 25)
-            markers = nb_marker_count(text)
-            diag.append(f"رانر {host} → {status}" + (
-                "، نشانگرها هست" if markers >= 2
-                else f"، نشانگر کافی نیست ({markers})"))
-            if status == 200 and markers >= 2:
-                return text, final or variant, diag
+            status, text, final = get(target, headers, timeout)
         except Exception as e:
-            diag.append(f"رانر {host} → خطا: {type(e).__name__} {str(e)[:80]}")
-    try:
-        status, text, final = get(
-            "https://r.jina.ai/" + url,
-            {"Accept": "text/plain", "User-Agent": NB_BROWSER_HEADERS["User-Agent"]},
-            45)
-        markers = nb_marker_count(text)
-        diag.append(f"رانر r.jina.ai → {status}" + (
-            "، نشانگرها هست" if markers >= 2
-            else f"، نشانگر کافی نیست ({markers})"))
-        if status == 200 and markers >= 2:
-            return text, url, diag
-    except Exception as e:
-        diag.append(f"رانر r.jina.ai → خطا: {type(e).__name__} {str(e)[:80]}")
+            diag.append(f"رانر {label} → خطا: {type(e).__name__} {str(e)[:80]}")
+            return None
+        diag.append(nb_diag_line(label, status, text))
+        if status == 200 and nb_marker_count(text) >= 2:
+            return text, final or target
+        return (status,)
+
+    variants = nb_variants(url)
+    for variant in variants:
+        host = re.match(r"https?://([^/]+)", variant).group(1)
+        hit = attempt(host, variant, NB_BROWSER_HEADERS, 25)
+        if hit and len(hit) == 2:
+            return hit[0], hit[1], diag
+    # jina: .me target first, then original with no-cache (a cached
+    # challenge body is the likely 200/0-markers shape). Stop on 429.
+    jina_targets = [
+        ("r.jina.ai (.me)", "https://r.jina.ai/https://naughtyblog.me" + nb_path(url),
+         {"Accept": "text/plain", "User-Agent": NB_BROWSER_HEADERS["User-Agent"]}),
+        ("r.jina.ai (بدون کش)", "https://r.jina.ai/" + url,
+         {"Accept": "text/plain", "User-Agent": NB_BROWSER_HEADERS["User-Agent"],
+          "x-no-cache": "true", "x-return-format": "markdown"}),
+    ]
+    for label, target, headers in jina_targets:
+        hit = attempt(label, target, headers, 45)
+        if hit and len(hit) == 2:
+            return hit[0], url, diag
+        if hit and hit[0] == 429:
+            break
+    # Direct retry round: challenge verdicts vary per session/IP.
+    sleep(3)
+    for variant in variants[:2]:
+        host = re.match(r"https?://([^/]+)", variant).group(1)
+        hit = attempt(host + " (تلاش دوم)", variant, NB_BROWSER_HEADERS, 25)
+        if hit and len(hit) == 2:
+            return hit[0], hit[1], diag
     return "", url, diag
 
 
 def run_nb_extract(payload):
     url = payload.get("nb_url") or ""
-    session = None
+    cffi_requests = None
     try:
         from curl_cffi import requests as cffi_requests
-        session = cffi_requests.Session(impersonate="chrome124")
         print("nb_extract engine curl_cffi/chrome124")
     except Exception as e:
         print(f"curl_cffi unavailable, plain requests: {e}")
 
     def get(u, headers, timeout):
-        if session is not None:
-            r = session.get(u, headers=headers, timeout=timeout)
+        # Fresh session per attempt: the CF challenge verdict varies
+        # per session/IP (one film 200 via .me, the next 403).
+        if cffi_requests is not None:
+            r = cffi_requests.Session(impersonate="chrome124").get(
+                u, headers=headers, timeout=timeout)
         else:
             r = requests.get(u, headers=headers, timeout=timeout)
         return r.status_code, r.text, str(r.url)
 
-    text, final, diag = nb_fetch_routes(url, get)
+    text, final, diag = nb_fetch_routes(url, get, sleep=time.sleep)
     for line in diag:
         print("nb_extract diag:", line.encode("ascii", "backslashreplace").decode())
     base = (payload.get("base") or "").rstrip("/")

@@ -618,7 +618,7 @@ async function ensureNbExtractJob(env, origin, { filmKey, nbUrl, userId, chatId,
   const job = {
     filmKey, jobId: Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
     nbUrl, userId: userId ? String(userId) : '', chatId: chatId ? String(chatId) : '',
-    purpose: purpose || '', status: 'pending', diag: [],
+    purpose: purpose || '', status: 'pending', diag: [], attempt: 1,
     createdAt: Date.now(), updatedAt: Date.now(),
   };
   await saveNbJob(env, job);
@@ -2110,7 +2110,7 @@ export async function handleInternalExtract(request, env, origin = '') {
   if (!isNaughtyBlogUrl(nbUrl)) {
     return Response.json({ ok: false, error: 'bad_nb_url' }, { status: 400 });
   }
-  const out = await extractMeta(env, origin, nbUrl, { purpose: 'downloader' });
+  const out = await extractMeta(env, origin, nbUrl, { purpose: 'downloader', retry: body.retry === true });
   if (out.status === 'pending') {
     // Runner extraction in flight; caller polls this endpoint again.
     return Response.json({
@@ -2598,6 +2598,13 @@ async function handleCallback(env, origin, cq, ctx) {
         ] });
     }
     return promptNbLink(env, userId, chatId);
+  }
+
+  if (data === 'nb_retry') {
+    const cur = await loadSession(env, userId);
+    const url = cur?.auto?.nbUrl;
+    if (!url) return send(env, chatId, '⚠️ لینک ناتی‌بلاگ این پیش‌نمایش پیدا نشد؛ دوباره لینک رو بفرست.', panelKeyboard());
+    return startNbIntake(env, origin, userId, chatId, url, { force: true });
   }
 
   if (data === 'nb_force') {
@@ -3264,15 +3271,56 @@ async function handleNbExtractDone(env, body) {
   const sess = job.userId ? await loadSession(env, job.userId) : null;
   const waiting = sess?.step === 'nb_extracting' && sess.auto?.jobId === job.jobId;
   if (!meta) {
+    // One automatic re-dispatch: a fresh GitHub runner = a fresh IP,
+    // and the CF challenge verdict is per-IP (MomSwapped passed via
+    // runner .me, AssMasterpiece 403d on the next run). Carter should
+    // not have to re-send the link for that coin flip.
+    if ((job.attempt || 1) < 2) {
+      job.attempt = (job.attempt || 1) + 1;
+      job.jobId = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+      job.status = 'pending'; job.diag = diag; job.createdAt = Date.now();
+      await saveNbJob(env, job);
+      const res = await dispatchCoverMaker(env, origin, {
+        kind: 'nb_extract', job_id: job.jobId, film_key: job.filmKey,
+        nb_url: job.nbUrl, user_id: job.userId, chat_id: job.chatId,
+      });
+      if (res.ok) {
+        if (waiting) {
+          sess.auto.jobId = job.jobId;
+          await saveSession(env, job.userId, sess);
+          await send(env, sess.chatId,
+            '⏳ تلاش اول خواندن ناتی‌بلاگ جواب نداد؛ خودم دوباره از یه مسیر تازه می‌خونمش، حدود یک دقیقه دیگه صبر کن 👀',
+            cancelKeyboard()).catch(() => {});
+        }
+        return Response.json({ ok: true, extracted: false, retrying: true });
+      }
+      diag.push(`رانر تلاش دوم شروع نشد: ${res.error}`);
+    }
     job.status = 'failed'; job.diag = diag;
     await saveNbJob(env, job);
     if (waiting) {
-      await saveSession(env, job.userId, { step: 'nb_link', chatId: sess.chatId, data: freshData() });
+      // Graceful fallback (site captcha up, Carter confirmed live
+      // 2026-12-19): never guess studio/date/cover from the slug.
+      // Open the editable preview with every field marked missing so
+      // Carter can fill it manually, plus a retry button for when
+      // the challenge lifts.
+      const next = {
+        step: 'edit_preview', chatId: sess.chatId, editFlow: true,
+        auto: {
+          filmKey: job.filmKey, nbUrl: job.nbUrl, filename: '',
+          missing: ['studio', 'title', 'stars', 'date', 'coverUrl'],
+        },
+        data: freshData(),
+      };
+      await saveSession(env, job.userId, next);
       await send(env, sess.chatId,
-        '❌ اطلاعات فیلم از ناتی‌بلاگ خونده نشد.\n🔍 تشخیص:\n' +
+        '❌ اطلاعات فیلم از ناتی‌بلاگ خونده نشد؛ به‌نظر می‌رسه سایت الان کپچای «من ربات نیستم» گذاشته و صفحه‌ی واقعی رو به ربات نمی‌ده.\n🔍 تشخیص:\n' +
         diag.map((x) => `• <code>${escapeHtml(x)}</code>`).join('\n') +
-        '\n\nیه لینک دیگه بفرست یا لغو کن.',
-        cancelKeyboard()).catch(() => {});
+        '\n\nگیر نمی‌کنی: پیش‌نمایش قابل ویرایش رو با فیلدهای خالی باز کردم تا خودت کاملش کنی، یا وقتی کپچا برداشته شد دکمه‌ی تلاش دوباره رو بزن 👇',
+        { inline_keyboard: [[btn('🔁 تلاش دوباره خواندن ناتی‌بلاگ', 'nb_retry', 'primary')]] }
+      ).catch(() => {});
+      await renderEditPreview(env, origin, job.userId, next, { forceNew: true })
+        .catch(() => {});
     }
     return Response.json({ ok: true, extracted: false });
   }
