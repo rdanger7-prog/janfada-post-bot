@@ -337,6 +337,20 @@ export function hashtag(s) {
 // studio (+ series beside it, separately copyable) -> title -> stars ->
 // [date if not new-release] -> hashtags. No separate Series line (Carter).
 // Skipped (empty) fields are omitted cleanly.
+// Carter 2026-12-20: film size in the caption, ALWAYS integer MB
+// (450MB, 1285MB — never GB), Latin digits. Bytes -> nearest MB
+// (MiB, same convention as the runner's human_size), minimum 1MB.
+// Unknown/invalid size -> '' and the caption line is omitted.
+export function formatFileSizeMB(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  return `${Math.max(1, Math.round(n / (1024 * 1024)))}MB`;
+}
+export function sanitizeFileSize(v) {
+  const n = Math.floor(Number(v));
+  return Number.isFinite(n) && n > 0 && n <= 20000000000 ? n : 0;
+}
+
 export function buildCaption(data) {
   const newRelease = data.newRelease !== false; // default ON
   const blocks = [];
@@ -355,6 +369,18 @@ export function buildCaption(data) {
   }
   if (!newRelease && data.date) {
     blocks.push(`📅 Date | تاریخ:\n<code>${escapeHtml(slashDate(data.date))}</code>`);
+  }
+  // Size line(s): per-quality only when several downloads carry
+  // their own size; otherwise the single film size. Unknown = omitted.
+  const sized = (data.downloads || []).filter((q) => formatFileSizeMB(q?.fileSize));
+  if (sized.length > 1 || (sized.length === 1 && (data.downloads || []).length > 1)) {
+    for (const q of sized) {
+      const label = q.label ? ` (${escapeHtml(q.label)})` : '';
+      blocks.push(`📦 Size | حجم${label}:\n<code>${formatFileSizeMB(q.fileSize)}</code>`);
+    }
+  } else {
+    const size = formatFileSizeMB(data.fileSize || sized[0]?.fileSize);
+    if (size) blocks.push(`📦 Size | حجم:\n<code>${size}</code>`);
   }
   const tags = [data.studio, data.series, ...stars].map(hashtag).filter(Boolean);
   if (tags.length) blocks.push(tags.join(' '));
@@ -1170,7 +1196,7 @@ function freshData() {
     coverFileId: '', coverUrl: '', spoiler: false, watermark: true,
     wmPos: 'tl', newRelease: true,
     studio: '', series: '', title: '', date: '', stars: [],
-    qualityMode: '', screenshots: '', teaser: '', downloads: [], note: '',
+    qualityMode: '', screenshots: '', teaser: '', downloads: [], note: '', fileSize: 0,
   };
 }
 
@@ -1234,6 +1260,7 @@ export function selectedCoverPhoto(data = {}, draft = null, sess = null) {
 export function hydrateDataLinks(data, draft) {
   const links = draft?.links || {};
   const out = { ...freshData(), ...(data || {}) };
+  if (sanitizeFileSize(draft?.fileSize)) out.fileSize = sanitizeFileSize(draft.fileSize);
   if (links.screenshot) out.screenshots = links.screenshot;
   if (links.teaser) out.teaser = links.teaser;
   if (links.video || links.direct) {
@@ -1264,6 +1291,7 @@ function draftDataSnapshot(draft) {
     note: meta.note || '', spoiler: !!meta.spoiler,
     watermark: meta.watermark !== false, wmPos: meta.wmPos || 'tl',
     screenshots: draft?.links?.screenshot || '', teaser: draft?.links?.teaser || '',
+    fileSize: sanitizeFileSize(draft?.fileSize),
     qualityMode: 'single',
     downloads: [{
       label: draft?.label || '', fileUrl: draft?.links?.video || '',
@@ -2498,6 +2526,7 @@ export async function handleInternalDraft(request, env, origin = '') {
   const metaStatus = ['ok', 'extracting', 'failed'].includes(body.meta_status)
     ? body.meta_status : '';
   const metaError = String(body.meta_error || '').slice(0, 500);
+  const fileSize = sanitizeFileSize(body.file_size ?? body.fileSize ?? body.video_size);
 
   // Resolve metadata: exact film_key match with a ready meta record, or
   // the payload snapshot (KV meta may not be visible yet — eventual
@@ -2557,6 +2586,21 @@ export async function handleInternalDraft(request, env, origin = '') {
       }
       changed = true; newlyAttached = true;
     }
+    // Film size from the downloader: fill once, never overwrite a
+    // stored size (dedupe re-POST) or Carter's edits.
+    if (fileSize && !sanitizeFileSize(existing.fileSize)) {
+      existing.fileSize = fileSize; changed = true;
+      if (existing.publishData?.data) {
+        existing.publishData = { ...existing.publishData,
+          data: hydrateDataLinks(existing.publishData.data, existing),
+          caption: buildCaption(hydrateDataLinks(existing.publishData.data, existing)) };
+      }
+      if (existing.pendingPublish?.data) {
+        existing.pendingPublish = { ...existing.pendingPublish,
+          data: hydrateDataLinks(existing.pendingPublish.data, existing),
+          caption: buildCaption(hydrateDataLinks(existing.pendingPublish.data, existing)) };
+      }
+    }
     if (!existing.filmKey && filmKey) { existing.filmKey = filmKey; changed = true; }
     if (!existing.nbUrl && nbUrl) { existing.nbUrl = nbUrl; changed = true; }
     if (!existing.meta && resolvedMeta && existing.status !== 'published') {
@@ -2606,6 +2650,7 @@ export async function handleInternalDraft(request, env, origin = '') {
     },
     title: String(body.title || '').trim().slice(0, 120) || resolvedMeta?.title || '',
     label: String(body.label || '').trim().slice(0, 20),
+    fileSize,
     filmKey: filmKey || null,
     nbUrl: nbUrl || resolvedRec?.nbUrl || '',
     meta: resolvedMeta,
@@ -4323,8 +4368,10 @@ export async function publishQueuedDraft(env, draft, now = Date.now(), opts = {}
           data: draftDataSnapshot(fresh),
           caption: '', photoId: '', spoiler: !!fresh.meta?.spoiler,
         };
-    const data = { ...freshData(), ...(payload.data || {}) };
-    const caption = payload.caption || buildCaption(data);
+    const data = hydrateDataLinks(payload.data || {}, fresh);
+    const caption = (data.fileSize && !(payload.caption || '').includes('Size | حجم'))
+      ? buildCaption(data)
+      : (payload.caption || buildCaption(data));
     if (watermarkOn(data) && originalCoverPhoto(data)
       && !storedCoverPhotoId(fresh, data)) {
       const out = await ensureDraftWatermark(env, opts.origin || env.WORKER_URL || '',
