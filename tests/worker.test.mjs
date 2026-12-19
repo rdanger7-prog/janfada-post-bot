@@ -790,7 +790,7 @@ test('cover: panel has blue /cover button, four sites listed', () => {
 
 test('menu: COMMANDS has cover exactly once (blue menu button list)', () => {
   const names = COMMANDS.map((c) => c.command);
-  assert.deepEqual(names, ['start', 'cover', 'queue', 'backup', 'restore', 'help', 'cancel']);
+  assert.deepEqual(names, ['start', 'cover', 'queue', 'brain', 'backup', 'restore', 'help', 'cancel']);
   assert.equal(names.filter((n) => n === 'cover').length, 1);
   assert.ok(COMMANDS.find((c) => c.command === 'cover').description.includes('پیدا کردن آلبوم عکس'));
   assert.ok(COMMANDS_VERSION.length > 0);
@@ -814,7 +814,7 @@ test('menu: ensureCommands sets commands+menu button once per version (KV flag)'
   assert.equal(calls.length, 2);
   assert.ok(calls[0].url.endsWith('/setMyCommands'));
   assert.deepEqual(calls[0].body.commands.map((c) => c.command),
-    ['start', 'cover', 'queue', 'backup', 'restore', 'help', 'cancel']);
+    ['start', 'cover', 'queue', 'brain', 'backup', 'restore', 'help', 'cancel']);
   assert.ok(calls[1].url.endsWith('/setChatMenuButton'));
   assert.deepEqual(calls[1].body.menu_button, { type: 'commands' });
 });
@@ -1829,7 +1829,7 @@ test('phase3 queue: counts, sorting oldest-first, Persian states, summary', asyn
       'panel counter from KV');
     await handleUpdate(cb('queue_list'), env, ORIGIN);
     const text = sentTexts(calls);
-    assert.match(text, /منتظر تأیید: <b>1<\/b>/);
+    assert.match(text, /آماده انتشار \(منتظر تأیید تو\): <b>1<\/b> · 🧲 منتظر مگنت: <b>1<\/b>/);
     assert.match(text, /زمان‌بندی‌شده: <b>1<\/b>/);
     assert.match(text, /منتظر اطلاعات: <b>2<\/b>/);
     const itemBtns = lastKb(calls).filter((b) => b.callback_data.startsWith('queue_open:'));
@@ -2450,12 +2450,17 @@ test('kv budget: idle minute cron does zero KV list calls', async () => {
     list: async (o) => { lists++; return kv.list(o); },
   };
   try {
+    // Brain already seeded + recently dispatched: steady-state idle.
+    env._store.set('brain:state', JSON.stringify({
+      enabled: true, cap: 0, seeded: true, seen: [],
+      lastDispatchAt: Date.UTC(2026, 11, 19, 10, 0), checkingSince: 0,
+    }));
     seedDraft(env, { jobId: 'qkv1' });
     seedDraft(env, { jobId: 'qkv2', status: 'published' });
     // 10:01 UTC: not a 10m nbjob scan minute, not a 30m captcha/watch minute.
     await driveJobs(env, Date.UTC(2026, 11, 19, 10, 1));
     assert.equal(lists, 0, 'no KV list in idle cron');
-    assert.ok(gets <= 8, `idle cron gets bounded, got ${gets}`);
+    assert.ok(gets <= 9, `idle cron gets bounded (+1 brain state read), got ${gets}`);
     assert.equal(puts, 0, 'no KV writes when idle');
   } finally { restore(); }
 });

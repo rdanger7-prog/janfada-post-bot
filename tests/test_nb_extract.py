@@ -73,3 +73,31 @@ class NbSpeed(unittest.TestCase):
         self.assertIn("naughtyblog.me", calls[0][0])  # fast path first
         for u, timeout in calls:
             self.assertLessEqual(timeout, 30 if "r.jina.ai" in u else 12, u)
+
+from process_cover import parse_brain_entries
+
+class BrainEntries(unittest.TestCase):
+    def test_html_company_page(self):
+        html = '''
+        <h2><a href="https://www.naughtyblog.st/zz-series-a-b/">ZZ Series - A B</a></h2>
+        <strong>A B - The Film</strong><p><em>Released: December 19, 2026</em></p>
+        <h2><a href="https://www.naughtyblog.st/brazzers-exxtra-c/">Brazzers Exxtra - C</a></h2>
+        <strong>UPDATED C - Old Film</strong><p><em>Released: December 18, 2026</em></p>
+        <a href="https://www.naughtyblog.st/site/brazzers/">Brazzers</a>
+        '''
+        entries = parse_brain_entries(html)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0]["slug"], "zz-series-a-b")
+        self.assertEqual(entries[0]["headline"], "A B - The Film")
+        self.assertEqual(entries[0]["released"], "December 19, 2026")
+        self.assertTrue(entries[1]["headline"].startswith("UPDATED"))
+
+    def test_markdown_company_page(self):
+        md = ("## [ZZ Series - A B](https://www.naughtyblog.st/zz-series-a-b/)\n"
+              "**A B - The Film**\n*Released: December 19, 2026*\n")
+        entries = parse_brain_entries(md)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["title"], "ZZ Series - A B")
+
+    def test_challenge_page_no_entries(self):
+        self.assertEqual(parse_brain_entries("<title>Just a moment...</title>"), [])

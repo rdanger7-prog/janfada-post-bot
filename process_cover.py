@@ -465,6 +465,115 @@ def run_nb_extract(payload):
         sys.exit(1)
 
 
+
+# ---------------------------------------------------------------- nb_brain
+# Phase 4 brain scan: fetch every enabled company /site/ page in ONE
+# runner job and return post entries (slug, title, headline, released).
+# Worker owns filtering (sub-series match, VR/UPDATED exclusion, dedupe).
+def _strip_tags(s):
+    import html as _html
+    return re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", " ", s or ""))).strip()
+
+
+def parse_brain_entries(text):
+    """Entries from a company page, HTML or jina markdown."""
+    t = text or ""
+    out = {}
+    # HTML: <a href="https://www.naughtyblog.st/<slug>/">Sub - Stars</a>
+    # followed by <strong>Stars - Title</strong> and Released: <date>.
+    for m in re.finditer(
+            r'<a[^>]+href="https?://(?:www\.)?naughtyblog\.(?:st|me)/([a-z0-9][a-z0-9-]*)/"[^>]*>(.*?)</a>',
+            t, re.I | re.S):
+        slug, title = m.group(1), _strip_tags(m.group(2))
+        if " - " not in title or slug in out:
+            continue
+        window = t[m.end():m.end() + 3000]
+        head = re.search(r"<strong>(.*?)</strong>", window, re.I | re.S)
+        rel = re.search(r"Released:\s*([A-Za-z]+ \d{1,2}, \d{4})", window)
+        out[slug] = {
+            "slug": slug, "title": title,
+            "headline": _strip_tags(head.group(1)) if head else "",
+            "released": rel.group(1) if rel else "",
+        }
+    if out:
+        return list(out.values())[:40]
+    # Jina markdown: ## [Sub - Stars](https://www.naughtyblog.st/<slug>/)
+    for m in re.finditer(
+            r"\[([^\]]+)\]\(https?://(?:www\.)?naughtyblog\.(?:st|me)/([a-z0-9][a-z0-9-]*)/\)",
+            t):
+        title, slug = m.group(1).strip(), m.group(2)
+        if " - " not in title or slug in out:
+            continue
+        window = t[m.end():m.end() + 2000]
+        head = re.search(r"\*\*(.+?)\*\*", window, re.S)
+        rel = re.search(r"Released:\s*([A-Za-z]+ \d{1,2}, \d{4})", window)
+        out[slug] = {
+            "slug": slug, "title": title,
+            "headline": _strip_tags(head.group(1)) if head else "",
+            "released": rel.group(1) if rel else "",
+        }
+    return list(out.values())[:40]
+
+
+def run_nb_brain(payload):
+    pages_in = payload.get("pages") or []
+    cffi_requests = None
+    try:
+        from curl_cffi import requests as cffi_requests
+    except Exception as e:
+        print(f"curl_cffi unavailable, plain requests: {e}")
+
+    def get(u, headers, timeout):
+        if cffi_requests is not None:
+            r = cffi_requests.Session(impersonate="chrome124").get(
+                u, headers=headers, timeout=timeout)
+        else:
+            r = requests.get(u, headers=headers, timeout=timeout)
+        return r.status_code, r.text, str(r.url)
+
+    pages = []
+    for page in pages_in[:40]:
+        url = page.get("url") or ""
+        entries, diag = [], []
+        for variant in nb_variants(url)[:3]:
+            try:
+                status, text, _final = get(variant, NB_BROWSER_HEADERS, 15)
+            except Exception as e:
+                diag.append(f"{variant} خطا {type(e).__name__}")
+                continue
+            entries = parse_brain_entries(text) if status == 200 else []
+            diag.append(f"{variant} → {status}، {len(entries)} پست")
+            if entries:
+                break
+        if not entries:
+            # Jina fallback from the runner IP (challenge body = 0 entries).
+            try:
+                status, text, _f = get(
+                    "https://r.jina.ai/https://naughtyblog.me" + nb_path(url),
+                    {"Accept": "text/plain",
+                     "User-Agent": NB_BROWSER_HEADERS["User-Agent"]}, 30)
+                entries = parse_brain_entries(text) if status == 200 else []
+                diag.append(f"r.jina.ai → {status}، {len(entries)} پست")
+            except Exception as e:
+                diag.append(f"r.jina.ai خطا {type(e).__name__}")
+        print("nb_brain", page.get("company"), diag)
+        pages.append({
+            "company": page.get("company") or "", "url": url,
+            "ok": bool(entries), "entries": entries, "diag": diag,
+        })
+    base = (payload.get("base") or "").rstrip("/")
+    r = requests.post(
+        base + "/runner/done",
+        json={"kind": "nb_brain", "check_id": payload.get("check_id"),
+              "pages": pages},
+        headers={"X-Runner-Key": os.environ.get("RUNNER_KEY", "")},
+        timeout=60,
+    )
+    print(f"worker /runner/done nb_brain HTTP {r.status_code} "
+          f"pages={len(pages)} ok={sum(1 for p in pages if p['ok'])}")
+    if r.status_code != 200:
+        sys.exit(1)
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--input")
@@ -481,6 +590,9 @@ def main() -> None:
     kind = payload.get("kind")
     if kind == "nb_extract":
         run_nb_extract(payload)
+        return
+    if kind == "nb_brain":
+        run_nb_brain(payload)
         return
     if kind == "cover_maker":
         from cover_maker import run_cover_maker

@@ -23,6 +23,11 @@ BOT_USERNAME = "Janfadapostxxxbot"
 WORKER_URL = "https://janfada-post-bot.r-danger7.workers.dev"
 KV_FALLBACK_AT = "1797724800000"
 
+# Phase 4 brain: magnet intake into the downloader (AUTO_KEY auth)
+[[services]]
+binding = "DOWNLOADER"
+service = "tg-dl-bot"
+
 # Secrets (set in Cloudflare dashboard, never in code/chat):
 #   BOT_TOKEN, WEBHOOK_SECRET, GH_TOKEN, RUNNER_KEY, AUTO_KEY
 

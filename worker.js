@@ -389,11 +389,12 @@ export function channelButtons(data) {
 const btn = (text, callback_data, style) => ({ text, callback_data, ...(style ? { style } : {}) });
 const cancelRow = () => [btn('❌ لغو', 'cancel', 'danger')];
 
-export function panelKeyboard(queueCount = 0) {
+export function panelKeyboard(queueCount = 0, brainOn = true) {
   return {
     inline_keyboard: [
       [btn('➕ ساخت پست جدید', 'new', 'primary')],
       [btn(`🗓 صف انتشار (${queueCount})`, 'queue_list', 'primary')],
+      [btn(`🧠 مغز خودکار: ${brainOn ? 'روشن ✅' : 'خاموش ⬜'}`, 'brain_menu', brainOn ? 'success' : undefined)],
       [btn('🔎 پیدا کردن آلبوم عکس /cover', 'cover_maker', 'primary')],
       [btn('💾 بکاپ گرفتن', 'bk_go', 'success')],
       [btn('♻️ بازیابی کانال', 'rs_menu', 'primary'), btn('💾 وضعیت بکاپ', 'bk_menu')],
@@ -475,7 +476,9 @@ export function editPreviewKeyboard(data = {}, hasLinks = false, opts = {}) {
       [btn(`🙈 سانسور: ${spoilerOn ? 'روشن ✅' : 'خاموش ⬜'}`, 'edit_spoiler', spoilerOn ? 'success' : undefined)],
       [watermarkToggleButton(data)],
       [btn('📌 پی‌نوشت', 'edit_note')],
-      [btn('✅ ثبت', 'edit_submit', 'success')],
+      ...(opts.waitingMagnet
+        ? [[btn('🧲 دادن مگنت', `brain_magnet:${opts.draftJobId}`, 'success')]]
+        : [[btn('✅ ثبت', 'edit_submit', 'success')]]),
       ...(opts.scheduledAt ? [[
         btn('🚀 همین حالا منتشر کن', 'queue_pubnow', 'success'),
         btn('↩️ لغو زمان‌بندی', 'queue_unschedule', 'danger'),
@@ -1488,6 +1491,7 @@ const HELP =
   '❌ هر لحظه با دکمه لغو می‌تونی ساخت پست رو متوقف کنی.\n\n' +
   '🤖 اتوماسیون جانفدا: لینک ناتی‌بلاگ + مگنت تورنت رو با هم توی یه پیام به ربات دانلودر بده؛ دانلود که تموم شد و لینک‌ها ساخته شدن، پیش‌نمایش کامل با کاور و اطلاعات و هر چهار لینک خودش اینجا میاد و فقط ویرایش/سانسور و «✅ ثبت» می‌مونه.\n' +
   '🗓 «صف انتشار»: فیلم‌های آماده‌ی تأیید، زمان‌بندی‌شده و منتظر اطلاعات/مگنت اونجان؛ از اونجا بازشون کن، ویرایش کن و با «✅ ثبت» یا همین حالا منتشر کن یا بذار تو صف زمان‌بندی (پیش‌فرض هر ۱ ساعت). تنظیمات فاصله/ساعت شروع/توقف صف هم توی خود صفه.\n' +
+  '🧠 «مغز خودکار»: هر ۱ ساعت ناتی‌بلاگ رو برای شرکت‌های لیستت چک می‌کنه و فیلم جدید رو «منتظر مگنت» توی صف می‌نشونه؛ از صف بازش کن، «🧲 دادن مگنت» رو بزن و مگنت رو همین‌جا بفرست. روشن/خاموش، سقف منتظر مگنت و کم/زیاد کردن شرکت و زیرمجموعه توی خود مغزه.\n' +
   '🔎 «پیدا کردن آلبوم عکس» (/cover): لینک ناتی‌بلاگ فیلم رو بفرست؛ ربات توی ۴ سایت گالری دنبال آلبومش می‌گرده و لینک صفحه آلبوم رو می‌فرسته تا خودت دانلود کنی.\n' +
   '💾 «بکاپ گرفتن»: فایل بکاپ همه پست‌های ذخیره‌شده کانال اصلی رو همون لحظه برات می‌فرسته.\n' +
   '♻️ «بازیابی کانال»: اگه کانال اصلی مسدود شد، همه پست‌ها به همون ترتیب میرن توی کانال جدید.';
@@ -1500,12 +1504,13 @@ export const COMMANDS = [
   { command: 'start', description: '➕ پنل ساخت پست' },
   { command: 'cover', description: '🔎 پیدا کردن آلبوم عکس /cover' },
   { command: 'queue', description: '🗓 صف انتشار' },
+  { command: 'brain', description: '🧠 مغز خودکار' },
   { command: 'backup', description: '💾 بکاپ کانال' },
   { command: 'restore', description: '♻️ بازیابی کانال' },
   { command: 'help', description: 'ℹ️ راهنما' },
   { command: 'cancel', description: '❌ لغو ساخت پست' },
 ];
-export const COMMANDS_VERSION = 'v7-queue';
+export const COMMANDS_VERSION = 'v8-brain';
 const commandsEnsuredFor = new WeakSet();
 export async function ensureCommands(env) {
   if (commandsEnsuredFor.has(storageFor(env))) return false;
@@ -1918,6 +1923,7 @@ export async function driveJobs(env, now = Date.now()) {
       && typeof store.cleanupExpired === 'function') {
     await store.cleanupExpired().catch(() => {});
   }
+  await driveBrain(env, now).catch((e) => console.error(`brain: ${e.message}`));
   const drafts = await listQueueDrafts(env).catch(() => []);
   await driveCoverPending(env, now, drafts).catch((e) => console.error(`cover pending: ${e.message}`));
   await driveQueue(env, now, drafts).catch((e) => console.error(`queue publish: ${e.message}`));
@@ -2322,7 +2328,7 @@ async function notifyDraft(env, draft) {
 // no resume tap, no first ثبت in this bot. An admin mid-manual-post is
 // never clobbered: he gets the resume-button DM instead.
 async function presentDraft(env, origin, draft) {
-  if (!draft || draft.status === 'published') return 0;
+  if (!draft || draft.status === 'published' || draft.waitingMagnet) return 0;
   // Phase 3: Carter already approved this one into the schedule (or it
   // is mid-publish) — a late merge must not reopen its preview.
   if (draft.publishState === 'scheduled' || draft.publishState === 'publishing') return 1;
@@ -2404,7 +2410,16 @@ export async function handleInternalDraft(request, env, origin = '') {
     }
   }
 
-  const existing = await loadDraft(env, jobId);
+  let existing = await loadDraft(env, jobId);
+  if (!existing && filmKey && !waitingMagnet) {
+    // Phase 4: links for a brain film merge into its waiting-magnet
+    // draft (same film_key), never a duplicate queue item.
+    const entries = await loadQueueIndex(env).catch(() => []);
+    for (const e of entries.filter((x) => x.filmKey === filmKey)) {
+      const cand = await loadDraft(env, e.id).catch(() => null);
+      if (cand?.waitingMagnet && cand.status !== 'published') { existing = cand; break; }
+    }
+  }
   if (existing) {
     // Dedupe re-POST: fill empty fields only; never overwrite Carter's
     // edits or an active session.
@@ -2576,6 +2591,7 @@ async function activateDraft(env, userId, chatId, draft, origin, opts = {}) {
       publishError: draft.publishState === 'error' ? (draft.publishError || 'خطای انتشار') : '',
       previewFileId: '',
       previewCoverKey: '',
+      waitingMagnet: !!draft.waitingMagnet,
       auto: {
         filmKey: draft.filmKey || '',
         nbUrl: draft.nbUrl || '',
@@ -2608,7 +2624,7 @@ async function activateDraft(env, userId, chatId, draft, origin, opts = {}) {
         '\nلینک‌ها سر جاشونن؛ فیلدها رو دستی کامل کن یا دکمه‌ی «🔁 تلاش دوباره خواندن ناتی‌بلاگ» زیر پیش‌نمایش رو بزن 👇');
     } else if (draft.waitingMagnet) {
       await send(env, chatId,
-        '🧲 این فیلم <b>منتظر مگنته</b>؛ اطلاعاتش رو می‌تونی ویرایش کنی، ولی لینک‌های دانلود هنوز نیومدن. مگنت رو به دانلودر بده تا بعد از دانلود پیش‌نمایش کامل بیاد 👀');
+        '🧲 این فیلم <b>منتظر مگنته</b>؛ اطلاعاتش رو می‌تونی ویرایش کنی. دکمه «🧲 دادن مگنت» زیر پیش‌نمایش رو بزن و مگنت رو همین‌جا بفرست؛ دانلود و بقیه‌ی مسیر خودش انجام می‌شه 👀');
     } else if (!draft.meta) {
       await send(env, chatId,
         '⏳ اطلاعات فیلم از ناتی‌بلاگ هنوز در راهه؛ وقتی رسید همین پیش‌نمایش خودش پر می‌شه 👀');
@@ -2856,6 +2872,8 @@ function previewOpts(sess) {
     backToQueue: !!sess.draftJobId,
     scheduledAt: sess.scheduledAt || null,
     publishError: sess.publishError || '',
+    waitingMagnet: !!sess.waitingMagnet,
+    draftJobId: sess.draftJobId || '',
   };
 }
 
@@ -3842,7 +3860,8 @@ async function panelKeyboardFor(env) {
   const entries = await loadQueueIndex(env).catch(() => []);
   const fresh = entries.filter((e) => e.status !== 'published'
     && Date.now() - (e.createdAt || 0) < DRAFT_TTL * 1000);
-  return panelKeyboard(fresh.length);
+  const brain = await loadBrain(env).catch(() => null);
+  return panelKeyboard(fresh.length, brain ? brain.state.enabled !== false : true);
 }
 
 const intervalLabel = (min) => (min === 30 ? '۳۰ دقیقه'
@@ -3856,8 +3875,7 @@ async function showQueue(env, chatId, note = '') {
   const lines = [
     `🗓 <b>صف انتشار (${c.total})</b>`,
     '',
-    `👀 منتظر تأیید: <b>${c.approval}</b> · 🗓 زمان‌بندی‌شده: <b>${c.scheduled}</b> · 🙈 منتظر اطلاعات: <b>${c.waitingInfo}</b>`
-      + (c.magnet ? ` · 🧲 منتظر مگنت: <b>${c.magnet}</b>` : '')
+    `✅ آماده انتشار (منتظر تأیید تو): <b>${c.approval}</b> · 🧲 منتظر مگنت: <b>${c.magnet}</b> · 🗓 زمان‌بندی‌شده: <b>${c.scheduled}</b> · 🙈 منتظر اطلاعات: <b>${c.waitingInfo}</b>`
       + (c.error ? ` · ❌ خطای انتشار: <b>${c.error}</b>` : ''),
     `⏱ فاصله انتشار: <b>${intervalLabel(settings.intervalMin)}</b>`
       + (settings.startAt && settings.startAt > Date.now()
@@ -4319,7 +4337,7 @@ export async function handleInternalFilmStatus(request, env) {
   if (queued) {
     const state = queueStateOf(queued);
     return Response.json({
-      ok: true, status: 'queued',
+      ok: true, status: queued.waitingMagnet ? 'waiting_magnet' : 'queued',
       detail: {
         film_key: filmKey, job_id: queued.jobId,
         state: state.key, state_label: state.label,
@@ -4396,6 +4414,507 @@ async function turnOffDraftWatermark(env, origin, userId, chatId, draft) {
   await send(env, chatId,
     '💧 واترمارک خاموش شد؛ کاور اصلی بدون واترمارک استفاده می‌شه و انتشار معطل پردازش نمی‌مونه ✅');
   return openQueueItem(env, origin, userId, chatId, draft.jobId, true);
+}
+
+
+// ---------------------------------------------------------------- Phase 4 brain
+// Carter 2026-12-19 «تمام»: hourly NaughtyBlog check for the 23 listed
+// companies / 146 sub-series names (no VR). One runner dispatch per
+// check batches every enabled company page (nb_brain in
+// process_cover.py; Worker direct fetch is 403 bot-walled). Found
+// films enter the publish queue as «منتظر مگنت»; Carter supplies the
+// magnet inside this bot, the downloader internal intake starts the
+// existing sequential download queue, and the 4 links merge back into
+// the same waiting draft by film_key. Quota: state+companies are two
+// D1 keys; per-minute cron reads state once (1,440 reads/day), writes
+// only on change; one GitHub dispatch/hour max.
+export const BRAIN_SEED = [{"name": "Brazzers", "url": "https://www.naughtyblog.st/site/brazzers/", "names": ["Brazzers Exxtra", "ZZ Series", "Brazzers VIP"]}, {"name": "Vixen Media", "url": "https://www.naughtyblog.st/site/tushy/", "names": ["Vixen", "Tushy", "Tushy Raw", "Blacked", "Blacked Raw", "Deeper", "Slayed", "WIFEY", "MILFY"]}, {"name": "Naughty America", "url": "https://www.naughtyblog.st/site/naughtyamerica/", "names": ["My Sister's Hot Friend", "My First Sex Teacher", "ThunderCock", "Naughty Office", "Dirty Wives Club", "Ass Masterpiece", "Big Cock Bully", "2 Chicks Same Time", "Tonight's Girlfriend", "My Friend's Hot Mom", "American Tradwife", "My Friend's Hot Girl", "My Daughter's Hot Friend", "American Daydreams", "Neighbor Affair", "My Dad's Hot Girlfriend"]}, {"name": "PornPros", "url": "https://www.naughtyblog.st/site/pornpros/", "names": ["Porn Plus", "POVD", "Holed", "BBC Pie", "Facials 4K", "Cum 4K", "Passion HD", "Spy Fam", "Tiny 4K", "Girl Cum", "Pure Mature", "Lubed", "Exotic 4K", "Casting Couch X"]}, {"name": "Nubiles-Porn", "url": "https://www.naughtyblog.st/site/nubiles-porn/", "names": ["Nubiles", "Glowing Desire", "Bratty Sis", "Milf In My Bed", "Nubile Films", "Step Siblings Caught", "Anilos", "Deep Lush", "Family Swap", "Mom Swapped", "Moms Teach Sex", "Mom Wants To Breed", "My Family Pies", "She's In My Bed", "Bratty MILF", "Cum Swapping Sis", "Mom Wants Creampie", "NF Busty", "Double Pies", "Princess Cum"]}, {"name": "Evil Angel", "url": "https://www.naughtyblog.st/site/evil-angel/", "names": ["Evil Angel"]}, {"name": "BangBros", "url": "https://www.naughtyblog.st/site/bangbros/", "names": ["Big Tits Round Asses", "Public Bang", "Brown Bunnies", "Bang Bus", "Pussy Patrol", "Ass Parade", "Bang Bros 18", "Filthy Family", "Sex Selector", "Mom Is Horny", "My Dirty Maid", "Dads Love Porn", "Monsters Of Cock", "Big Tit Cream Pie"]}, {"name": "Mofos", "url": "https://www.naughtyblog.st/site/mofos/", "names": ["Let's Post It", "Public Pickups"]}, {"name": "Digital Playground", "url": "https://www.naughtyblog.st/site/digital-playground/", "names": ["Digital Playground"]}, {"name": "FakeHub", "url": "https://www.naughtyblog.st/site/fakehub/", "names": ["Fake College", "Fake Taxi", "Public Agent", "Fakehub Originals", "Fake Hostel", "Fake Driving School"]}, {"name": "JerkPay", "url": "https://www.naughtyblog.st/site/jerkpay/", "names": ["Oops Family", "Only Tarts"]}, {"name": "Private", "url": "https://www.naughtyblog.st/site/private/", "names": ["Private"]}, {"name": "Porn World", "url": "https://www.naughtyblog.st/site/ddfprod/", "names": ["Porn World"]}, {"name": "Team Skeet", "url": "https://www.naughtyblog.st/site/teamskeet/", "names": ["Sis Loves Me", "Shoplyfter", "Hijab Hookup", "Family Strokes", "Exxxtra Small", "Mom Swap", "Dad Crush", "Freeuse Fantasy", "She's New", "Perv Massage", "Oye Loca", "Perv Mom", "My Babysitter's Club", "Sis Swap", "Team Skeet Singles", "Breeding Material", "Tomboyz", "Daughter Swap", "Step Siblings", "Perv Therapy", "Freaky Fembots", "Brat Tamer", "Team Skeet Allstars", "Freeuse Singles"]}, {"name": "New Sensations", "url": "https://www.naughtyblog.st/site/new-sensations/", "names": ["New Sensations", "Family XXX", "Hot Wife XXX"]}, {"name": "Reality Kings", "url": "https://www.naughtyblog.st/site/realitykings/", "names": ["RK Prime"]}, {"name": "Penthouse", "url": "https://www.naughtyblog.st/site/penthouse/", "names": ["Penthouse Gold"]}, {"name": "LetsDoeIt (PornDoe)", "url": "https://www.naughtyblog.st/site/porndoe/", "names": ["A Girl Knows", "Latina MILF", "She's So Wild", "Her Limit", "Horny Hostel"]}, {"name": "Adult Time", "url": "https://www.naughtyblog.st/site/adult-time/", "names": ["Mixed X", "Glory Hole Secrets", "Gangbang Creampie", "Adult Time", "Lez Be Bad", "Mommy's Boy"]}, {"name": "XEmpire", "url": "https://www.naughtyblog.st/site/xempire/", "names": ["Erotica X", "Hard X", "Dark X", "Lesbian X"]}, {"name": "Rocco Siffredi", "url": "https://www.naughtyblog.st/site/rocco-siffredi/", "names": ["Rocco Siffredi"]}, {"name": "MYLF", "url": "https://www.naughtyblog.st/site/mylf/", "names": ["MYLF Singles", "Mom Drips", "Tiger Moms", "Milfty", "Oye Mami", "Hijab Mylfs", "Anal Mom", "Ask Your Mother", "Mylf Of The Month", "Got Mylf"]}, {"name": "AV Revenue", "url": "https://www.naughtyblog.st/site/av-revenue/", "names": ["Japan HDV"]}];
+const BRAIN_STATE_KEY = 'brain:state';
+const BRAIN_COMPANIES_KEY = 'brain:companies';
+export const BRAIN_CAPS = [0, 10, 20, 30, 50]; // 0 = unlimited (Carter: accept all found)
+const BRAIN_CHECK_MS = 55 * 60 * 1000;
+const BRAIN_LOCK_MS = 20 * 60 * 1000;
+
+export function brainNormName(s) {
+  return String(s || '').toLowerCase().replace(/['’]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ').trim();
+}
+export function brainIsVr(s) {
+  return /(^|[^a-z])vr([^a-z]|$)/i.test(String(s || ''));
+}
+export function brainIsUpdated(entry) {
+  const h = `${entry?.headline || ''} ${entry?.title || ''}`;
+  return /^\s*updated\b/i.test(entry?.headline || '')
+    || /\bsiterip\b/i.test(h) || /\bcompilation\b/i.test(h)
+    || /\bcum comp\b/i.test(h);
+}
+// Pure filter: runner entries -> accepted new films. Title shape is
+// "SubSeries - Stars - Title"; sub-series must match an enabled
+// company's listed name (spaced form), VR and UPDATED/compilation/
+// siterip are always dropped, seen slugs are deduped.
+export function filterBrainCandidates(entries, companies, seen) {
+  const seenSet = seen instanceof Set ? seen : new Set(seen || []);
+  const byNorm = new Map();
+  for (const c of companies || []) {
+    if (c.enabled === false) continue;
+    for (const n of c.names || []) {
+      if (!brainIsVr(n)) byNorm.set(brainNormName(n), { company: c.name, sub: n });
+    }
+  }
+  const accepted = [];
+  const skipped = { seen: 0, updated: 0, vr: 0, unmatched: 0 };
+  for (const e of entries || []) {
+    const slug = String(e?.slug || '').trim();
+    if (!slug) continue;
+    if (seenSet.has(slug)) { skipped.seen++; continue; }
+    if (brainIsUpdated(e)) { skipped.updated++; continue; }
+    const subRaw = String(e.title || '').split(' - ')[0].trim();
+    if (brainIsVr(subRaw)) { skipped.vr++; continue; }
+    const hit = byNorm.get(brainNormName(subRaw));
+    if (!hit) { skipped.unmatched++; continue; }
+    accepted.push({
+      slug, title: String(e.title || ''), headline: String(e.headline || ''),
+      released: String(e.released || ''), company: hit.company, sub: hit.sub,
+      nbUrl: `https://www.naughtyblog.st/${slug}/`,
+    });
+  }
+  return { accepted, skipped };
+}
+
+async function loadBrain(env) {
+  const store = storageFor(env);
+  const [rawState, rawCompanies] = await Promise.all([
+    store.get(BRAIN_STATE_KEY).catch(() => null),
+    store.get(BRAIN_COMPANIES_KEY).catch(() => null),
+  ]);
+  let state = null;
+  let companies = null;
+  try { state = rawState ? JSON.parse(rawState) : null; } catch {}
+  try { companies = rawCompanies ? JSON.parse(rawCompanies) : null; } catch {}
+  if (!state) {
+    state = {
+      enabled: true, cap: 0, seeded: false, seen: [],
+      lastDispatchAt: 0, lastCheckAt: 0, lastFound: 0,
+      lastError: '', checkingSince: 0, checkId: '',
+    };
+    await store.put(BRAIN_STATE_KEY, JSON.stringify(state)).catch(() => {});
+  }
+  if (!Array.isArray(companies) || !companies.length) {
+    companies = BRAIN_SEED.map((c) => ({ ...c, enabled: true }));
+    await store.put(BRAIN_COMPANIES_KEY, JSON.stringify(companies)).catch(() => {});
+  }
+  return { state, companies };
+}
+async function saveBrainState(env, state) {
+  state.seen = [...new Set(state.seen || [])].slice(-3000);
+  await storageFor(env).put(BRAIN_STATE_KEY, JSON.stringify(state));
+}
+async function saveBrainCompanies(env, companies) {
+  await storageFor(env).put(BRAIN_COMPANIES_KEY, JSON.stringify(companies));
+}
+
+async function dispatchBrainCheck(env, origin, { manual = false } = {}) {
+  const { state, companies } = await loadBrain(env);
+  const now = Date.now();
+  if (!manual && !state.enabled) return { ok: false, reason: 'off' };
+  if (state.checkingSince && now - state.checkingSince < BRAIN_LOCK_MS) {
+    return { ok: false, reason: 'checking' };
+  }
+  if (!manual && state.lastDispatchAt
+      && now - state.lastDispatchAt < BRAIN_CHECK_MS) {
+    return { ok: false, reason: 'recent' };
+  }
+  const pages = companies.filter((c) => c.enabled !== false)
+    .map((c) => ({ company: c.name, url: c.url }));
+  if (!pages.length) return { ok: false, reason: 'no_companies' };
+  state.checkId = now.toString(36) + Math.random().toString(36).slice(2, 8);
+  state.checkingSince = now;
+  state.lastDispatchAt = now;
+  await saveBrainState(env, state);
+  const res = await dispatchCoverMaker(env, nbRunnerBase(env, origin), {
+    kind: 'nb_brain', check_id: state.checkId, pages,
+    user_id: String(admins(env)[0] || ''), chat_id: String(admins(env)[0] || ''),
+  });
+  if (!res.ok) {
+    state.checkingSince = 0;
+    state.lastError = `رانر مغز شروع نشد: ${res.error}`;
+    await saveBrainState(env, state);
+    return { ok: false, reason: 'dispatch', error: res.error };
+  }
+  return { ok: true, checkId: state.checkId, pages: pages.length };
+}
+
+// Hourly driver, called from the existing per-minute cron: one D1
+// state read per minute, dispatch at most once an hour.
+export async function driveBrain(env, now = Date.now()) {
+  // Idle cost: ONE D1 get per minute (state only; companies load on
+  // dispatch/UI). 1,440 reads/day vs 5M free D1 row-reads.
+  let state = null;
+  try {
+    const raw = await storageFor(env).get(BRAIN_STATE_KEY);
+    state = raw ? JSON.parse(raw) : null;
+  } catch {}
+  if (!state) { await loadBrain(env); return; }
+  if (!state.enabled) return;
+  if (state.checkingSince && now - state.checkingSince >= BRAIN_LOCK_MS) {
+    state.checkingSince = 0;
+    state.lastError = 'چک قبلی مغز بی‌جواب موند (رانر نتیجه نداد)؛ چک بعدی خودکار انجام می‌شه.';
+    await saveBrainState(env, state);
+  }
+  if (now - (state.lastDispatchAt || 0) >= BRAIN_CHECK_MS) {
+    await dispatchBrainCheck(env, env.WORKER_URL || '');
+  }
+}
+
+async function handleBrainDone(env, body) {
+  const { state, companies } = await loadBrain(env);
+  if (body.check_id && state.checkId && body.check_id !== state.checkId) {
+    return Response.json({ ok: true, skipped: true });
+  }
+  const pages = Array.isArray(body.pages) ? body.pages : [];
+  const entries = pages.flatMap((p) => (p.ok && Array.isArray(p.entries))
+    ? p.entries : []);
+  const failedPages = pages.filter((p) => !p.ok);
+  const seen = new Set(state.seen || []);
+  const { accepted, skipped } = filterBrainCandidates(entries, companies, seen);
+  // Dedupe against queue/published by exact film_key.
+  const drafts = await listQueueDrafts(env, { includePublished: true })
+    .catch(() => []);
+  const queuedKeys = new Set(drafts.map((d) => d.filmKey).filter(Boolean));
+  const waitingCount = drafts.filter((d) => d.waitingMagnet
+    && d.status !== 'published').length;
+  // Carter 2026-12-19: every film found in a check goes to the
+  // waiting-magnet queue; a safety cap only defers overflow to the
+  // next check (unseen), never discards. Default cap 0 = unlimited.
+  const room = state.cap > 0
+    ? Math.max(0, state.cap - waitingCount) : Number.POSITIVE_INFINITY;
+  const fresh = [];
+  for (const cand of accepted) {
+    const filmKey = await filmKeyFromNbUrl(cand.nbUrl);
+    if (queuedKeys.has(filmKey)) { seen.add(cand.slug); continue; }
+    const rec = await loadMetaRec(env, filmKey).catch(() => null);
+    if (rec?.status === 'published') { seen.add(cand.slug); continue; }
+    fresh.push({ ...cand, filmKey });
+  }
+  // First successful scan is the baseline: intake only films released
+  // in the last 48h, the existing catalogue is seeded as seen so the
+  // queue never floods on day one. Later checks intake everything new.
+  let freshIntake = fresh;
+  if (!state.seeded) {
+    const cutoff = Date.now() - 48 * 3600 * 1000;
+    freshIntake = fresh.filter((c) => {
+      const t = Date.parse(c.released || '');
+      return Number.isFinite(t) && t >= cutoff;
+    });
+  }
+  const intake = freshIntake.slice(0, room);
+  const overflow = freshIntake.slice(room);
+  for (const e of entries) {
+    if (e?.slug && !overflow.some((o) => o.slug === e.slug)) seen.add(e.slug);
+  }
+  const origin = nbRunnerBase(env, '');
+  const added = [];
+  for (const cand of intake) {
+    const jobId = 'brain' + cand.filmKey.slice(0, 16);
+    const existing = await loadDraft(env, jobId).catch(() => null);
+    if (existing) continue;
+    const draft = {
+      jobId,
+      links: { screenshot: '', teaser: '', video: '', direct: '' },
+      title: cand.headline || cand.title, label: '',
+      filmKey: cand.filmKey, nbUrl: cand.nbUrl, meta: null,
+      metaStatus: 'extracting', metaError: '', attachCandidates: [],
+      waitingMagnet: true, brainCompany: cand.company, brainSub: cand.sub,
+      publishState: '', scheduledAt: null, publishError: '', publishData: null,
+      captchaAttempts: 0, captchaNextAt: null, captchaExhausted: false,
+      metaFailedAt: null, status: 'waiting_magnet', notified: true,
+      claimedBy: null, createdAt: Date.now(),
+    };
+    await saveDraft(env, draft);
+    const out = await extractMeta(env, origin, cand.nbUrl,
+      { purpose: 'brain', draftJobId: jobId }).catch(() => null);
+    if (out?.status === 'ok' && out.rec?.meta) {
+      draft.meta = out.rec.meta;
+      draft.metaStatus = 'ok';
+      if (out.rec.meta.title) draft.title = out.rec.meta.title;
+      await saveDraft(env, draft);
+      await ensureDraftWatermark(env, origin, draft).catch(() => null);
+    } else if (out?.status === 'failed') {
+      draft.metaStatus = 'failed';
+      draft.metaError = (out.diag || []).join(' | ').slice(0, 500);
+      await saveDraft(env, draft);
+    }
+    added.push(cand);
+  }
+  state.seen = [...seen];
+  state.seeded = true;
+  state.checkingSince = 0;
+  state.lastCheckAt = Date.now();
+  state.lastFound = added.length;
+  state.lastError = failedPages.length
+    ? `${failedPages.length} صفحه از ${pages.length} صفحه خونده نشد (کپچا/خطای سایت): `
+      + failedPages.slice(0, 3).map((p) => p.company).join('، ')
+    : '';
+  await saveBrainState(env, state);
+  if (added.length) {
+    const lines = [
+      `🧠 <b>مغز ${added.length} فیلم جدید پیدا کرد — منتظر مگنت 🧲</b>`,
+      ...added.slice(0, 15).map((c) =>
+        `• <b>${escapeHtml(c.company)}</b> — <code>${escapeHtml(c.headline || c.title)}</code>`),
+      '',
+      'از «صف انتشار» بازشون کن و دکمه «🧲 دادن مگنت» رو بزن؛ دانلود و بقیه‌ی مسیر خودش انجام می‌شه 👀',
+    ];
+    for (const admin of admins(env)) {
+      await send(env, admin, lines.join('\n'), { inline_keyboard: [
+        [btn('🗓 صف انتشار', 'queue_list', 'primary')],
+        [btn('🧠 مغز خودکار', 'brain_menu')],
+      ] }).catch(() => {});
+    }
+  }
+  return Response.json({
+    ok: true, added: added.length, overflow: overflow.length,
+    skipped, failed_pages: failedPages.length,
+  });
+}
+
+function brainStatusText(state, companies) {
+  const on = state.enabled !== false;
+  const names = companies.filter((c) => c.enabled !== false)
+    .reduce((n, c) => n + (c.names || []).length, 0);
+  return [
+    '🧠 <b>مغز خودکار جانفدا</b>',
+    '',
+    `وضعیت: <b>${on ? 'روشن ✅' : 'خاموش ⬜'}</b> — هر ۱ ساعت ناتی‌بلاگ رو چک می‌کنه.`,
+    `شرکت‌های فعال: <b>${companies.filter((c) => c.enabled !== false).length}</b> از ${companies.length} · اسم زیرمجموعه: <b>${names}</b> (بدون VR)`,
+    state.cap > 0
+      ? `سقف ایمنی منتظر مگنت: <b>${state.cap}</b> (اضافه‌ها دور ریخته نمی‌شن؛ چک بعدی میان)`
+      : 'سقف منتظر مگنت: <b>نداره</b> — هر چند فیلم پیدا بشه همه میان توی صف منتظر مگنت',
+    state.lastCheckAt
+      ? `آخرین چک: <b>${tehranTime(state.lastCheckAt)}</b> تهران · پیدا شد: <b>${state.lastFound || 0}</b>`
+      : 'هنوز چکی انجام نشده؛ اولین چک مبناست و فقط فیلم‌های ۴۸ ساعت اخیر رو می‌نشونه، کاتالوگ قبلی دیده‌شده حساب می‌شه.',
+    state.checkingSince ? '⏳ الان در حال چک کردنه…' : '',
+    state.lastError ? `⚠️ <code>${escapeHtml(state.lastError)}</code>` : '',
+  ].filter(Boolean).join('\n');
+}
+async function showBrain(env, chatId, note = '') {
+  const { state, companies } = await loadBrain(env);
+  const on = state.enabled !== false;
+  const text = brainStatusText(state, companies) + (note ? `\n\n${note}` : '');
+  return send(env, chatId, text, { inline_keyboard: [
+    [btn(`🧠 مغز خودکار: ${on ? 'روشن ✅' : 'خاموش ⬜'}`, 'brain_toggle',
+      on ? 'success' : undefined)],
+    [btn('🔎 چک کن الان', 'brain_check', 'primary')],
+    [btn(`🧲 سقف ایمنی منتظر مگنت: ${state.cap > 0 ? state.cap : 'بدون سقف'}`, 'brain_cap')],
+    [btn('🏢 شرکت‌ها و زیرمجموعه‌ها', 'brain_companies', 'primary')],
+    [btn('🗓 صف انتشار', 'queue_list'), btn('🏠 پنل', 'panel')],
+  ] });
+}
+async function showBrainCompanies(env, chatId, note = '') {
+  const { companies } = await loadBrain(env);
+  const rows = companies.map((c, i) => [btn(
+    `${c.enabled === false ? '⬜' : '✅'} ${c.name} (${(c.names || []).length})`,
+    `brain_company:${i}`)]);
+  rows.push([btn('➕ اضافه کردن شرکت', 'brain_add_company', 'success')]);
+  rows.push([btn('🧠 برگشت به مغز', 'brain_menu'), btn('🏠 پنل', 'panel')]);
+  return send(env, chatId,
+    '🏢 <b>شرکت‌های مغز</b>\nروی هر شرکت بزن تا روشن/خاموشش کنی یا زیرمجموعه‌هاش رو کم و زیاد کنی 👇'
+    + (note ? `\n\n${note}` : ''), { inline_keyboard: rows });
+}
+async function showBrainCompany(env, chatId, idx, note = '') {
+  const { companies } = await loadBrain(env);
+  const c = companies[idx];
+  if (!c) return showBrainCompanies(env, chatId, '⚠️ این شرکت پیدا نشد.');
+  const rows = [
+    [btn(c.enabled === false ? '✅ روشن کردن شرکت' : '⬜ خاموش کردن شرکت',
+      `brain_company_toggle:${idx}`, c.enabled === false ? 'success' : 'danger')],
+    ...(c.names || []).map((n, j) => [btn(`🗑 ${n}`, `brain_name_del:${idx}:${j}`)]),
+    [btn('➕ اضافه کردن زیرمجموعه', `brain_name_add:${idx}`, 'success')],
+    [btn('🗑 حذف کامل شرکت', `brain_company_del:${idx}`, 'danger')],
+    [btn('🏢 برگشت به شرکت‌ها', 'brain_companies'), btn('🏠 پنل', 'panel')],
+  ];
+  return send(env, chatId,
+    `🏢 <b>${escapeHtml(c.name)}</b> ${c.enabled === false ? '(خاموش)' : '(روشن)'}\n`
+    + `<code>${escapeHtml(c.url)}</code>\n\nزیرمجموعه‌ها (${(c.names || []).length}) — روی هر اسم بزنی حذف می‌شه 👇`
+    + (note ? `\n\n${note}` : ''), { inline_keyboard: rows });
+}
+
+async function handleBrainCallback(env, origin, cq) {
+  const userId = cq.from.id;
+  const chatId = cq.message?.chat?.id;
+  const data = cq.data || '';
+  if (data === 'brain_menu') return showBrain(env, chatId);
+  if (data === 'brain_toggle') {
+    const { state } = await loadBrain(env);
+    state.enabled = state.enabled === false;
+    await saveBrainState(env, state);
+    return showBrain(env, chatId, state.enabled
+      ? '✅ مغز روشن شد؛ چک بعدی حداکثر تا یک ساعت دیگه‌ست، یا «چک کن الان» رو بزن.'
+      : '⬜ مغز خاموش شد؛ فیلم‌های منتظر مگنت سر جاشون می‌مونن.');
+  }
+  if (data === 'brain_check') {
+    const out = await dispatchBrainCheck(env, origin, { manual: true });
+    return showBrain(env, chatId, out.ok
+      ? `🔎 چک شروع شد (${out.pages} صفحه)؛ نتیجه تا چند دقیقه دیگه همین‌جا و توی صف میاد 👀`
+      : out.reason === 'checking'
+        ? '⏳ یه چک همین الان در حال انجامه؛ صبر کن نتیجه‌ش بیاد.'
+        : `❌ چک شروع نشد: <code>${escapeHtml(out.error || out.reason || '')}</code>`);
+  }
+  if (data === 'brain_cap') {
+    const { state } = await loadBrain(env);
+    const i = BRAIN_CAPS.indexOf(state.cap || 0);
+    state.cap = BRAIN_CAPS[(i + 1) % BRAIN_CAPS.length];
+    await saveBrainState(env, state);
+    return showBrain(env, chatId,
+      state.cap > 0
+        ? `✅ سقف ایمنی شد <b>${state.cap}</b>؛ اضافه‌ها دور ریخته نمی‌شن و چک بعدی میان.`
+        : '✅ سقف برداشته شد؛ همه‌ی فیلم‌های پیدا‌شده میان توی صف منتظر مگنت.');
+  }
+  if (data === 'brain_companies') return showBrainCompanies(env, chatId);
+  if (data === 'brain_add_company') {
+    const sess = { step: 'brain_add_company', chatId, data: freshData() };
+    await saveSession(env, userId, sess);
+    return ask(env, sess,
+      '🏢 اسم شرکت و لینک صفحه‌ش توی ناتی‌بلاگ رو توی یه پیام بفرست:\n<code>اسم شرکت | https://www.naughtyblog.st/site/xxx/</code>',
+      cancelKeyboard());
+  }
+  let m = data.match(/^brain_company:(\d+)$/);
+  if (m) return showBrainCompany(env, chatId, Number(m[1]));
+  m = data.match(/^brain_company_toggle:(\d+)$/);
+  if (m) {
+    const { companies } = await loadBrain(env);
+    const c = companies[Number(m[1])];
+    if (c) {
+      c.enabled = c.enabled === false;
+      await saveBrainCompanies(env, companies);
+    }
+    return showBrainCompany(env, chatId, Number(m[1]),
+      c ? (c.enabled ? '✅ شرکت روشن شد.' : '⬜ شرکت خاموش شد؛ مغز دیگه چکش نمی‌کنه.') : '');
+  }
+  m = data.match(/^brain_company_del:(\d+)$/);
+  if (m) {
+    const { companies } = await loadBrain(env);
+    const [gone] = companies.splice(Number(m[1]), 1);
+    await saveBrainCompanies(env, companies);
+    return showBrainCompanies(env, chatId,
+      gone ? `🗑 شرکت <b>${escapeHtml(gone.name)}</b> حذف شد.` : '');
+  }
+  m = data.match(/^brain_name_del:(\d+):(\d+)$/);
+  if (m) {
+    const { companies } = await loadBrain(env);
+    const c = companies[Number(m[1])];
+    const gone = c?.names?.splice(Number(m[2]), 1)?.[0];
+    if (c) await saveBrainCompanies(env, companies);
+    return showBrainCompany(env, chatId, Number(m[1]),
+      gone ? `🗑 زیرمجموعه <b>${escapeHtml(gone)}</b> حذف شد.` : '');
+  }
+  m = data.match(/^brain_name_add:(\d+)$/);
+  if (m) {
+    const sess = {
+      step: 'brain_add_name', chatId, brainCompanyIdx: Number(m[1]),
+      data: freshData(),
+    };
+    await saveSession(env, userId, sess);
+    return ask(env, sess,
+      '📂 اسم زیرمجموعه رو دقیقاً همون‌طور که توی عنوان ناتی‌بلاگ میاد بفرست (با فاصله‌ها):',
+      cancelKeyboard());
+  }
+  m = data.match(/^brain_magnet:([A-Za-z0-9_-]{1,40})$/);
+  if (m) {
+    const draft = await loadDraft(env, m[1]).catch(() => null);
+    if (!draft || draft.status === 'published') {
+      return send(env, chatId, '✅ این فیلم منتشر شده یا پیدا نشد.',
+        await panelKeyboardFor(env));
+    }
+    if (!draft.waitingMagnet) return openQueueItem(env, origin, userId, chatId, draft.jobId, false);
+    const sess = await activateDraft(env, userId, chatId, draft, origin,
+      { fromQueue: true, render: false });
+    if (!sess?.data) return sess;
+    sess.step = 'brain_magnet';
+    sess.brainDraftJobId = draft.jobId;
+    await saveSession(env, userId, sess);
+    return ask(env, sess,
+      `🧲 <b>مگنت این فیلم رو بفرست</b>\n🎬 <code>${escapeHtml(queueItemTitle(draft))}</code>\n\n`
+      + 'مگنت تورنت (<code>magnet:?...</code>) یا لینک مستقیم دانلود رو همین‌جا بفرست؛ '
+      + 'دانلودر خودش شروع می‌کنه و بعد از آماده شدن چهار لینک، پیش‌نمایش کامل همین‌جا میاد 👀',
+      { inline_keyboard: [
+        [btn('↩️ برگشت به پیش‌نمایش', 'edit_back', 'primary')],
+        [btn('🗓 صف انتشار', 'queue_list')],
+      ] });
+  }
+  return null;
+}
+
+// Carter supplied the magnet/direct link inside Janfada Post: hand it
+// to the downloader internal intake (AUTO_KEY, service binding), which
+// starts the existing sequential NB download queue with default
+// options. The 4 links merge back into this waiting draft by film_key.
+async function submitBrainMagnet(env, origin, userId, sess, text) {
+  const draft = await loadDraft(env, sess.brainDraftJobId || sess.draftJobId)
+    .catch(() => null);
+  if (!draft || !draft.waitingMagnet) {
+    return send(env, sess.chatId,
+      '⚠️ این فیلم دیگه منتظر مگنت نیست؛ صف انتشار رو چک کن.',
+      { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] });
+  }
+  const magnet = (text.match(/magnet:\?[^\s]+/i) || [])[0] || '';
+  const direct = !magnet && isHttpsUrl(text.trim()) ? text.trim() : '';
+  if (!magnet && !direct) {
+    return ask(env, sess,
+      '⚠️ مگنت (<code>magnet:?...</code>) یا لینک مستقیم معتبر بفرست، یا برگرد به پیش‌نمایش 👇',
+      { inline_keyboard: [
+        [btn('↩️ برگشت به پیش‌نمایش', 'edit_back', 'primary')],
+        [btn('🗓 صف انتشار', 'queue_list')],
+      ] });
+  }
+  if (!env.AUTO_KEY) {
+    return send(env, sess.chatId, '❌ AUTO_KEY روی ورکر تنظیم نشده است.');
+  }
+  // Carter 2026-12-19: the brain already extracted metadata here, so
+  // the auto filename travels with the magnet and the downloader must
+  // NOT re-run extraction for this job. Carter's preview edits win.
+  const meta = draft.meta || {};
+  const filename = (sess.data?.stars?.length && sess.data?.title)
+    ? filmFilename(sess.data.stars, sess.data.title, meta.underCoverLine || '')
+    : (meta.filename || filmFilename(meta.stars || [], meta.title || draft.title || '', meta.underCoverLine || ''));
+  const payload = {
+    nb_url: draft.nbUrl, film_key: draft.filmKey || '',
+    magnet, direct_url: direct, user_id: String(userId),
+    title: draft.title || '', filename: filename || '',
+    metadata: draft.meta || null,
+  };
+  let res = null;
+  try {
+    const init = {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-auto-key': env.AUTO_KEY },
+      body: JSON.stringify(payload),
+    };
+    const r = env.DOWNLOADER
+      ? await env.DOWNLOADER.fetch('https://internal/internal/intake', init)
+      : await fetch((env.DOWNLOADER_URL
+        || 'https://tg-dl-bot.r-danger7.workers.dev') + '/internal/intake', init);
+    res = await r.json().catch(() => null);
+    if (!r.ok || !res?.ok) {
+      throw new Error(res?.error || `HTTP ${r.status}`);
+    }
+  } catch (e) {
+    return send(env, sess.chatId,
+      `❌ مگنت به دانلودر نرسید؛ فیلم منتظر مگنت سر جاش مونده، دوباره بفرست.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>`,
+      { inline_keyboard: [
+        [btn('🧲 دوباره دادن مگنت', `brain_magnet:${draft.jobId}`, 'primary')],
+        [btn('🗓 صف انتشار', 'queue_list')],
+      ] });
+  }
+  draft.magnetGivenAt = Date.now();
+  await saveDraft(env, draft);
+  sess.step = 'edit_preview';
+  await saveSession(env, userId, sess);
+  return send(env, sess.chatId,
+    '✅ <b>مگنت رسید و دانلود شروع شد</b> 🚀\n'
+    + (res.queue_position > 1
+      ? `⏳ توی صف دانلود نفر <b>${res.queue_position}</b> هست؛ فیلم قبلی که تموم بشه خودش شروع می‌شه.\n` : '')
+    + 'وضعیت دانلود توی ربات دانلودر میاد؛ چهار لینک که آماده شدن پیش‌نمایش کامل همین‌جا خودش میاد 👀',
+    { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] });
 }
 
 async function handleQueueCallback(env, origin, cq) {
@@ -4536,6 +5055,10 @@ async function handleCallback(env, origin, cq, ctx) {
   await tg(env, 'answerCallbackQuery', { callback_query_id: cq.id }).catch(() => {});
 
   if (data === 'help') return send(env, chatId, HELP, await panelKeyboardFor(env));
+  if (data.startsWith('brain_')) {
+    const out = await handleBrainCallback(env, origin, cq);
+    if (out) return out;
+  }
   if ((data.startsWith('queue_') || data.startsWith('cover_')
     || data.startsWith('wm_off_draft:') || data.startsWith('wm_retry_draft:'))
     && !['queue_choice_now', 'queue_choice_schedule', 'queue_pubnow',
@@ -5007,6 +5530,7 @@ async function handleMessage(env, origin, msg, ctx) {
   }
   if (text === '/help') return send(env, chatId, HELP, await panelKeyboardFor(env));
   if (text === '/queue') return showQueue(env, chatId);
+  if (text === '/brain') return showBrain(env, chatId);
   if (text === '/cover') {
     const sess = { step: 'cover_link', chatId, data: freshData() };
     await saveSession(env, userId, sess);
@@ -5052,6 +5576,38 @@ async function handleMessage(env, origin, msg, ctx) {
     '⚠️ لینک معتبر نیست؛ یه لینک کامل با <code>https://</code> بفرست یا «رد کن» رو بزن.', skipKeyboard(skipCb));
 
   switch (sess.step) {
+    case 'brain_magnet':
+      return submitBrainMagnet(env, origin, userId, sess, text);
+    case 'brain_add_name': {
+      if (!text) return ask(env, sess, '📂 اسم زیرمجموعه رو بفرست:', cancelKeyboard());
+      if (brainIsVr(text)) {
+        return ask(env, sess, '⚠️ زیرمجموعه VR طبق قانون خودت وارد مغز نمی‌شه؛ اسم دیگه‌ای بفرست یا لغو کن.', cancelKeyboard());
+      }
+      const { companies } = await loadBrain(env);
+      const c = companies[sess.brainCompanyIdx];
+      if (!c) { await clearSession(env, userId); return showBrainCompanies(env, chatId); }
+      if (!(c.names || []).some((n) => brainNormName(n) === brainNormName(text))) {
+        c.names = [...(c.names || []), text];
+        await saveBrainCompanies(env, companies);
+      }
+      await clearSession(env, userId);
+      return showBrainCompany(env, chatId, sess.brainCompanyIdx,
+        `✅ زیرمجموعه <b>${escapeHtml(text)}</b> اضافه شد.`);
+    }
+    case 'brain_add_company': {
+      const [namePart, urlPart] = text.split('|').map((x) => (x || '').trim());
+      if (!namePart || !isNaughtyBlogUrl(urlPart || '')) {
+        return ask(env, sess,
+          '⚠️ این‌طوری بفرست:\n<code>اسم شرکت | https://www.naughtyblog.st/site/xxx/</code>',
+          cancelKeyboard());
+      }
+      const { companies } = await loadBrain(env);
+      companies.push({ name: namePart, url: urlPart, names: [namePart], enabled: true });
+      await saveBrainCompanies(env, companies);
+      await clearSession(env, userId);
+      return showBrainCompany(env, chatId, companies.length - 1,
+        '✅ شرکت اضافه شد؛ زیرمجموعه‌هاش رو از همین‌جا کم و زیاد کن. اسم خود شرکت به‌عنوان اولین زیرمجموعه نشست.');
+    }
     case 'cover_link': {
       if (!isHttpsUrl(text) || !parseNaughtySlug(text)) {
         return ask(env, sess,
@@ -5464,7 +6020,7 @@ async function handleNbExtractDone(env, body) {
           .catch(() => {});
         updated = true;
       }
-      if (!updated && !failDraft.meta) {
+      if (!updated && !failDraft.meta && !failDraft.waitingMagnet) {
         await presentDraft(env, origin, failDraft).catch(() => {});
       }
     }
@@ -5534,7 +6090,7 @@ async function handleNbExtractDone(env, body) {
         .catch(() => {});
       filled = true;
     }
-    if (!filled) await presentDraft(env, origin, draft).catch(() => {});
+    if (!filled && !draft.waitingMagnet) await presentDraft(env, origin, draft).catch(() => {});
   }
   return Response.json({ ok: true, extracted: true });
 }
@@ -5547,6 +6103,7 @@ export async function handleRunnerDone(request, env) {
   }
   const body = await request.json().catch(() => ({}));
   if (body.kind === 'nb_extract') return handleNbExtractDone(env, body);
+  if (body.kind === 'nb_brain') return handleBrainDone(env, body);
   if (body.kind === 'cover_meta' && body.job_id) {
     const raw = await storageFor(env).get(coverJobKey(body.job_id));
     const job = raw ? JSON.parse(raw) : { id: body.job_id };

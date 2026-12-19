@@ -273,6 +273,10 @@ test('d1 budget: idle cron + one film query counts stay tiny', async () => {
   const d = draftObj('b1', { createdAt: now - 60000 });
   await store.put(draftKey('b1'), JSON.stringify(d), { expirationTtl: 7 * 86400 });
   await store.put('queue:index', indexOf([d]));
+  await store.put('brain:state', JSON.stringify({
+    enabled: true, cap: 0, seeded: true, seen: [],
+    lastDispatchAt: Date.UTC(2026, 11, 19, 10, 0), checkingSince: 0,
+  }));
   const calls = []; const restore = mockFetch(calls);
   try {
     env.POSTBOT_DB._stats.queries = 0; env.POSTBOT_DB._stats.writes = 0;
