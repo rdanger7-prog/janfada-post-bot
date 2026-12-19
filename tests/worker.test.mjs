@@ -1629,3 +1629,70 @@ test('phase2 runner/done: stores preview ids + source_size, returns to edit_prev
   assert.equal(sess.previewSourceSize, '1600x900');
   assert.equal(sess.previewPending, false);
 });
+
+// Live bug 2026-12-19: suggestion thumbnail (Fake Taxi - Luna Doll)
+// was picked as cover for FakeCollege/Katy Rose. Real page shape:
+// suggested posts around the article, main image between the article
+// title and the under-cover/Released lines.
+const FAKECOLLEGE_HTML = `<html><head>
+<meta property="og:title" content="Fake College with Katy Rose &amp; Daruma Rai in STUCK in a Desk Chair | NABLOG">
+<meta property="og:image" content="https://t3.pixhost.cc/thumbs/7960/828147835_poster_01.webp">
+</head><body>
+<aside class="sidebar widget related-posts">
+<a href="https://www.naughtyblog.st/anilos-katy-rose/"><img src="https://t3.pixhost.cc/thumbs/1/anilos.webp" alt="Anilos - Katy Rose"></a>
+<a href="https://www.naughtyblog.st/fake-taxi-ava-white/"><img src="https://t3.pixhost.cc/thumbs/2/ava.webp" alt="Fake Taxi - Ava White"></a>
+<a href="https://www.naughtyblog.st/fake-taxi-luna-doll/"><img src="https://t3.pixhost.cc/thumbs/7960/828147835_poster_01.webp" alt="Fake Taxi - Luna Doll"></a>
+</aside>
+<article>
+<h1>Fake College - Katy Rose &amp; Daruma Rai</h1>
+<img src="https://img2.pixhost.to/images/7960/main-chair.jpg" alt="Katy Rose Daruma Rai">
+<p><strong>Katy Rose &amp; Daruma Rai - STUCK in a Desk Chair</strong></p>
+<p><em>Released: December 18, 2026</em></p>
+<p>When pretty Russian babe Daruma Rai gets stuck...</p>
+<p>Preview:</p>
+<img src="https://img2.pixhost.to/images/7960/preview1.jpg">
+<p>Site: <a href="https://www.naughtyblog.st/site/fake-college/">Fake College</a>, <a href="https://www.naughtyblog.st/site/fakehub/">FakeHub</a></p>
+<p>Cast: Katy Rose, Daruma Rai</p>
+<p>Categories: College</p>
+<div class="related"><a href="https://www.naughtyblog.st/fake-taxi-luna-doll/"><img src="https://t3.pixhost.cc/thumbs/7960/828147835_poster_01.webp"></a></div>
+</article></body></html>`;
+
+test('cover bug: main article image wins over suggestion thumbnails', () => {
+  const m = parseNaughtyBlogPage(FAKECOLLEGE_HTML,
+    'https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/');
+  assert.equal(m.coverUrl, 'https://img2.pixhost.to/images/7960/main-chair.jpg');
+  assert.match(m.coverDiag, /عکس اصلی مقاله/);
+  assert.equal(m.studio, 'FakeHub');
+  assert.equal(m.series, 'FakeCollege');
+  assert.equal(m.date, '2026-12-18');
+});
+
+test('cover bug: suggestions only -> no cover, Persian diag, never wrong film', () => {
+  const html = FAKECOLLEGE_HTML.replace(
+    '<img src="https://img2.pixhost.to/images/7960/main-chair.jpg" alt="Katy Rose Daruma Rai">', '')
+    .replace(/<meta property="og:image"[^>]*>/, '');
+  const m = parseNaughtyBlogPage(html,
+    'https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/');
+  assert.equal(m.coverUrl, '');
+  assert.match(m.coverDiag, /با اطمینان پیدا نشد/);
+  assert.ok(m.missing.includes('coverUrl'));
+});
+
+test('cover bug: markdown linked suggestions excluded, main image kept', () => {
+  const md = [
+    'Title: Fake College with Katy Rose & Daruma Rai in STUCK in a Desk Chair | NABLOG',
+    'URL Source: https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/',
+    'Markdown Content:',
+    '[![Fake Taxi - Luna Doll](https://t3.pixhost.cc/thumbs/7960/828147835_poster_01.webp)](https://www.naughtyblog.st/fake-taxi-luna-doll/)',
+    '# Fake College - Katy Rose & Daruma Rai',
+    '![Katy Rose Daruma Rai](https://img2.pixhost.to/images/7960/main-chair.jpg)',
+    'Katy Rose & Daruma Rai - STUCK in a Desk Chair',
+    'Released: December 18, 2026',
+    'Site: Fake College, FakeHub',
+    'Cast: Katy Rose, Daruma Rai',
+    '[![Fake Taxi - Ava White](https://t3.pixhost.cc/thumbs/2/ava.webp)](https://www.naughtyblog.st/fake-taxi-ava-white/)',
+  ].join('\n');
+  const m = parseNaughtyBlogPage(md,
+    'https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/');
+  assert.equal(m.coverUrl, 'https://img2.pixhost.to/images/7960/main-chair.jpg');
+});

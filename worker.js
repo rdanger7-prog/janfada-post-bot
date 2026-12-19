@@ -264,8 +264,9 @@ const cancelKeyboard = () => ({ inline_keyboard: [cancelRow()] });
 // stays in the runner (process_cover.py, Full HD + watermark).
 // Carter rules 1-9: Site 1 name = main studio, 2 names = first sub-series
 // + second main, site names written joined everywhere; stars keep spaces
-// and under-cover-line order; date from Released; cover = first content
-// image; title after stars + ' - ' under the cover; Categories ignored;
+// and under-cover-line order; date from Released; cover = main article
+// image between title and under-cover/Released (never suggestions);
+// title after stars + ' - ' under the cover; Categories ignored;
 // filename '@Janfadaxxx ' + under-cover line verbatim + '.mp4'.
 
 // Evil Angel -> EvilAngel, Cum 4K -> Cum4k, PornPros -> PornPros.
@@ -373,16 +374,61 @@ function resolveImg(src, baseUrl) {
   } catch { return ''; }
 }
 
-function pickCover(candidates, fallback) {
-  const clean = candidates.filter(Boolean);
-  return clean.find((u) => /wp-content\/uploads/i.test(u)) || clean[0] || fallback || '';
+// Cover selection (live bug 2026-12-19, FakeCollege/Katy Rose): the old
+// "first image in <article>" rule grabbed a suggestion thumbnail
+// (Fake Taxi - Luna Doll) because related/suggested posts sit in the
+// page before/around the article body. The main cover is anchored:
+// the image inside the article body between the article title (h1)
+// and the under-cover line / Released line. Images linked to OTHER
+// NaughtyBlog posts (suggestions), related/sidebar sections and junk
+// are excluded. No confident main image -> no cover + Persian diag;
+// a wrong film's cover is worse than an empty, replaceable one.
+const RELATED_RE = /(related|suggest|recommend|sidebar|widget|popular|recent-post|also[-_ ]?like|you[-_ ]?may|more[-_ ]?from|advert|ad[-_ ]?slot)/i;
+const COVER_DIAG_MAIN = 'کاور: عکس اصلی مقاله (بین عنوان و خط زیرعکس/Released) انتخاب شد';
+const COVER_DIAG_OG = 'کاور: عکس اصلی در بدنه پیدا نشد؛ og:image صفحه استفاده شد';
+const COVER_DIAG_NONE = 'کاور: عکس اصلی مقاله با اطمینان پیدا نشد؛ کاور خالی ماند تا عکس فیلم دیگری گذاشته نشود';
+
+function isOtherPostLink(href, baseUrl, currentSlug) {
+  if (!href) return false;
+  const slug = slugFromNbUrl(resolveImg(href, baseUrl) || href);
+  return !!slug && slug !== currentSlug;
 }
 
-function coverFromHtml(html, baseUrl) {
-  const article = String(html).match(/<article[\s\S]*?<\/article>/i)?.[0] || String(html);
+function coverFromHtml(html, baseUrl, ctx = {}) {
+  const raw = String(html)
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ');
+  // Article region: first <article> that carries the film markers.
+  let region = raw;
+  for (const m of raw.matchAll(/<article\b[\s\S]*?<\/article>/gi)) {
+    if (/Released\s*:|Site\s*:/i.test(m[0])) { region = m[0]; break; }
+    if (region === raw) region = m[0];
+  }
+  // Anchors inside the region.
+  const releasedAt = region.search(/Released\s*:/i);
+  let underAt = -1;
+  if (ctx.underCoverLine) {
+    const esc = ctx.underCoverLine.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      .replace(/&/g, '(?:&|&amp;)').replace(/\s+/g, '\\s+');
+    underAt = region.search(new RegExp(esc, 'i'));
+  }
+  const anchorEnd = [underAt, releasedAt].filter((x) => x >= 0)
+    .sort((a, b) => a - b)[0] ?? -1;
+  const h1 = region.match(/<h1\b[^>]*>[\s\S]*?<\/h1>/i);
+  const anchorStart = h1 && (anchorEnd < 0 || h1.index < anchorEnd)
+    ? h1.index + h1[0].length : 0;
+
   const candidates = [];
-  for (const m of article.matchAll(/<img\b[^>]*>/gi)) {
+  let openLink = null; // href of enclosing <a>, if any
+  const tokenRe = /<a\b[^>]*>|<\/a\s*>|<img\b[^>]*>/gi;
+  for (const m of region.matchAll(tokenRe)) {
     const tag = m[0];
+    if (/^<a\b/i.test(tag)) {
+      openLink = tag.match(/href=["']([^"']+)["']/i)?.[1] || '';
+      if (RELATED_RE.test(tag)) openLink = '__related__';
+      continue;
+    }
+    if (/^<\/a/i.test(tag)) { openLink = null; continue; }
     const attr = (name) => tag.match(new RegExp(`${name}=["']([^"']+)["']`, 'i'))?.[1] || '';
     let src = attr('data-src') || attr('data-lazy-src') || attr('data-original') || attr('src');
     const srcset = attr('srcset') || attr('data-srcset');
@@ -397,22 +443,52 @@ function coverFromHtml(html, baseUrl) {
     }
     if (!src || src.startsWith('data:')) continue;
     if (JUNK_IMG.test(`${src} ${attr('alt')} ${attr('class')}`)) continue;
+    if (RELATED_RE.test(`${attr('class')} ${attr('id')}`)) continue;
+    if (openLink === '__related__') continue;
+    if (isOtherPostLink(openLink, baseUrl, ctx.slug)) continue;
     const resolved = resolveImg(src, baseUrl);
-    if (resolved) candidates.push(resolved);
+    if (resolved) candidates.push({ url: resolved, pos: m.index });
   }
-  const og = resolveImg(metaTag(html, 'property', 'og:image'), baseUrl)
-    || resolveImg(metaTag(html, 'name', 'twitter:image'), baseUrl);
-  return pickCover(candidates, og);
+  const anchored = candidates.filter((c) =>
+    c.pos >= anchorStart && (anchorEnd < 0 || c.pos < anchorEnd));
+  if (anchored.length) return { coverUrl: anchored[0].url, coverDiag: COVER_DIAG_MAIN };
+  const og = resolveImg(metaTag(raw, 'property', 'og:image'), baseUrl)
+    || resolveImg(metaTag(raw, 'name', 'twitter:image'), baseUrl);
+  if (og && !JUNK_IMG.test(og)) return { coverUrl: og, coverDiag: COVER_DIAG_OG };
+  return { coverUrl: '', coverDiag: COVER_DIAG_NONE };
 }
 
-function coverFromMarkdown(md, baseUrl) {
-  const candidates = [];
-  for (const m of String(md).matchAll(/!\[[^\]]*\]\(([^)\s]+)[^)]*\)/g)) {
-    if (JUNK_IMG.test(m[1])) continue;
-    const resolved = resolveImg(m[1], baseUrl);
-    if (resolved) candidates.push(resolved);
+function coverFromMarkdown(md, baseUrl, ctx = {}) {
+  const raw = String(md);
+  const releasedAt = raw.search(/Released\s*:/i);
+  // Line-anchored: the under-cover text also occurs inside the jina
+  // 'Title:' header, which must not become the anchor.
+  let underAt = -1;
+  if (ctx.underCoverLine) {
+    const esc = ctx.underCoverLine.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const m = raw.match(new RegExp(`^${esc}$`, 'm'));
+    if (m) underAt = m.index;
   }
-  return pickCover(candidates, '');
+  const anchorEnd = [underAt, releasedAt].filter((x) => x >= 0)
+    .sort((a, b) => a - b)[0] ?? -1;
+  const heading = raw.match(/^#{1,2}\s+.+$/m);
+  const anchorStart = heading && (anchorEnd < 0 || heading.index < anchorEnd)
+    ? heading.index + heading[0].length : 0;
+  const candidates = [];
+  // Linked image [![alt](img)](href) first, then plain ![alt](img).
+  const imgRe = /\[!\[([^\]]*)\]\(([^)\s]+)[^)]*\)\]\(([^)\s]+)[^)]*\)|!\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g;
+  for (const m of raw.matchAll(imgRe)) {
+    const src = m[2] || m[5] || '';
+    const href = m[3] || '';
+    if (!src || JUNK_IMG.test(src)) continue;
+    if (isOtherPostLink(href, baseUrl, ctx.slug)) continue;
+    const resolved = resolveImg(src, baseUrl);
+    if (resolved) candidates.push({ url: resolved, pos: m.index });
+  }
+  const anchored = candidates.filter((c) =>
+    c.pos >= anchorStart && (anchorEnd < 0 || c.pos < anchorEnd));
+  if (anchored.length) return { coverUrl: anchored[0].url, coverDiag: COVER_DIAG_MAIN };
+  return { coverUrl: '', coverDiag: COVER_DIAG_NONE };
 }
 
 const MONTHS = {
@@ -560,10 +636,12 @@ export function parseNaughtyBlogPage(input, url = '') {
   const title = under?.title || fallback.title || '';
   if (!studio && fallback.studio) studio = joinSiteName(fallback.studio);
   const stars = under?.stars?.length ? under.stars : castStars;
-  const coverUrl = isHtml ? coverFromHtml(raw, url) : coverFromMarkdown(raw, url);
   const underCoverLine = under?.line || '';
+  const coverCtx = { underCoverLine, slug: slugFromNbUrl(url) };
+  const { coverUrl, coverDiag } = isHtml
+    ? coverFromHtml(raw, url, coverCtx) : coverFromMarkdown(raw, url, coverCtx);
   const meta = {
-    studio, series, title, stars, date, coverUrl, underCoverLine,
+    studio, series, title, stars, date, coverUrl, coverDiag, underCoverLine,
     filename: filmFilename(stars, title, underCoverLine),
     missing: [],
   };
@@ -622,6 +700,8 @@ async function ensureNbExtractJob(env, origin, { filmKey, nbUrl, userId, chatId,
     createdAt: Date.now(), updatedAt: Date.now(),
   };
   await saveNbJob(env, job);
+  job.dispatchedAt = Date.now();
+  await saveNbJob(env, job);
   const res = await dispatchCoverMaker(env, nbRunnerBase(env, origin), {
     kind: 'nb_extract', job_id: job.jobId, film_key: filmKey,
     nb_url: nbUrl, user_id: job.userId, chat_id: job.chatId,
@@ -646,7 +726,9 @@ const runnerDiagOnly = (diag) => (Array.isArray(diag) ? diag : [])
 async function extractMeta(env, origin, nbUrl, opts = {}) {
   const filmKey = await filmKeyFromNbUrl(nbUrl);
   const rec = await loadMetaRec(env, filmKey);
-  if (rec?.meta && (rec.edited || metaScore(rec.meta) >= 4)) {
+  // Explicit retry re-reads the page (e.g. wrong cover rescue); the
+  // cache only serves non-retry calls. Carter's edits still win.
+  if (rec?.meta && (rec.edited || (!opts.retry && metaScore(rec.meta) >= 4))) {
     return { status: 'ok', filmKey, rec, deduped: true, diag: ['اطلاعات از حافظه‌ی استخراج قبلی'] };
   }
   const job = await loadNbJob(env, filmKey);
@@ -1834,6 +1916,7 @@ async function activateDraft(env, userId, chatId, draft, origin) {
         missing: meta.missing || (draft.meta ? []
           : ['studio', 'title', 'stars', 'date', 'coverUrl']),
         extractFailed: failed,
+        coverUrl: meta.coverUrl || '',
         extractPending: !draft.meta && !failed,
         extractDiag: draft.metaError || '',
       },
@@ -1900,10 +1983,15 @@ async function saveMetaRec(env, rec) {
 }
 
 const META_SCALARS = ['studio', 'series', 'title', 'date', 'coverUrl', 'coverFileId',
-  'underCoverLine', 'filename', 'note', 'wmPos'];
+  'coverDiag', 'underCoverLine', 'filename', 'note', 'wmPos'];
 function mergeMetaFields(base = {}, incoming = {}) {
   const merged = { ...base };
   for (const k of META_SCALARS) if (incoming[k]) merged[k] = incoming[k];
+  // Re-extract that confidently found NO main cover clears a previously
+  // auto-picked (possibly wrong/suggestion) cover instead of keeping it.
+  if (incoming.coverDiag && !incoming.coverUrl && !merged.coverFileId) {
+    merged.coverUrl = '';
+  }
   if (incoming.stars?.length) merged.stars = incoming.stars;
   if (incoming.newRelease !== undefined) merged.newRelease = incoming.newRelease;
   if (incoming.spoiler !== undefined) merged.spoiler = incoming.spoiler;
@@ -2042,7 +2130,7 @@ async function renderEditPreview(env, origin, userId, sess, opts = {}) {
   sess.step = 'edit_preview';
   sess.editFlow = true;
   sess.caption = buildCaption(d);
-  const kb = editPreviewKeyboard(d, linksComplete(d), { retry: !!sess.auto?.extractFailed });
+  const kb = editPreviewKeyboard(d, linksComplete(d), { retry: !!(sess.auto?.extractFailed || sess.auto?.nbUrl) });
   const hasCover = !!(d.coverFileId || d.coverUrl);
   if (hasCover && captionVisibleLength(sess.caption) <= CAPTION_LIMIT) {
     if (sess.previewFileId && sess.previewMsgId && !opts.forceNew) {
@@ -2088,7 +2176,7 @@ async function updateEditPreviewCaption(env, origin, userId, sess) {
   const d = sess.data;
   sess.step = 'edit_preview';
   sess.caption = buildCaption(d);
-  const kb = editPreviewKeyboard(d, linksComplete(d), { retry: !!sess.auto?.extractFailed });
+  const kb = editPreviewKeyboard(d, linksComplete(d), { retry: !!(sess.auto?.extractFailed || sess.auto?.nbUrl) });
   if (sess.previewMsgId && !sess.previewPending) {
     try {
       if (sess.previewIsPhoto) {
@@ -2235,8 +2323,19 @@ function fillSessionFromMeta(sess, meta) {
   if (!d.title && meta.title) d.title = meta.title;
   if ((!d.stars || !d.stars.length) && meta.stars?.length) d.stars = meta.stars;
   if (!d.date && meta.date) d.date = meta.date;
-  if (!d.coverFileId && !d.coverUrl && meta.coverUrl) d.coverUrl = meta.coverUrl;
+  // Auto-sourced cover (no manual photo) is replaced by a re-extract:
+  // this rescues a wrong suggestion cover already sitting in the
+  // preview. A manually replaced cover (coverFileId) always wins.
+  if (!d.coverFileId && meta.coverUrl && d.coverUrl !== meta.coverUrl) {
+    d.coverUrl = meta.coverUrl;
+    sess.previewFileId = '';
+  } else if (!d.coverFileId && !meta.coverUrl && meta.coverDiag && d.coverUrl) {
+    d.coverUrl = '';
+    sess.previewFileId = '';
+  }
   if (!d.coverFileId && meta.coverFileId) d.coverFileId = meta.coverFileId;
+  sess.auto = sess.auto || {};
+  if (meta.coverUrl) sess.auto.coverUrl = meta.coverUrl;
   sess.auto = sess.auto || {};
   if (meta.filename) sess.auto.filename = meta.filename;
   sess.auto.missing = meta.missing || [];
@@ -2842,7 +2941,7 @@ async function handleCallback(env, origin, cq, ctx) {
       d.spoiler = !d.spoiler;
       sess.caption = buildCaption(d);
       await syncMetaFromSession(env, userId, sess);
-      const kb = editPreviewKeyboard(d, linksComplete(d), { retry: !!sess.auto?.extractFailed });
+      const kb = editPreviewKeyboard(d, linksComplete(d), { retry: !!(sess.auto?.extractFailed || sess.auto?.nbUrl) });
       if (sess.previewIsPhoto && sess.previewFileId && sess.previewMsgId) {
         try {
           await tg(env, 'editMessageMedia', {
@@ -3424,6 +3523,7 @@ async function handleNbExtractDone(env, body) {
   const { rec } = await upsertMeta(env, {
     filmKey: job.filmKey, slug: slugFromNbUrl(job.nbUrl), nbUrl: job.nbUrl, meta,
   });
+  if (meta.coverDiag) diag.push(meta.coverDiag);
   job.status = 'done'; job.diag = diag;
   await saveNbJob(env, job);
   if (waiting) {
@@ -3450,6 +3550,11 @@ async function handleNbExtractDone(env, body) {
     ? await loadDraft(env, job.draftJobId).catch(() => null) : null;
   if (draft && draft.status !== 'published') {
     if (!draft.meta) draft.meta = rec.meta;
+    else if (!draft.meta.coverFileId) {
+      // Rescue: re-extracted cover replaces the auto-picked one.
+      draft.meta.coverUrl = rec.meta.coverUrl || '';
+      if (rec.meta.coverDiag) draft.meta.coverDiag = rec.meta.coverDiag;
+    }
     draft.metaStatus = 'ok';
     draft.metaError = '';
     if (!draft.title && rec.meta?.title) draft.title = rec.meta.title;
@@ -3609,11 +3714,38 @@ async function handleSetup(request, env, origin) {
   return new Response('✅ webhook + commands set', { status: 200 });
 }
 
+// Per-minute rescue: an nb_extract job left 'pending' without a
+// dispatch (lost dispatch / externally queued re-extract, e.g. wrong
+// cover rescue) is dispatched by cron so the preview heals itself.
+async function driveNbJobs(env) {
+  if (!env.POSTBOT_KV.list) return;
+  const { keys } = await env.POSTBOT_KV.list({ prefix: 'nbjob:' });
+  for (const k of keys.slice(0, 20)) {
+    const job = await loadNbJob(env, k.name.slice('nbjob:'.length)).catch(() => null);
+    if (!job || job.status !== 'pending' || job.dispatchedAt) continue;
+    job.dispatchedAt = Date.now();
+    job.createdAt = Date.now();
+    await saveNbJob(env, job);
+    const res = await dispatchCoverMaker(env, nbRunnerBase(env, ''), {
+      kind: 'nb_extract', job_id: job.jobId, film_key: job.filmKey,
+      nb_url: job.nbUrl, user_id: job.userId || '', chat_id: job.chatId || '',
+    });
+    if (!res.ok) {
+      job.status = 'failed';
+      job.diag = [...(job.diag || []), `رانر شروع نشد: ${res.error}`];
+      await saveNbJob(env, job);
+    }
+  }
+}
+
 export default {
   // Daily automatic channel backup: 00:00 UTC = 03:30 Asia/Tehran.
   async scheduled(event, env, ctx) {
     if (event.cron !== DAILY_CRON) {
-      ctx.waitUntil(driveJobs(env).catch((e) => console.error(`driveJobs: ${e.message}`)));
+      ctx.waitUntil(Promise.all([
+        driveJobs(env).catch((e) => console.error(`driveJobs: ${e.message}`)),
+        driveNbJobs(env).catch((e) => console.error(`driveNbJobs: ${e.message}`)),
+      ]));
       return;
     }
     ctx.waitUntil(runDailyBackup(env, ctx).catch(async (e) => {
