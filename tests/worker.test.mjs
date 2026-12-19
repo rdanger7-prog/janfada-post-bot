@@ -307,8 +307,10 @@ test('flow: skip cover -> text-only post, skips everywhere, new-release off, pub
     assert.ok(!sess.caption.includes('🔥'));
     assert.match(sess.caption, /🎬 Title \| عنوان:\n<code>Old Title<\/code>/);
     assert.match(sess.caption, /📅 Date \| تاریخ:\n<code>2026\/12\/18<\/code>/);
-    // preview was sent as a message with publish buttons
-    const preview = calls.filter((c) => c.url.endsWith('/sendMessage')).at(-1);
+    // preview edits the tapped message in place, with publish buttons
+    const preview = calls.filter((c) => /\/(sendMessage|editMessageText)$/.test(c.url)
+      && String(c.body.chat_id) !== '-1005947719477').at(-1);
+    assert.ok(preview.url.endsWith('/editMessageText'), 'preview in place, no new message');
     assert.match(preview.body.text, /پیش‌نمایش پست/);
     assert.ok(preview.body.reply_markup.inline_keyboard.flat().some((b) => b.callback_data === 'publish'));
 
@@ -1438,9 +1440,10 @@ test('phase2 merge exact: extract then draft with film_key -> edit preview -> ث
     });
     const j = await r.json();
     assert.equal(j.merged, true);
-    const sent = calls.filter((c) => c.url.endsWith('/sendMessage'))
-      .map((c) => c.body.text || '').join('\n');
-    assert.ok(sent.includes('پیش‌نمایش کامل'), 'complete preview announced');
+    const sent = calls
+      .filter((c) => /\/(sendMessage|editMessageText|editMessageCaption|sendPhoto|editMessageMedia)$/.test(c.url))
+      .map((c) => c.body.text || c.body.caption || c.body.media?.caption || '').join('\n');
+    assert.ok(sent.includes('هر چهار لینک ساخته شد'), 'complete preview announced');
     // No resume tap: preview already open with links + coverUrl.
     const sess = JSON.parse(env._store.get(`sess:${U}`));
     assert.equal(sess.step, 'edit_preview');
@@ -1776,8 +1779,10 @@ const channelSends = (calls) => calls.filter((c) =>
   && String(c.body.chat_id) === '-1005947719477');
 const lastKb = (calls) => calls.filter((c) => c.body.reply_markup)
   .at(-1).body.reply_markup.inline_keyboard.flat();
-const sentTexts = (calls) => calls.filter((c) => c.url.endsWith('/sendMessage'))
-  .map((c) => c.body.text || '').join('\n');
+// In-place UI: callback screens arrive as edits, not new messages.
+const sentTexts = (calls) => calls
+  .filter((c) => /\/(sendMessage|editMessageText|editMessageCaption|sendPhoto|editMessageMedia)$/.test(c.url))
+  .map((c) => c.body.text || c.body.caption || c.body.media?.caption || '').join('\n');
 
 test('phase3 queue: empty queue + panel counter (0)', async () => {
   const env = mockEnv(); const calls = []; const restore = mockFetch(calls);

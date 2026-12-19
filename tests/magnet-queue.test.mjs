@@ -55,8 +55,10 @@ const msg = (extra) => ({ message: { from: { id: U }, chat: { id: CHAT }, ...ext
 const cb = (data) => ({
   callback_query: { id: '1', from: { id: U }, data, message: { chat: { id: CHAT }, message_id: 9 } },
 });
-const texts = (calls) => calls.filter((c) => c.url.endsWith('/sendMessage'))
-  .map((c) => c.body.text || '');
+// In-place UI: callback screens arrive as edits, not new messages.
+const texts = (calls) => calls
+  .filter((c) => /\/(sendMessage|editMessageText|editMessageCaption|sendPhoto|editMessageMedia)$/.test(c.url))
+  .map((c) => c.body.text || c.body.caption || c.body.media?.caption || '');
 const lastKb = (calls) => calls.filter((c) => c.body.reply_markup)
   .at(-1).body.reply_markup.inline_keyboard.flat();
 

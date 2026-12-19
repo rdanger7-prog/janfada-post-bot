@@ -392,7 +392,8 @@ const cancelRow = () => [btn('❌ لغو', 'cancel', 'danger')];
 export function panelKeyboard(queueCount = 0, brainOn = true, magnetCount = 0) {
   return {
     inline_keyboard: [
-      [btn('➕ ساخت پست جدید', 'new', 'primary')],
+      [btn('➕ ساخت پست جدید', 'new', 'primary'),
+       btn('➕ ساخت پست از ناتی‌بلاگ', 'nb_add', 'primary')],
       [btn(`🧲 صف انتظار مگنت (${magnetCount})`, 'magnet_list', 'primary')],
       [btn(`🗓 صف انتشار (${queueCount})`, 'queue_list', 'primary')],
       [btn(`🧠 مغز خودکار: ${brainOn ? 'روشن ✅' : 'خاموش ⬜'}`, 'brain_menu', brainOn ? 'success' : undefined)],
@@ -1083,6 +1084,54 @@ async function tg(env, method, payload) {
 const send = (env, chatId, text, keyboard) =>
   tg(env, 'sendMessage', { chat_id: chatId, text, parse_mode: 'HTML', ...(keyboard ? { reply_markup: keyboard } : {}) });
 
+// ---- in-place UI (Carter 2026-12-20: «حالت انیمیشنی») ----
+// Every callback-driven screen edits the tapped message instead of
+// sending a new one, so ticks/toggles/navigation animate in place.
+// ui = { chatId, messageId, isPhoto } from the callback message.
+// Telegram cannot turn a photo message into a text message: a short
+// screen becomes the photo caption; a long one deletes the photo
+// message and sends text (net one message, never spam). Identical
+// edits («message is not modified») are swallowed. Any other edit
+// failure falls back to exactly one fresh message.
+export const uiOf = (cq) => (cq?.message?.message_id ? {
+  chatId: cq.message.chat?.id,
+  messageId: cq.message.message_id,
+  isPhoto: !!cq.message.photo,
+} : null);
+const notModified = (e) => /not modified/i.test(e?.message || '');
+async function showText(env, chatId, text, keyboard, ui = null) {
+  if (ui?.messageId && String(ui.chatId ?? chatId) === String(chatId)) {
+    try {
+      if (ui.isPhoto) {
+        if (captionVisibleLength(text) <= CAPTION_LIMIT) {
+          await tg(env, 'editMessageCaption', {
+            chat_id: chatId, message_id: ui.messageId, caption: text,
+            parse_mode: 'HTML',
+            ...(keyboard ? { reply_markup: keyboard } : {}),
+          });
+          return { message_id: ui.messageId, edited: true };
+        }
+        await tg(env, 'deleteMessage',
+          { chat_id: chatId, message_id: ui.messageId }).catch(() => {});
+      } else {
+        await tg(env, 'editMessageText', {
+          chat_id: chatId, message_id: ui.messageId, text,
+          parse_mode: 'HTML',
+          ...(keyboard ? { reply_markup: keyboard } : {}),
+        });
+        return { message_id: ui.messageId, edited: true };
+      }
+    } catch (e) {
+      if (notModified(e)) return { message_id: ui.messageId, edited: true };
+      if (ui.isPhoto) {
+        await tg(env, 'deleteMessage',
+          { chat_id: chatId, message_id: ui.messageId }).catch(() => {});
+      }
+    }
+  }
+  return send(env, chatId, text, keyboard);
+}
+
 // Multipart upload (sendDocument with a generated file, e.g. backup JSON).
 async function tgUpload(env, method, form) {
   if (!env.BOT_TOKEN) throw new Error('BOT_TOKEN تنظیم نشده است');
@@ -1275,14 +1324,14 @@ async function sendWatermarkWait(env, chatId, draftJobId = '', opts = {}) {
   const head = opts.error
     ? '❌ <b>واترمارک کاور ارور داد</b>'
     : '⏳ <b>واترمارک کاور در حال پردازشه</b>';
-  return send(env, chatId,
+  return showText(env, chatId,
     `${head}\n` +
     (opts.error ? `🔍 خطا: <code>${escapeHtml(String(opts.error).slice(0, 300))}</code>\n` : '') +
     (opts.pending
       ? `✅ انتخابت ثبت شد: ${actionText}؛ به محض آماده شدن واترمارک خودش انجام می‌شه.\n`
       : '') +
     'اگه نمی‌خوای صبر کنی، واترمارک رو خاموش کن تا با کاور اصلی آنی ادامه بدیم 👇',
-    watermarkWaitKeyboard(draftJobId));
+    watermarkWaitKeyboard(draftJobId), opts.ui || null);
 }
 
 async function dispatchWatermark(env, origin, { draftJobId, userId, chatId, data, jobId }) {
@@ -1405,12 +1454,12 @@ async function ensureSessionWatermark(env, origin, userId, sess, opts = {}) {
 }
 
 const coverJobKey = (id) => `coverjob:${id}`;
-async function startCoverMaker(env, origin, userId, chatId, url) {
+async function startCoverMaker(env, origin, userId, chatId, url, ui = null) {
   const parsed = parseNaughtySlug(url);
   if (!parsed) {
-    return send(env, chatId,
+    return showText(env, chatId,
       '⚠️ این لینک ناتی‌بلاگ نیست. لینک پست فیلم رو از naughtyblog.st یا naughtyblog.me بفرست.\nمثلاً:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>',
-      cancelKeyboard());
+      cancelKeyboard(), ui);
   }
   const jobId = Date.now().toString(36);
   const job = { id: jobId, url, ...parsed, userId: String(userId), chatId: String(chatId), createdAt: Date.now() };
@@ -1422,12 +1471,12 @@ async function startCoverMaker(env, origin, userId, chatId, url) {
     url, slug: parsed.slug, studio_slug: parsed.studioSlug, studio: parsed.studio, rest: parsed.rest,
   });
   if (!res.ok) {
-    return send(env, chatId,
-      `❌ پیدا کردن آلبوم شروع نشد.\n🔍 خطا: <code>${escapeHtml(res.error)}</code>`, await panelKeyboardFor(env));
+    return showText(env, chatId,
+      `❌ پیدا کردن آلبوم شروع نشد.\n🔍 خطا: <code>${escapeHtml(res.error)}</code>`, await panelKeyboardFor(env), ui);
   }
-  return send(env, chatId,
+  return showText(env, chatId,
     `🔎 <b>پیدا کردن آلبوم عکس</b> شروع شد\n🏢 استودیو (از لینک): <code>${escapeHtml(parsed.studio || 'نامشخص')}</code>\n🎬 <code>${escapeHtml(parsed.restText)}</code>\n\nدارم توی ۴ سایت گالری دنبال آلبوم فیلم می‌گردم:\n${COVER_SITES.map((x) => '• ' + x).join('\n')}\n\nچند لحظه صبر کن؛ لینک آلبوم هر سایت رو می‌فرستم 👀`,
-    cancelKeyboard());
+    cancelKeyboard(), ui);
 }
 
 // Watch list: albums not published yet; per-minute cron re-dispatches due
@@ -1457,7 +1506,7 @@ export async function driveCoverWatches(env, origin) {
   if (changed) await saveWatches(env, list);
 }
 
-async function startProcessing(env, origin, userId, sess) {
+async function startProcessing(env, origin, userId, sess, ui = null) {
   sess.caption = buildCaption(sess.data);
   const hasCover = !!(sess.data.coverFileId || sess.data.coverUrl);
   const limit = hasCover ? CAPTION_LIMIT : TEXT_LIMIT;
@@ -1465,9 +1514,9 @@ async function startProcessing(env, origin, userId, sess) {
   if (len > limit) {
     sess.step = 'note';
     await saveSession(env, userId, sess);
-    await send(env, sess.chatId,
+    await showText(env, sess.chatId,
       `⚠️ کپشن ${len} کاراکتر شده و سقف ${hasCover ? 'کپشن عکس' : 'پیام'} تلگرام ${limit} کاراکتره.\nپی‌نوشت کوتاه‌تری بفرست یا بدون پی‌نوشت ادامه بده.`,
-      { inline_keyboard: [[btn('⏭ بدون پی‌نوشت', 'skip_note', 'primary')], cancelRow()] });
+      { inline_keyboard: [[btn('⏭ بدون پی‌نوشت', 'skip_note', 'primary')], cancelRow()] }, ui);
     return;
   }
   sess.step = 'preview';
@@ -1475,22 +1524,47 @@ async function startProcessing(env, origin, userId, sess) {
   if (!hasCover) {
     sess.previewFileId = '';
     sess.previewIsPhoto = false;
+    const msg = await showText(env, sess.chatId,
+      `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}`,
+      previewKeyboard({ backToQueue: !!sess.fromQueue, data: sess.data }), ui);
+    sess.previewMsgId = msg?.message_id || null;
     await saveSession(env, userId, sess);
-    await send(env, sess.chatId, `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}`,
-      previewKeyboard({ backToQueue: !!sess.fromQueue, data: sess.data }));
-    return;
+    return msg;
   }
   await ensureSessionWatermark(env, origin, userId, sess).catch(() => null);
   const photo = selectedCoverPhoto(sess.data, null, sess)
     || instantCoverPhoto(sess.data);
+  const capText = captionVisibleLength(sess.caption) <= 990
+    ? `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}` : sess.caption;
+  const kb = previewKeyboard({ backToQueue: !!sess.fromQueue, data: sess.data });
   try {
-    const msg = await tg(env, 'sendPhoto', {
-      chat_id: sess.chatId, photo,
-      caption: captionVisibleLength(sess.caption) <= 990
-        ? `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}` : sess.caption,
-      parse_mode: 'HTML', ...(sess.data.spoiler ? { has_spoiler: true } : {}),
-      reply_markup: previewKeyboard({ backToQueue: !!sess.fromQueue, data: sess.data }),
-    });
+    const targetId = (sess.previewIsPhoto && sess.previewMsgId)
+      ? sess.previewMsgId : (ui?.isPhoto ? ui.messageId : null);
+    let msg;
+    if (targetId) {
+      try {
+        msg = await tg(env, 'editMessageMedia', {
+          chat_id: sess.chatId, message_id: targetId,
+          media: { type: 'photo', media: photo, caption: capText,
+            parse_mode: 'HTML', has_spoiler: !!sess.data.spoiler },
+          reply_markup: kb,
+        });
+        msg = { ...msg, message_id: targetId };
+      } catch (e) {
+        if (!notModified(e)) throw e;
+        msg = { message_id: targetId };
+      }
+    } else {
+      if (ui?.messageId) {
+        await tg(env, 'deleteMessage',
+          { chat_id: sess.chatId, message_id: ui.messageId }).catch(() => {});
+      }
+      msg = await tg(env, 'sendPhoto', {
+        chat_id: sess.chatId, photo, caption: capText,
+        parse_mode: 'HTML', ...(sess.data.spoiler ? { has_spoiler: true } : {}),
+        reply_markup: kb,
+      });
+    }
     sess.previewMsgId = msg?.message_id || null;
     sess.previewFileId = msg?.photo?.at(-1)?.file_id || photo;
     sess.previewCoverKey = coverSourceKey(sess.data);
@@ -1500,11 +1574,10 @@ async function startProcessing(env, origin, userId, sess) {
   } catch (e) {
     sess.previewFileId = '';
     sess.previewIsPhoto = false;
-    await send(env, sess.chatId,
-      `⚠️ عکس کاور برای پیش‌نمایش ارسال نشد؛ پیش‌نمایش متنی رو می‌فرستم.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>`);
-    const msg = await send(env, sess.chatId,
-      `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}`,
-      previewKeyboard({ backToQueue: !!sess.fromQueue, data: sess.data }));
+    const msg = await showText(env, sess.chatId,
+      `⚠️ عکس کاور ارسال نشد؛ پیش‌نمایش متنیه.\n🔍 <code>${escapeHtml(e.message)}</code>\n\n👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}`,
+      previewKeyboard({ backToQueue: !!sess.fromQueue, data: sess.data }),
+      sess.previewMsgId ? { chatId: sess.chatId, messageId: sess.previewMsgId, isPhoto: true } : ui);
     sess.previewMsgId = msg?.message_id || null;
   }
   await saveSession(env, userId, sess);
@@ -1556,59 +1629,59 @@ export async function ensureCommands(env) {
   } catch (e) { console.error(`ensureCommands: ${e.message}`); return false; }
 }
 
-async function showPanel(env, chatId) {
+async function showPanel(env, chatId, ui = null) {
   const kb = await panelKeyboardFor(env);
-  return send(env, chatId, '😈 <b>ربات پست‌ساز جانفدا</b>\n\nبرای ساخت پست جدید دکمه زیر رو بزن 👇', kb);
+  return showText(env, chatId, '😈 <b>ربات پست‌ساز جانفدا</b>\n\nبرای ساخت پست جدید دکمه زیر رو بزن 👇', kb, ui);
 }
 
 // MUST return the send result: callback handlers return ask(...) and
 // the dispatcher treats a falsy return as "not handled", falling
 // through to the default panel (Carter live bug 2026-12-20: tapping
 // «دادن مگنت» sent the magnet prompt AND re-sent the start panel).
-async function ask(env, sess, text, keyboard) {
-  return send(env, sess.chatId, text, keyboard || cancelKeyboard());
+async function ask(env, sess, text, keyboard, ui = null) {
+  return showText(env, sess.chatId, text, keyboard || cancelKeyboard(), ui);
 }
 
 // Stage prompts (each with its skip button).
-async function goNewRelease(env, userId, sess) {
+async function goNewRelease(env, userId, sess, ui = null) {
   sess.step = 'new_release';
   await saveSession(env, userId, sess);
   return ask(env, sess,
     '🔥 این فیلم «فیلم جدیده»؟\nاگه روشن باشه خط 🔥 فیلم جدید و تاریخ اول کپشن میاد؛ برای فیلم‌های قدیمی خاموشش کن.',
-    newReleaseKeyboard(sess.data.newRelease));
+    newReleaseKeyboard(sess.data.newRelease), ui);
 }
-async function goStudio(env, userId, sess) {
+async function goStudio(env, userId, sess, ui = null) {
   sess.step = 'studio';
   await saveSession(env, userId, sess);
-  return ask(env, sess, '🏢 اسم شرکت سازنده رو بفرست.\nمثلاً: <code>Brazzers</code>', skipKeyboard('skip_studio'));
+  return ask(env, sess, '🏢 اسم شرکت سازنده رو بفرست.\nمثلاً: <code>Brazzers</code>', skipKeyboard('skip_studio'), ui);
 }
-async function goSeries(env, userId, sess) {
+async function goSeries(env, userId, sess, ui = null) {
   sess.step = 'series';
   await saveSession(env, userId, sess);
   return ask(env, sess, '📂 اگه فیلم زیرمجموعه‌ای داره اسمش رو بفرست.\nمثلاً: <code>ZZSeries</code>\nاگه نداره «رد کن» رو بزن.',
-    skipKeyboard('skip_series'));
+    skipKeyboard('skip_series'), ui);
 }
-async function goTitle(env, userId, sess) {
+async function goTitle(env, userId, sess, ui = null) {
   sess.step = 'title';
   await saveSession(env, userId, sess);
-  return ask(env, sess, '🎬 عنوان فیلم رو بفرست.', skipKeyboard('skip_title'));
+  return ask(env, sess, '🎬 عنوان فیلم رو بفرست.', skipKeyboard('skip_title'), ui);
 }
-async function goDate(env, userId, sess) {
+async function goDate(env, userId, sess, ui = null) {
   sess.step = 'date';
   await saveSession(env, userId, sess);
   return ask(env, sess, '📅 تاریخ فیلم رو بفرست.\nهر کدوم از این قالب‌ها قبوله:\n<code>26 12 18</code> یا <code>2026-12-18</code> یا <code>18/12/2026</code>',
-    skipKeyboard('skip_date'));
+    skipKeyboard('skip_date'), ui);
 }
-async function goStars(env, userId, sess) {
+async function goStars(env, userId, sess, ui = null) {
   sess.step = 'stars';
   await saveSession(env, userId, sess);
   return ask(env, sess, '⭐ اسم بازیگر یا بازیگرها رو بفرست؛ اگه چندتان با کاما جدا کن.\nمثلاً: <code>Anissa Kate, Blake Blossom</code>',
-    skipKeyboard('skip_stars'));
+    skipKeyboard('skip_stars'), ui);
 }
-async function goQuality(env, userId, sess) {
+async function goQuality(env, userId, sess, ui = null) {
   // Automation draft: links already prefilled by downloader+main bot,
   // so quality/screenshot/teaser/download link stages are skipped.
-  if (sess.draftJobId) return goNote(env, userId, sess);
+  if (sess.draftJobId) return goNote(env, userId, sess, ui);
   sess.step = 'quality';
   await saveSession(env, userId, sess);
   return ask(env, sess, '🎞 فیلم تک‌کیفیته یا چندکیفیت؟', {
@@ -1617,45 +1690,45 @@ async function goQuality(env, userId, sess) {
       [btn('⏭ رد کن (بدون دانلود)', 'skip_quality')],
       cancelRow(),
     ],
-  });
+  }, ui);
 }
-async function goShot(env, userId, sess) {
+async function goShot(env, userId, sess, ui = null) {
   sess.step = 'shot_link';
   await saveSession(env, userId, sess);
-  return ask(env, sess, '🖼 لینک اسکرین‌شات رو بفرست.', skipKeyboard('skip_shot'));
+  return ask(env, sess, '🖼 لینک اسکرین‌شات رو بفرست.', skipKeyboard('skip_shot'), ui);
 }
-async function goTeaser(env, userId, sess) {
+async function goTeaser(env, userId, sess, ui = null) {
   sess.step = 'teaser_link';
   await saveSession(env, userId, sess);
-  return ask(env, sess, '🎞 لینک تیزر رو بفرست.', skipKeyboard('skip_teaser'));
+  return ask(env, sess, '🎞 لینک تیزر رو بفرست.', skipKeyboard('skip_teaser'), ui);
 }
-async function goDlLabel(env, userId, sess, first) {
+async function goDlLabel(env, userId, sess, first, ui = null) {
   sess.step = 'dl_label';
   await saveSession(env, userId, sess);
   return ask(env, sess, `⬇️ برچسب کیفیت ${first ? 'اول' : 'بعدی'} رو بفرست.\nمثلاً: <code>${first ? '1080p' : '720p'}</code>`,
-    skipKeyboard('skip_dl_label'));
+    skipKeyboard('skip_dl_label'), ui);
 }
-async function goDlFile(env, userId, sess) {
+async function goDlFile(env, userId, sess, ui = null) {
   sess.step = 'dl_file';
   await saveSession(env, userId, sess);
   const label = sess.data.pendingLabel ? ` کیفیت <code>${escapeHtml(sess.data.pendingLabel)}</code>` : '';
-  return ask(env, sess, `⬇️ لینک فایل تلگرام${label} رو بفرست.`, skipKeyboard('skip_dl_file'));
+  return ask(env, sess, `⬇️ لینک فایل تلگرام${label} رو بفرست.`, skipKeyboard('skip_dl_file'), ui);
 }
-async function goDlDirect(env, userId, sess) {
+async function goDlDirect(env, userId, sess, ui = null) {
   sess.step = 'dl_direct';
   await saveSession(env, userId, sess);
   const label = sess.data.pendingLabel ? ` کیفیت <code>${escapeHtml(sess.data.pendingLabel)}</code>` : '';
-  return ask(env, sess, `🔗 لینک دانلود مستقیم${label} رو بفرست.`, skipKeyboard('skip_dl_direct'));
+  return ask(env, sess, `🔗 لینک دانلود مستقیم${label} رو بفرست.`, skipKeyboard('skip_dl_direct'), ui);
 }
-async function goNote(env, userId, sess) {
+async function goNote(env, userId, sess, ui = null) {
   sess.step = 'note';
   await saveSession(env, userId, sess);
   return ask(env, sess, '📌 <b>مرحله آخر:</b> اگه فیلم نکته‌ای داره پی‌نوشتش رو بفرست؛ وگرنه «رد کن» رو بزن.',
-    skipKeyboard('skip_note'));
+    skipKeyboard('skip_note'), ui);
 }
 
 // After both links of one quality are in (or skipped).
-async function finishQuality(env, userId, sess) {
+async function finishQuality(env, userId, sess, ui = null) {
   const d = sess.data;
   d.downloads.push({
     label: d.pendingLabel || '',
@@ -1663,7 +1736,7 @@ async function finishQuality(env, userId, sess) {
     directUrl: d.pendingDirect || '',
   });
   delete d.pendingLabel; delete d.pendingFile; delete d.pendingDirect;
-  if (d.qualityMode !== 'multi') return goNote(env, userId, sess);
+  if (d.qualityMode !== 'multi') return goNote(env, userId, sess, ui);
   sess.step = 'dl_more';
   await saveSession(env, userId, sess);
   const list = d.downloads.map((q) =>
@@ -1673,7 +1746,7 @@ async function finishQuality(env, userId, sess) {
       [btn('➕ کیفیت بعدی', 'dl_more', 'primary'), btn('✅ تمام شد', 'dl_done', 'success')],
       cancelRow(),
     ],
-  });
+  }, ui);
 }
 
 // Rebuild the caption HTML from the preview message itself (fallback when
@@ -2373,14 +2446,14 @@ async function presentDraft(env, origin, draft) {
     const sess = await loadSession(env, admin).catch(() => null);
     if (sess && sess.draftJobId !== draft.jobId) continue;
     try {
-      await send(env, admin,
-        '🤖✅ <b>دانلود تموم شد و هر چهار لینک ساخته شد</b>\n' +
-        (draft.meta
-          ? 'اطلاعات و کاور فیلم هم از ناتی‌بلاگ رسیده؛ پیش‌نمایش کامل پایینه، ویرایش/سانسور کن و «✅ ثبت» رو بزن 👇'
-          : draft.metaStatus === 'failed'
-            ? 'اطلاعات ناتی‌بلاگ خونده نشد (کپچای سایت)؛ پیش‌نمایش با لینک‌ها و فیلدهای خالی پایینه و دکمه‌ی تلاش دوباره هم هست 👇'
-            : 'اطلاعات ناتی‌بلاگ هنوز در راهه؛ پیش‌نمایش با لینک‌ها پایینه و وقتی اطلاعات رسید خودش پر می‌شه 👇'));
-      await activateDraft(env, admin, admin, draft, origin);
+      await activateDraft(env, admin, admin, draft, origin, {
+        notice: '🤖✅ <b>دانلود تموم شد و هر چهار لینک ساخته شد</b>\n' +
+          (draft.meta
+            ? 'اطلاعات و کاور فیلم هم از ناتی‌بلاگ رسیده؛ ویرایش/سانسور کن و «✅ ثبت» رو بزن 👇'
+            : draft.metaStatus === 'failed'
+              ? 'اطلاعات ناتی‌بلاگ خونده نشد (کپچای سایت)؛ فیلدهای خالی رو کامل کن، دکمه‌ی تلاش دوباره هم هست 👇'
+              : 'اطلاعات ناتی‌بلاگ هنوز در راهه؛ وقتی رسید همین پیش‌نمایش خودش پر می‌شه 👇'),
+      });
       presented++;
     } catch (e) { console.error(`present draft ${admin}: ${e.message}`); }
   }
@@ -2624,8 +2697,8 @@ export async function handleInternalDraft(request, env, origin = '') {
 
 async function activateDraft(env, userId, chatId, draft, origin, opts = {}) {
   if (draft.publishState === 'publishing') {
-    return send(env, chatId, '⏳ این پست همین الان در حال انتشاره؛ چند لحظه دیگه صف رو چک کن.',
-      { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] });
+    return showText(env, chatId, '⏳ این پست همین الان در حال انتشاره؛ چند لحظه دیگه صف رو چک کن.',
+      { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] }, opts.ui || null);
   }
   if (draft.meta || draft.filmKey || draft.publishData || draft.waitingMagnet) {
     // Downloader-only flow: links + (meta | pending | captcha-failed)
@@ -2669,22 +2742,20 @@ async function activateDraft(env, userId, chatId, draft, origin, opts = {}) {
     // render:false callers (magnet prompt, cover replace) send their
     // own single message; no extra notice here (Carter 2026-12-20).
     if (opts.render === false) return sess;
+    let notice = opts.notice || '';
     if (failed) {
-      await send(env, chatId,
-        '❌ اطلاعات فیلم از ناتی‌بلاگ خونده نشد؛ به‌نظر می‌رسه سایت الان کپچای «من ربات نیستم» گذاشته.' +
-        (draft.metaError ? `\n🔍 تشخیص: <code>${escapeHtml(draft.metaError)}</code>` : '') +
-        '\nلینک‌ها سر جاشونن؛ فیلدها رو دستی کامل کن یا دکمه‌ی «🔁 تلاش دوباره خواندن ناتی‌بلاگ» زیر پیش‌نمایش رو بزن 👇');
+      notice = '❌ اطلاعات فیلم از ناتی‌بلاگ خونده نشد (کپچای سایت).' +
+        (draft.metaError ? `\n🔍 <code>${escapeHtml(draft.metaError)}</code>` : '') +
+        '\nفیلدها رو دستی کامل کن یا «🔁 تلاش دوباره» رو بزن 👇';
     } else if (draft.waitingMagnet) {
-      await send(env, chatId,
-        '🧲 این فیلم <b>منتظر مگنته</b>؛ اطلاعاتش رو می‌تونی ویرایش کنی. دکمه «🧲 دادن مگنت» زیر پیش‌نمایش رو بزن و مگنت رو همین‌جا بفرست؛ دانلود و بقیه‌ی مسیر خودش انجام می‌شه 👀');
+      notice = '🧲 این فیلم <b>منتظر مگنته</b>؛ «🧲 دادن مگنت» رو بزن و مگنت رو همین‌جا بفرست 👀';
     } else if (!draft.meta) {
-      await send(env, chatId,
-        '⏳ اطلاعات فیلم از ناتی‌بلاگ هنوز در راهه؛ وقتی رسید همین پیش‌نمایش خودش پر می‌شه 👀');
+      notice = '⏳ اطلاعات فیلم هنوز در راهه؛ وقتی رسید همین پیش‌نمایش خودش پر می‌شه 👀';
     } else if (meta.missing?.length) {
-      await send(env, chatId,
-        `⚠️ این مشخصات پیدا نشد: <b>${escapeHtml(missingText(meta.missing))}</b>\nبا دکمه‌های زیر پیش‌نمایش می‌تونی کاملشون کنی 👇`);
+      notice = `⚠️ پیدا نشد: <b>${escapeHtml(missingText(meta.missing))}</b> — با دکمه‌های زیر کاملش کن 👇`;
     }
-    return renderEditPreview(env, origin, userId, sess, { forceNew: true });
+    return renderEditPreview(env, origin, userId, sess,
+      { ui: opts.ui || null, notice });
   }
   const sess = {
     step: 'cover', chatId, draftJobId: draft.jobId, fromQueue: !!opts.fromQueue,
@@ -2704,7 +2775,7 @@ async function activateDraft(env, userId, chatId, draft, origin, opts = {}) {
   return ask(env, sess,
     '🤖 <b>پیش‌نویس خودکار</b> — لینک‌های اسکرین‌شات، تیزر، دانلود فایل و دانلود مستقیم آماده‌ان و مرحله‌هاشون رد می‌شه ✅\n\n' +
     '🖼 <b>مرحله ۱:</b> عکس کاور فیلم رو بفرست.\nاگه کاور نمی‌خوای «رد کن» رو بزن تا پست متنی بشه.',
-    skipKeyboard('skip_cover'));
+    skipKeyboard('skip_cover'), opts.ui || null);
 }
 
 // ---- Phase 2: film metadata store + editable preview + merge ----
@@ -2937,11 +3008,8 @@ async function renderEditPreview(env, origin, userId, sess, opts = {}) {
   const kb = editPreviewKeyboard(d, linksComplete(d), previewOpts(sess));
   const hasCover = !!(d.coverFileId || d.coverUrl);
   const coverKey = coverSourceKey(d);
-  if (sess.previewFileId && sess.previewCoverKey && sess.previewCoverKey !== coverKey) {
-    sess.previewFileId = '';
-    sess.previewMsgId = null;
-    sess.previewIsPhoto = false;
-  }
+  const ui = opts.ui || null;
+  let notice = opts.notice || '';
   let draft = null;
   if (hasCover) {
     await ensureSessionWatermark(env, origin, userId, sess).catch(() => null);
@@ -2954,30 +3022,63 @@ async function renderEditPreview(env, origin, userId, sess, opts = {}) {
       }
     }
   }
+  const captionText = () => {
+    const head = notice ? `${notice}
+
+` : '';
+    const withHead = `${head}👀 <b>پیش‌نمایش پست</b>
+
+${sess.caption}`;
+    if (captionVisibleLength(withHead) <= CAPTION_LIMIT) return withHead;
+    const bare = head + sess.caption;
+    return captionVisibleLength(bare) <= CAPTION_LIMIT ? bare : sess.caption;
+  };
   if (hasCover && captionVisibleLength(sess.caption) <= CAPTION_LIMIT) {
-    if (!opts.forceNew && sess.previewIsPhoto && sess.previewMsgId
-      && sess.previewFileId) {
-      try {
-        await tg(env, 'editMessageCaption', {
-          chat_id: sess.chatId, message_id: sess.previewMsgId,
-          caption: sess.caption, parse_mode: 'HTML', reply_markup: kb,
-        });
-        await saveSession(env, userId, sess);
-        return;
-      } catch (e) {
-        if (/not modified/i.test(e.message)) {
-          await saveSession(env, userId, sess);
-          return;
-        }
-      }
-    }
     const photo = selectedCoverPhoto(d, draft, sess)
       || instantCoverPhoto(d, draft);
+    // In-place: edit the existing preview photo message (media swap
+    // covers watermark on/off + cover replace), or the tapped photo
+    // message. Only a text->photo transition needs delete+send.
+    const targetId = (sess.previewIsPhoto && sess.previewMsgId)
+      ? sess.previewMsgId
+      : (ui?.isPhoto ? ui.messageId : null);
+    if (targetId && photo) {
+      try {
+        const msg = await tg(env, 'editMessageMedia', {
+          chat_id: sess.chatId, message_id: targetId,
+          media: {
+            type: 'photo', media: photo, caption: captionText(),
+            parse_mode: 'HTML', has_spoiler: !!d.spoiler,
+          },
+          reply_markup: kb,
+        });
+        sess.previewMsgId = targetId;
+        sess.previewFileId = msg?.photo?.at(-1)?.file_id || photo;
+        sess.previewCoverKey = coverKey;
+        sess.previewWatermark = watermarkOn(d)
+          && photo === selectedCoverPhoto(d, draft, sess);
+        sess.previewIsPhoto = true;
+        await saveSession(env, userId, sess);
+        return { message_id: targetId, edited: true };
+      } catch (e) {
+        if (notModified(e)) {
+          sess.previewMsgId = targetId;
+          sess.previewIsPhoto = true;
+          await saveSession(env, userId, sess);
+          return { message_id: targetId, edited: true };
+        }
+        // fall through: replace with a fresh photo message below
+        sess.previewMsgId = null;
+        sess.previewIsPhoto = false;
+      }
+    }
     try {
+      if (ui?.messageId && !ui.isPhoto) {
+        await tg(env, 'deleteMessage',
+          { chat_id: sess.chatId, message_id: ui.messageId }).catch(() => {});
+      }
       const msg = await tg(env, 'sendPhoto', {
-        chat_id: sess.chatId, photo,
-        caption: captionVisibleLength(sess.caption) <= 990
-          ? `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}` : sess.caption,
+        chat_id: sess.chatId, photo, caption: captionText(),
         parse_mode: 'HTML', ...(d.spoiler ? { has_spoiler: true } : {}),
         reply_markup: kb,
       });
@@ -2988,30 +3089,35 @@ async function renderEditPreview(env, origin, userId, sess, opts = {}) {
         && photo === selectedCoverPhoto(d, draft, sess);
       sess.previewIsPhoto = true;
       await saveSession(env, userId, sess);
-      return;
+      return msg;
     } catch (e) {
       sess.previewFileId = '';
       sess.previewCoverKey = '';
       sess.previewIsPhoto = false;
-      await send(env, sess.chatId,
-        `⚠️ عکس کاور برای پیش‌نمایش ارسال نشد؛ پیش‌نمایش متنی رو می‌فرستم.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>`);
+      notice = `⚠️ عکس کاور ارسال نشد؛ پیش‌نمایش متنیه.
+🔍 <code>${escapeHtml(e.message)}</code>`;
     }
   } else if (hasCover) {
-    await send(env, sess.chatId,
-      '⚠️ کپشن از سقف کپشن عکس تلگرام بلندتره؛ پی‌نوشت رو کوتاه کن. فعلاً پیش‌نمایش متنیه.');
+    notice = '⚠️ کپشن از سقف کپشن عکس بلندتره؛ پی‌نوشت رو کوتاه کن. فعلاً پیش‌نمایش متنیه.';
   }
-  const msg = await send(env, sess.chatId,
-    `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}`, kb);
+  const textUi = ui || (sess.previewMsgId ? {
+    chatId: sess.chatId, messageId: sess.previewMsgId,
+    isPhoto: !!sess.previewIsPhoto,
+  } : null);
+  const msg = await showText(env, sess.chatId,
+    `${notice ? notice + '\n\n' : ''}👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}`,
+    kb, textUi);
   sess.previewMsgId = msg?.message_id || null;
   sess.previewFileId = '';
   sess.previewIsPhoto = false;
   sess.previewPending = false;
   await saveSession(env, userId, sess);
+  return msg;
 }
 
 // Caption-only edit: update the existing preview message in place;
 // fall back to a fresh preview if Telegram refuses.
-async function updateEditPreviewCaption(env, origin, userId, sess) {
+async function updateEditPreviewCaption(env, origin, userId, sess, ui = null) {
   const d = sess.data;
   sess.step = 'edit_preview';
   sess.caption = buildCaption(d);
@@ -3021,7 +3127,7 @@ async function updateEditPreviewCaption(env, origin, userId, sess) {
     || originalCoverPhoto(d);
   if (desiredPhoto && sess.previewIsPhoto && sess.previewFileId
     && desiredPhoto !== sess.previewFileId) {
-    return renderEditPreview(env, origin, userId, sess, { forceNew: true });
+    return renderEditPreview(env, origin, userId, sess, { ui });
   }
   const kb = editPreviewKeyboard(d, linksComplete(d), previewOpts(sess));
   if (sess.previewMsgId && !sess.previewPending) {
@@ -3044,7 +3150,7 @@ async function updateEditPreviewCaption(env, origin, userId, sess) {
       if (/not modified/i.test(e.message)) { await saveSession(env, userId, sess); return; }
     }
   }
-  return renderEditPreview(env, origin, userId, sess, { forceNew: !!sess.previewMsgId });
+  return renderEditPreview(env, origin, userId, sess, { ui });
 }
 
 // Stored publish/schedule choice. New choices carry watermarkGate:
@@ -3078,14 +3184,14 @@ async function executeStoredPending(env, origin, draft, userId, chatId, opts = {
   if (opts.forceOff) draft.coverProcessing = null;
   await saveDraft(env, draft);
   if (pending.action === 'schedule') {
-    return scheduleDraft(env, draft, userId, chatId);
+    return scheduleDraft(env, draft, userId, chatId, opts.ui || null);
   }
   return publishQueuedDraft(env, draft, Date.now(), {
-    origin, userId, chatId, action: 'now',
+    origin, userId, chatId, action: 'now', ui: opts.ui || null,
   });
 }
 
-async function scheduleDraft(env, draft, userId, chatId) {
+async function scheduleDraft(env, draft, userId, chatId, ui = null) {
   const fresh = await loadDraft(env, draft.jobId).catch(() => null) || draft;
   if (fresh.status === 'published') return { skipped: 'published' };
   fresh.publishError = '';
@@ -3112,7 +3218,7 @@ async function scheduleDraft(env, draft, userId, chatId) {
     if (cur?.draftJobId === fresh.jobId) await clearSession(env, userId).catch(() => {});
   }
   const settings = await loadQueueSettings(env);
-  await send(env, chatId,
+  await showText(env, chatId,
     `🗓 <b>رفت تو صف زمان‌بندی</b>\n🎬 <code>${escapeHtml(queueItemTitle(fresh))}</code>\n` +
     `🕐 انتشار: <b>${tehranDayLabel(slot)} ساعت ${tehranHHMM(slot)} تهران</b> (${escapeHtml(tehranTime(slot))})\n` +
     (settings.paused
@@ -3120,7 +3226,7 @@ async function scheduleDraft(env, draft, userId, chatId) {
       : 'سر وقت خودش منتشر می‌شه؛ از صف می‌تونی لغوش کنی یا همین حالا منتشرش کنی 👀'),
     { inline_keyboard: [
       [btn('🗓 صف انتشار', 'queue_list', 'primary'), btn('🏠 پنل', 'panel')],
-    ] });
+    ] }, ui);
   return { scheduled: true, scheduledAt: slot };
 }
 
@@ -3134,18 +3240,21 @@ async function executePendingDraft(env, origin, draft, userId, chatId, opts = {}
 // the preview message still carries has_media_spoiler.
 async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts = {}) {
   const d = sess.data;
+  const ui = cqMessage?.message_id ? {
+    chatId, messageId: cqMessage.message_id, isPhoto: !!cqMessage.photo,
+  } : null;
   let lockDraft = null;
   let prevPublishState = '';
   if (sess.draftJobId) {
     const draft = await loadDraft(env, sess.draftJobId).catch(() => null);
     if (draft?.status === 'published') {
-      await send(env, chatId, '✅ این فیلم قبلاً منتشر شده؛ دوباره منتشر نمی‌شه.', await panelKeyboardFor(env));
+      await showText(env, chatId, '✅ این فیلم قبلاً منتشر شده؛ دوباره منتشر نمی‌شه.', await panelKeyboardFor(env), ui);
       return false;
     }
     if (draft?.publishState === 'publishing'
       && Date.now() - (draft.publishingAt || 0) < 10 * 60 * 1000) {
-      await send(env, chatId, '⏳ این پست همین الان در حال انتشاره؛ دوباره منتشر نمی‌شه.',
-        { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] });
+      await showText(env, chatId, '⏳ این پست همین الان در حال انتشاره؛ دوباره منتشر نمی‌شه.',
+        { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] }, ui);
       return false;
     }
     if (draft && watermarkOn(d) && originalCoverPhoto(d)
@@ -3168,7 +3277,7 @@ async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts
         await syncMetaFromSession(env, userId, sess).catch(() => {});
         await sendWatermarkWait(env, chatId, fresh.jobId, {
           error: out.status === 'failed' ? out.error : '',
-          pending: true, action: 'now',
+          pending: true, action: 'now', ui,
         });
         return false;
       }
@@ -3201,7 +3310,7 @@ async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts
       await saveSession(env, userId, sess).catch(() => {});
       await sendWatermarkWait(env, chatId, '', {
         error: out.status === 'failed' ? out.error : '',
-        pending: true, action: 'now',
+        pending: true, action: 'now', ui,
       });
       return false;
     }
@@ -3220,8 +3329,8 @@ async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts
   const retryCb = opts.authoritative ? 'edit_submit' : 'publish';
   if (!caption) {
     await releaseLock();
-    await send(env, chatId, '⚠️ متن پست پیدا نشد؛ ساخت پست رو از اول انجام بده.',
-      { inline_keyboard: [[btn('✏️ ساخت از اول', 'restart', 'primary')], cancelRow()] });
+    await showText(env, chatId, '⚠️ متن پست پیدا نشد؛ ساخت پست رو از اول انجام بده.',
+      { inline_keyboard: [[btn('✏️ ساخت از اول', 'restart', 'primary')], cancelRow()] }, ui);
     return false;
   }
   try {
@@ -3255,7 +3364,7 @@ async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts
     }
     const link = String(env.CHANNEL_ID).startsWith('@')
       ? `\n🔗 https://t.me/${String(env.CHANNEL_ID).slice(1)}/${msg.message_id}` : '';
-    await send(env, chatId, `✅ پست توی کانال منتشر شد 🎉${link}`, await panelKeyboardFor(env));
+    await showText(env, chatId, `✅ پست توی کانال منتشر شد 🎉${link}`, await panelKeyboardFor(env), ui);
     return true;
   } catch (e) {
     if (lockDraft) {
@@ -3267,7 +3376,7 @@ async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts
       sess.scheduledAt = null;
       await saveSession(env, userId, sess).catch(() => {});
     }
-    await send(env, chatId,
+    await showText(env, chatId,
       `❌ انتشار انجام نشد.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>\n` +
       'مطمئن شو ربات ادمین کاناله و اجازه ارسال پست داره.' +
       (lockDraft ? '\nپست توی صف انتشار با وضعیت «خطای انتشار» موند؛ از اونجا یا با دکمه زیر دوباره تلاش کن 👇' : ''),
@@ -3275,7 +3384,7 @@ async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts
         [btn('📢 تلاش دوباره برای انتشار', lockDraft ? 'queue_pubnow' : retryCb, 'success')],
         ...(lockDraft ? [[btn('🗓 صف انتشار', 'queue_list')]] : []),
         cancelRow(),
-      ] });
+      ] }, ui);
     return false;
   }
 }
@@ -3315,8 +3424,8 @@ const NB_HINT =
   '🤖 دیگه لازم نیست لینک ناتی‌بلاگ رو اول اینجا بفرستی ✅\n' +
   'لینک ناتی‌بلاگ + مگنت تورنت رو با هم توی <b>یه پیام</b> به ربات دانلودر بده؛ ' +
   'دانلود که تموم شد و لینک‌ها ساخته شدن، پیش‌نمایش کامل با کاور و اطلاعات و هر چهار لینک خودش اینجا میاد و فقط ویرایش/سانسور و «✅ ثبت» می‌مونه 😈';
-async function nbHint(env, chatId) {
-  return send(env, chatId, NB_HINT, await panelKeyboardFor(env));
+async function nbHint(env, chatId, ui = null) {
+  return showText(env, chatId, NB_HINT, await panelKeyboardFor(env), ui);
 }
 
 // Fill only empty session fields from landed metadata (Carter's edits
@@ -3359,16 +3468,16 @@ function fillSessionFromMeta(sess, meta) {
 // «🔁 تلاش دوباره» inside the preview: re-extract without touching the
 // session, links, or Carter's edits. Success fills this same preview
 // (handleNbExtractDone); failure re-renders with diag + retry again.
-async function retryNbExtract(env, origin, userId, chatId, sess) {
+async function retryNbExtract(env, origin, userId, chatId, sess, ui = null) {
   const url = sess?.auto?.nbUrl;
-  if (!url) return send(env, chatId,
-    '⚠️ لینک ناتی‌بلاگ این پیش‌نمایش پیدا نشد؛ فیلدها رو دستی کامل کن.', await panelKeyboardFor(env));
+  if (!url) return showText(env, chatId,
+    '⚠️ لینک ناتی‌بلاگ این پیش‌نمایش پیدا نشد؛ فیلدها رو دستی کامل کن.', await panelKeyboardFor(env), ui);
   const out = await extractMeta(env, origin, url, { purpose: 'downloader', retry: true });
   if (out.status === 'ok' && out.rec?.meta) {
     fillSessionFromMeta(sess, out.rec.meta);
     await saveSession(env, userId, sess);
-    await send(env, chatId, '✅ اطلاعات فیلم از ناتی‌بلاگ خونده شد و توی پیش‌نمایش نشست 👇');
-    return renderEditPreview(env, origin, userId, sess, { forceNew: true });
+    return renderEditPreview(env, origin, userId, sess,
+      { ui, notice: '✅ اطلاعات فیلم از ناتی‌بلاگ خونده شد و توی پیش‌نمایش نشست 👇' });
   }
   if (out.status === 'pending') {
     if (sess.draftJobId && sess.auto.filmKey) {
@@ -3381,18 +3490,17 @@ async function retryNbExtract(env, origin, userId, chatId, sess) {
     sess.auto.extractPending = true;
     sess.auto.extractFailed = false;
     await saveSession(env, userId, sess);
-    return send(env, chatId,
-      '⏳ دوباره دارم اطلاعات رو از ناتی‌بلاگ می‌خونم؛ حدود یک دقیقه صبر کن، پیش‌نمایش خودش پر می‌شه 👀');
+    return renderEditPreview(env, origin, userId, sess,
+      { ui, notice: '⏳ دوباره دارم اطلاعات رو از ناتی‌بلاگ می‌خونم؛ حدود یک دقیقه صبر کن، همین پیش‌نمایش خودش پر می‌شه 👀' });
   }
   sess.auto.extractFailed = true;
   sess.auto.extractPending = false;
   sess.auto.extractDiag = (out.diag || []).join(' | ').slice(0, 500);
   await saveSession(env, userId, sess);
-  await send(env, chatId,
-    '❌ باز هم خونده نشد؛ سایت هنوز کپچا داره.' +
-    (sess.auto.extractDiag ? `\n🔍 تشخیص: <code>${escapeHtml(sess.auto.extractDiag)}</code>` : '') +
-    '\nفیلدها رو دستی کامل کن یا بعداً دوباره تلاش کن 👇');
-  return renderEditPreview(env, origin, userId, sess, { forceNew: true });
+  return renderEditPreview(env, origin, userId, sess, { ui,
+    notice: '❌ باز هم خونده نشد؛ سایت هنوز کپچا داره.' +
+      (sess.auto.extractDiag ? `\n🔍 <code>${escapeHtml(sess.auto.extractDiag)}</code>` : '') +
+      '\nفیلدها رو دستی کامل کن یا بعداً دوباره تلاش کن 👇' });
 }
 
 // Ready metas that could belong to a links-only draft (ambiguous merge).
@@ -3575,14 +3683,14 @@ async function handleBackupImport(env, msg) {
 }
 
 // ---- admin UI: backup / restore menus
-async function showBackupMenu(env, chatId, origin) {
+async function showBackupMenu(env, chatId, origin, ui = null, note = '') {
   await ensureWebhook(env, origin);
   const ids = await loadIndex(env);
   const job = await loadJob(env, 'bk');
   const daily = await loadDaily(env);
   const running = job?.status === 'running';
-  await send(env, chatId,
-    `💾 <b>بکاپ کانال اصلی جانفدا</b>\n\n` +
+  return showText(env, chatId,
+    (note ? note + '\n\n' : '') + `💾 <b>بکاپ کانال اصلی جانفدا</b>\n\n` +
     `🗄 پست ذخیره‌شده: <b>${ids.length}</b>` +
     (ids.length ? ` (از ${ids[0]} تا ${ids.at(-1)})` : '') +
     `\n📌 وضعیت: ${running ? 'بکاپ پس‌زمینه در حال انجامه ⏳' : 'آماده ✅'}` +
@@ -3594,10 +3702,10 @@ async function showBackupMenu(env, chatId, origin) {
     { inline_keyboard: [
       [btn('💾 بکاپ گرفتن', 'bk_go', 'success')],
       [btn('♻️ بازیابی کانال', 'rs_menu', 'primary'), btn('🏠 پنل', 'panel')],
-    ] });
+    ] }, ui);
 }
 
-async function showRestoreMenu(env, chatId, origin) {
+async function showRestoreMenu(env, chatId, origin, ui = null) {
   await ensureWebhook(env, origin);
   const ids = await loadIndex(env);
   const job = await loadJob(env, 'rs');
@@ -3606,7 +3714,7 @@ async function showRestoreMenu(env, chatId, origin) {
   if (job?.status === 'paused') rows.push([btn('▶️ ادامه بازیابی', 'rs_resume', 'success')]);
   rows.push([btn('♻️ شروع بازیابی به کانال جدید', 'rs_ask', 'primary')]);
   rows.push([btn('💾 وضعیت بکاپ', 'bk_menu'), btn('🏠 پنل', 'panel')]);
-  await send(env, chatId,
+  return showText(env, chatId,
     `♻️ <b>بازیابی کانال جانفدا</b>\n\n` +
     `🗄 پست آماده انتقال: <b>${ids.length}</b>\n` +
     (job ? `📌 آخرین بازیابی: ${job.done}/${job.ids.length} پست به <code>${escapeHtml(job.target)}</code> (${job.status})\n` : '') +
@@ -3614,7 +3722,7 @@ async function showRestoreMenu(env, chatId, origin) {
     ' رو توی کانال جدید ادمین کن (با اجازه ارسال پیام).\n' +
     'پست‌ها به همون ترتیب اصلی منتقل می‌شن؛ سین، ری‌اکشن و کامنت منتقل نمی‌شن، ' +
     'ولی دکمه‌های دانلود و لینک‌ها کار می‌کنن ✅',
-    { inline_keyboard: rows });
+    { inline_keyboard: rows }, ui);
 }
 
 async function startBackfill(env, origin, ctx, chatId) {
@@ -3622,11 +3730,11 @@ async function startBackfill(env, origin, ctx, chatId) {
   return sendBackupFile(env, origin, ctx, chatId);
 }
 
-async function startRestore(env, origin, ctx, chatId, target, resume) {
+async function startRestore(env, origin, ctx, chatId, target, resume, ui = null) {
   const ids = await mergedIndex(env);
   if (!ids.length) {
-    return send(env, chatId, '⚠️ هنوز هیچ پستی بکاپ نشده؛ اول «💾 بکاپ گرفتن» رو بزن.',
-      { inline_keyboard: [[btn('💾 بکاپ گرفتن', 'bk_go', 'success')]] });
+    return showText(env, chatId, '⚠️ هنوز هیچ پستی بکاپ نشده؛ اول «💾 بکاپ گرفتن» رو بزن.',
+      { inline_keyboard: [[btn('💾 بکاپ گرفتن', 'bk_go', 'success')]] }, ui);
   }
   let todo = ids;
   let prevDone = 0;
@@ -3638,8 +3746,8 @@ async function startRestore(env, origin, ctx, chatId, target, resume) {
     await storageFor(env).delete(`rs:done:${target}`);
   }
   if (!todo.length) {
-    return send(env, chatId, '✅ همه پست‌های بکاپ قبلاً به این کانال منتقل شدن؛ چیزی برای انتقال نمونده.',
-      { inline_keyboard: [[btn('🏠 پنل', 'panel', 'primary')]] });
+    return showText(env, chatId, '✅ همه پست‌های بکاپ قبلاً به این کانال منتقل شدن؛ چیزی برای انتقال نمونده.',
+      { inline_keyboard: [[btn('🏠 پنل', 'panel', 'primary')]] }, ui);
   }
   const job = {
     status: 'running', nonce: crypto.randomUUID(), chatId, target,
@@ -3669,14 +3777,15 @@ async function handleBackupCallback(env, origin, ctx, cq) {
   const userId = cq.from.id;
   const chatId = cq.message?.chat?.id;
   const data = cq.data || '';
-  if (data === 'panel') return showPanel(env, chatId);
-  if (data === 'bk_menu') return showBackupMenu(env, chatId, origin);
-  if (data === 'rs_menu') return showRestoreMenu(env, chatId, origin);
+  const ui = uiOf(cq);
+  if (data === 'panel') return showPanel(env, chatId, ui);
+  if (data === 'bk_menu') return showBackupMenu(env, chatId, origin, ui);
+  if (data === 'rs_menu') return showRestoreMenu(env, chatId, origin, ui);
 
   if (data === 'bk_reindex') {
     const ids = await mergedIndex(env);
-    await send(env, chatId, `🧹 فهرست بکاپ بازسازی شد: <b>${ids.length}</b> پست.`);
-    return showBackupMenu(env, chatId, origin);
+    return showBackupMenu(env, chatId, origin, ui,
+      `🧹 فهرست بکاپ بازسازی شد: <b>${ids.length}</b> پست.`);
   }
   if (data === 'bk_go' || data === 'bk_scan_auto' || data === 'bk_scan_ask' || data === 'bk_pause' || data === 'bk_resume') {
     // No scan UI anymore (Carter): one tap -> backup file in seconds.
@@ -3695,26 +3804,25 @@ async function handleBackupCallback(env, origin, ctx, cq) {
         kind === 'bk' ? bkKeyboard(job) : rsKeyboard(job));
       await saveJob(env, kind, job);
     }
-    return send(env, chatId, '⏸ متوقف شد؛ هر وقت خواستی «ادامه» رو بزن، از همون‌جا ادامه می‌ده.');
+    return showRestoreMenu(env, chatId, origin, ui);
   }
   if (data === 'rs_resume') {
     const kind = data.slice(0, 2);
     const job = await loadJob(env, kind);
     if (!job || job.status === 'done') {
-      return showRestoreMenu(env, chatId, origin);
+      return showRestoreMenu(env, chatId, origin, ui);
     }
     job.status = 'running';
     job.nonce = crypto.randomUUID();
     job.chatId = chatId;
     await saveJob(env, kind, job);
-    await send(env, chatId, '▶️ ادامه پیدا کرد…');
     kickJob(env, origin, kind, job.nonce, ctx);
-    return;
+    return showRestoreMenu(env, chatId, origin, ui);
   }
   if (data === 'rs_ask') {
     const sess = { step: 'rs_target', chatId, data: freshData() };
     await saveSession(env, userId, sess);
-    return send(env, chatId,
+    return showText(env, chatId,
       '♻️ <b>بازیابی به کانال جدید</b>\n\n' +
       'اول ربات رو توی کانال جدید ادمین کن (اجازه ارسال پیام روشن).\n' +
       'بعد یکی از این‌ها رو بفرست:\n' +
@@ -3722,16 +3830,16 @@ async function handleBackupCallback(env, origin, ctx, cq) {
       '• آیدی عمومی کانال، مثلاً <code>@JanfadaNew</code>\n' +
       '• یا یه پست از کانال جدید رو فوروارد کن\n\n' +
       '⚠️ لینک دعوت (t.me/+...) قابل استفاده نیست.',
-      { inline_keyboard: [[btn('🔙 منوی بازیابی', 'rs_menu')]] });
+      { inline_keyboard: [[btn('🔙 منوی بازیابی', 'rs_menu')]] }, ui);
   }
   if (data === 'rs_resume_target' || data === 'rs_restart_target') {
     const sess = await loadSession(env, userId);
     const target = sess?.data?.rsTarget;
-    if (!target) return showRestoreMenu(env, chatId, origin);
+    if (!target) return showRestoreMenu(env, chatId, origin, ui);
     await clearSession(env, userId);
-    return startRestore(env, origin, ctx, chatId, target, data === 'rs_resume_target');
+    return startRestore(env, origin, ctx, chatId, target, data === 'rs_resume_target', ui);
   }
-  return showPanel(env, chatId);
+  return showPanel(env, chatId, ui);
 }
 
 async function handleBackupMessage(env, origin, ctx, msg, sess) {
@@ -3938,7 +4046,7 @@ async function panelKeyboardFor(env) {
 const intervalLabel = (min) => (min === 30 ? '۳۰ دقیقه'
   : min === 60 ? '۱ ساعت' : min === 120 ? '۲ ساعت' : '۳ ساعت');
 
-async function showQueue(env, chatId, note = '') {
+async function showQueue(env, chatId, note = '', ui = null) {
   const [allDrafts, settings] = await Promise.all([
     listQueueDrafts(env), loadQueueSettings(env),
   ]);
@@ -3983,7 +4091,7 @@ async function showQueue(env, chatId, note = '') {
     btn(`🧲 صف انتظار مگنت (${magnetCount})`, 'magnet_list', 'primary'),
     btn('🏠 پنل', 'panel'),
   ]);
-  return send(env, chatId, lines.join('\n'), { inline_keyboard: rows });
+  return showText(env, chatId, lines.join('\n'), { inline_keyboard: rows }, ui);
 }
 
 // ---- waiting-magnet queue (🧲 صف انتظار مگنت) ----
@@ -3991,7 +4099,7 @@ async function showQueue(env, chatId, note = '') {
 // download finishes; then the same draft (links merged) appears in
 // the publish queue. Existing waiting drafts needed no migration:
 // the publish queue simply stopped listing them.
-async function showMagnetQueue(env, chatId, note = '', selected = null) {
+async function showMagnetQueue(env, chatId, note = '', selected = null, ui = null) {
   const drafts = (await listQueueDrafts(env)).filter(isWaitingMagnet);
   const sel = selected instanceof Set ? selected : null;
   const lines = [
@@ -4027,7 +4135,7 @@ async function showMagnetQueue(env, chatId, note = '', selected = null) {
     btn('🗓 صف انتشار', 'queue_list', 'primary'),
     btn('🏠 پنل', 'panel'),
   ]);
-  return send(env, chatId, lines.join('\n'), { inline_keyboard: rows });
+  return showText(env, chatId, lines.join('\n'), { inline_keyboard: rows }, ui);
 }
 
 async function removeQueueIndexEntry(env, jobId) {
@@ -4040,7 +4148,7 @@ async function removeQueueIndexEntry(env, jobId) {
   queueIndexCache = { kv: storageFor(env), at: Date.now(), entries: next };
 }
 
-async function showQueueSettings(env, chatId, note = '') {
+async function showQueueSettings(env, chatId, note = '', ui = null) {
   const settings = await loadQueueSettings(env);
   const now = Date.now();
   const lines = [
@@ -4074,7 +4182,7 @@ async function showQueueSettings(env, chatId, note = '') {
       : btn('⏸ توقف انتشار زمان‌بندی‌شده', 'queue_pause:settings', 'danger'),
   ]);
   rows.push([btn('🗓 برگشت به صف انتشار', 'queue_list'), btn('🏠 پنل', 'panel')]);
-  return send(env, chatId, lines.join('\n'), { inline_keyboard: rows });
+  return showText(env, chatId, lines.join('\n'), { inline_keyboard: rows }, ui);
 }
 
 // Next free slot: after the last scheduled item + interval; empty
@@ -4117,12 +4225,12 @@ const movedText = (moved) => (moved.length
   : '');
 
 // «✅ ثبت» on a queue item with all 4 links: Carter chooses now vs queue.
-async function showPublishChoice(env, chatId, sess) {
+async function showPublishChoice(env, chatId, sess, ui = null) {
   const draft = sess.draftJobId
     ? await loadDraft(env, sess.draftJobId).catch(() => null) : null;
   const already = draft?.publishState === 'scheduled' && draft.scheduledAt;
   const settings = await loadQueueSettings(env);
-  return send(env, chatId,
+  return showText(env, chatId,
     '✅ <b>پست آماده‌ست</b>\nچطور منتشر بشه؟ 👇\n' +
     (already
       ? `الان برای ساعت ${tehranHHMM(draft.scheduledAt)} تهران (${tehranDayLabel(draft.scheduledAt)}) زمان‌بندی شده.`
@@ -4136,15 +4244,16 @@ async function showPublishChoice(env, chatId, sess) {
       [watermarkToggleButton(sess.data || {})],
       [btn('↩️ برگشت به پیش‌نمایش', 'edit_back')],
       [btn('🗓 صف انتشار', 'queue_list')],
-    ] });
+    ] }, ui);
 }
 
 async function scheduleSession(env, origin, userId, chatId, sess, cqMessage) {
   const d = sess.data;
   const draft = await loadDraft(env, sess.draftJobId).catch(() => null);
   if (!draft || draft.status === 'published') {
-    return send(env, chatId, '✅ این فیلم قبلاً منتشر شده؛ دوباره تو صف نمی‌ره.',
-      await panelKeyboardFor(env));
+    return showText(env, chatId, '✅ این فیلم قبلاً منتشر شده؛ دوباره تو صف نمی‌ره.',
+      await panelKeyboardFor(env),
+      cqMessage?.message_id ? { chatId, messageId: cqMessage.message_id, isPhoto: !!cqMessage.photo } : null);
   }
   await syncMetaFromSession(env, userId, sess);
   const fresh = await loadDraft(env, sess.draftJobId) || draft;
@@ -4168,6 +4277,7 @@ async function scheduleSession(env, origin, userId, chatId, sess, cqMessage) {
       await sendWatermarkWait(env, chatId, reloaded.jobId, {
         error: out.status === 'failed' ? out.error : '',
         pending: true, action: 'schedule',
+        ui: cqMessage?.message_id ? { chatId, messageId: cqMessage.message_id, isPhoto: !!cqMessage.photo } : null,
       });
       return { waiting: 'watermark' };
     }
@@ -4184,7 +4294,8 @@ async function scheduleSession(env, origin, userId, chatId, sess, cqMessage) {
   };
   fresh.pendingPublish = null;
   await saveDraft(env, fresh);
-  return scheduleDraft(env, fresh, userId, chatId);
+  return scheduleDraft(env, fresh, userId, chatId,
+    cqMessage?.message_id ? { chatId, messageId: cqMessage.message_id, isPhoto: !!cqMessage.photo } : null);
 }
 
 // Publish one queued draft from its stored payload (cron / retry).
@@ -4280,9 +4391,10 @@ export async function publishQueuedDraft(env, draft, now = Date.now(), opts = {}
       for (const admin of admins(env)) {
         const cur = await loadSession(env, admin).catch(() => null);
         if (cur?.draftJobId === fresh.jobId) await clearSession(env, admin).catch(() => {});
-        await send(env, admin,
+        await showText(env, admin,
           `${opts.action === 'now' ? '🚀✅ <b>پست منتشر شد</b>' : '🗓✅ <b>پست زمان‌بندی‌شده منتشر شد</b>'}\n🎬 <code>${escapeHtml(queueItemTitle(fresh))}</code>`,
           { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] },
+          String(admin) === String(opts.chatId) ? (opts.ui || null) : null,
         ).catch(() => {});
       }
       return { published: true, messageId: msg.message_id };
@@ -4291,7 +4403,7 @@ export async function publishQueuedDraft(env, draft, now = Date.now(), opts = {}
       fresh.publishError = e.message;
       await saveDraft(env, fresh).catch(() => {});
       for (const admin of admins(env)) {
-        await send(env, admin,
+        await showText(env, admin,
           `❌ <b>انتشار زمان‌بندی‌شده انجام نشد</b>\n🎬 <code>${escapeHtml(queueItemTitle(fresh))}</code>\n` +
           `🔍 خطا: <code>${escapeHtml(e.message)}</code>\n` +
           'پست از صف حذف نشد؛ با وضعیت «خطای انتشار» مونده. مطمئن شو ربات ادمین کاناله و اجازه ارسال پست داره، بعد تلاش دوباره رو بزن 👇',
@@ -4299,7 +4411,7 @@ export async function publishQueuedDraft(env, draft, now = Date.now(), opts = {}
             [btn('🔁 تلاش دوباره / انتشار فوری', `queue_pubdraft:${fresh.jobId}`, 'success')],
             [btn('🖼 تعویض کاور', `cover_replace:${fresh.jobId}`),
              btn('🗓 صف انتشار', 'queue_list')],
-          ] }).catch(() => {});
+          ] }, String(admin) === String(opts.chatId) ? (opts.ui || null) : null).catch(() => {});
       }
       return { error: e.message };
     }
@@ -4483,32 +4595,32 @@ export async function handleInternalFilmStatus(request, env) {
   return Response.json({ ok: true, status: 'none', detail: { film_key: filmKey } });
 }
 
-async function openQueueItem(env, origin, userId, chatId, jobId, force) {
+async function openQueueItem(env, origin, userId, chatId, jobId, force, ui = null, notice = '') {
   const draft = await loadDraft(env, jobId).catch(() => null);
   if (!draft) {
-    return send(env, chatId,
+    return showText(env, chatId,
       '⚠️ این فیلم توی صف پیدا نشد؛ شاید منتشر یا منقضی شده.',
-      { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] });
+      { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] }, ui);
   }
   if (draft.status === 'published') {
-    return send(env, chatId, '✅ این فیلم قبلاً منتشر شده؛ دوباره باز نمی‌شه.',
-      await panelKeyboardFor(env));
+    return showText(env, chatId, '✅ این فیلم قبلاً منتشر شده؛ دوباره باز نمی‌شه.',
+      await panelKeyboardFor(env), ui);
   }
   const cur = await loadSession(env, userId).catch(() => null);
   if (!force && cur && cur.draftJobId !== draft.jobId) {
-    return send(env, chatId,
+    return showText(env, chatId,
       '⚠️ الان یه ساخت پست دیگه در جریانه. اگه این فیلم صف رو باز کنی، اون ساخت نیمه‌کاره پاک می‌شه. مطمئنی؟',
       { inline_keyboard: [
         [btn('✅ آره، فیلم صف رو باز کن', `queue_force:${draft.jobId}`, 'danger')],
         [btn('🗓 برگشت به صف انتشار', 'queue_list')],
-      ] });
+      ] }, ui);
   }
-  return activateDraft(env, userId, chatId, draft, origin, { fromQueue: true });
+  return activateDraft(env, userId, chatId, draft, origin, { fromQueue: true, ui, notice });
 }
 
 // Instant escape: watermark OFF -> original cover, stored choice (or
 // a watermark-blocked publish error) executes right now, no runner.
-async function turnOffDraftWatermark(env, origin, userId, chatId, draft) {
+async function turnOffDraftWatermark(env, origin, userId, chatId, draft, ui = null) {
   const data = draftDataSnapshot(draft);
   data.watermark = false;
   if (draft.meta) draft.meta = { ...draft.meta, watermark: false };
@@ -4535,18 +4647,17 @@ async function turnOffDraftWatermark(env, origin, userId, chatId, draft) {
   }
   if (draft.pendingPublish) {
     return executeStoredPending(env, origin, draft, userId, chatId,
-      { forceOff: true });
+      { forceOff: true, ui });
   }
   if (draft.publishState === 'error' && draft.publishData) {
     draft.publishState = '';
     draft.publishError = '';
     await saveDraft(env, draft);
     return publishQueuedDraft(env, draft, Date.now(),
-      { origin, userId, chatId, action: 'now' });
+      { origin, userId, chatId, action: 'now', ui });
   }
-  await send(env, chatId,
-    '💧 واترمارک خاموش شد؛ کاور اصلی بدون واترمارک استفاده می‌شه و انتشار معطل پردازش نمی‌مونه ✅');
-  return openQueueItem(env, origin, userId, chatId, draft.jobId, true);
+  return openQueueItem(env, origin, userId, chatId, draft.jobId, true, ui,
+    '💧 واترمارک خاموش شد؛ کاور اصلی آنی استفاده می‌شه ✅');
 }
 
 
@@ -4889,34 +5000,34 @@ function brainStatusText(state, companies) {
     state.lastError ? `⚠️ <code>${escapeHtml(state.lastError)}</code>` : '',
   ].filter(Boolean).join('\n');
 }
-async function showBrain(env, chatId, note = '') {
+async function showBrain(env, chatId, note = '', ui = null) {
   const { state, companies } = await loadBrain(env);
   const on = state.enabled !== false;
   const text = brainStatusText(state, companies) + (note ? `\n\n${note}` : '');
-  return send(env, chatId, text, { inline_keyboard: [
+  return showText(env, chatId, text, { inline_keyboard: [
     [btn(`🧠 مغز خودکار: ${on ? 'روشن ✅' : 'خاموش ⬜'}`, 'brain_toggle',
       on ? 'success' : undefined)],
     [btn('🔎 چک کن الان', 'brain_check', 'primary')],
     [btn(`🧲 سقف ایمنی منتظر مگنت: ${state.cap > 0 ? state.cap : 'بدون سقف'}`, 'brain_cap')],
     [btn('🏢 شرکت‌ها و زیرمجموعه‌ها', 'brain_companies', 'primary')],
     [btn('🧲 صف انتظار مگنت', 'magnet_list', 'primary'), btn('🏠 پنل', 'panel')],
-  ] });
+  ] }, ui);
 }
-async function showBrainCompanies(env, chatId, note = '') {
+async function showBrainCompanies(env, chatId, note = '', ui = null) {
   const { companies } = await loadBrain(env);
   const rows = companies.map((c, i) => [btn(
     `${c.enabled === false ? '⬜' : '✅'} ${c.name} (${(c.names || []).length})`,
     `brain_company:${i}`)]);
   rows.push([btn('➕ اضافه کردن شرکت', 'brain_add_company', 'success')]);
   rows.push([btn('🧠 برگشت به مغز', 'brain_menu'), btn('🏠 پنل', 'panel')]);
-  return send(env, chatId,
+  return showText(env, chatId,
     '🏢 <b>شرکت‌های مغز</b>\nروی هر شرکت بزن تا روشن/خاموشش کنی یا زیرمجموعه‌هاش رو کم و زیاد کنی 👇'
-    + (note ? `\n\n${note}` : ''), { inline_keyboard: rows });
+    + (note ? `\n\n${note}` : ''), { inline_keyboard: rows }, ui);
 }
-async function showBrainCompany(env, chatId, idx, note = '') {
+async function showBrainCompany(env, chatId, idx, note = '', ui = null) {
   const { companies } = await loadBrain(env);
   const c = companies[idx];
-  if (!c) return showBrainCompanies(env, chatId, '⚠️ این شرکت پیدا نشد.');
+  if (!c) return showBrainCompanies(env, chatId, '⚠️ این شرکت پیدا نشد.', ui);
   const rows = [
     [btn(c.enabled === false ? '✅ روشن کردن شرکت' : '⬜ خاموش کردن شرکت',
       `brain_company_toggle:${idx}`, c.enabled === false ? 'success' : 'danger')],
@@ -4925,24 +5036,25 @@ async function showBrainCompany(env, chatId, idx, note = '') {
     [btn('🗑 حذف کامل شرکت', `brain_company_del:${idx}`, 'danger')],
     [btn('🏢 برگشت به شرکت‌ها', 'brain_companies'), btn('🏠 پنل', 'panel')],
   ];
-  return send(env, chatId,
+  return showText(env, chatId,
     `🏢 <b>${escapeHtml(c.name)}</b> ${c.enabled === false ? '(خاموش)' : '(روشن)'}\n`
     + `<code>${escapeHtml(c.url)}</code>\n\nزیرمجموعه‌ها (${(c.names || []).length}) — روی هر اسم بزنی حذف می‌شه 👇`
-    + (note ? `\n\n${note}` : ''), { inline_keyboard: rows });
+    + (note ? `\n\n${note}` : ''), { inline_keyboard: rows }, ui);
 }
 
 async function handleBrainCallback(env, origin, cq) {
   const userId = cq.from.id;
   const chatId = cq.message?.chat?.id;
   const data = cq.data || '';
-  if (data === 'brain_menu') return showBrain(env, chatId);
+  const ui = uiOf(cq);
+  if (data === 'brain_menu') return showBrain(env, chatId, '', ui);
   if (data === 'brain_toggle') {
     const { state } = await loadBrain(env);
     state.enabled = state.enabled === false;
     await saveBrainState(env, state);
     return showBrain(env, chatId, state.enabled
       ? '✅ مغز روشن شد؛ چک بعدی حداکثر تا یک ساعت دیگه‌ست، یا «چک کن الان» رو بزن.'
-      : '⬜ مغز خاموش شد؛ فیلم‌های منتظر مگنت سر جاشون می‌مونن.');
+      : '⬜ مغز خاموش شد؛ فیلم‌های منتظر مگنت سر جاشون می‌مونن.', ui);
   }
   if (data === 'brain_check') {
     const out = await dispatchBrainCheck(env, origin, { manual: true });
@@ -4950,7 +5062,7 @@ async function handleBrainCallback(env, origin, cq) {
       ? `🔎 چک شروع شد (${out.pages} صفحه)؛ نتیجه تا چند دقیقه دیگه همین‌جا و توی صف میاد 👀`
       : out.reason === 'checking'
         ? '⏳ یه چک همین الان در حال انجامه؛ صبر کن نتیجه‌ش بیاد.'
-        : `❌ چک شروع نشد: <code>${escapeHtml(out.error || out.reason || '')}</code>`);
+        : `❌ چک شروع نشد: <code>${escapeHtml(out.error || out.reason || '')}</code>`, ui);
   }
   if (data === 'brain_cap') {
     const { state } = await loadBrain(env);
@@ -4960,18 +5072,18 @@ async function handleBrainCallback(env, origin, cq) {
     return showBrain(env, chatId,
       state.cap > 0
         ? `✅ سقف ایمنی شد <b>${state.cap}</b>؛ اضافه‌ها دور ریخته نمی‌شن و چک بعدی میان.`
-        : '✅ سقف برداشته شد؛ همه‌ی فیلم‌های پیدا‌شده میان توی صف منتظر مگنت.');
+        : '✅ سقف برداشته شد؛ همه‌ی فیلم‌های پیدا‌شده میان توی صف منتظر مگنت.', ui);
   }
-  if (data === 'brain_companies') return showBrainCompanies(env, chatId);
+  if (data === 'brain_companies') return showBrainCompanies(env, chatId, '', ui);
   if (data === 'brain_add_company') {
     const sess = { step: 'brain_add_company', chatId, data: freshData() };
     await saveSession(env, userId, sess);
     return ask(env, sess,
       '🏢 اسم شرکت و لینک صفحه‌ش توی ناتی‌بلاگ رو توی یه پیام بفرست:\n<code>اسم شرکت | https://www.naughtyblog.st/site/xxx/</code>',
-      cancelKeyboard());
+      cancelKeyboard(), ui);
   }
   let m = data.match(/^brain_company:(\d+)$/);
-  if (m) return showBrainCompany(env, chatId, Number(m[1]));
+  if (m) return showBrainCompany(env, chatId, Number(m[1]), '', ui);
   m = data.match(/^brain_company_toggle:(\d+)$/);
   if (m) {
     const { companies } = await loadBrain(env);
@@ -4981,7 +5093,7 @@ async function handleBrainCallback(env, origin, cq) {
       await saveBrainCompanies(env, companies);
     }
     return showBrainCompany(env, chatId, Number(m[1]),
-      c ? (c.enabled ? '✅ شرکت روشن شد.' : '⬜ شرکت خاموش شد؛ مغز دیگه چکش نمی‌کنه.') : '');
+      c ? (c.enabled ? '✅ شرکت روشن شد.' : '⬜ شرکت خاموش شد؛ مغز دیگه چکش نمی‌کنه.') : '', ui);
   }
   m = data.match(/^brain_company_del:(\d+)$/);
   if (m) {
@@ -4989,7 +5101,7 @@ async function handleBrainCallback(env, origin, cq) {
     const [gone] = companies.splice(Number(m[1]), 1);
     await saveBrainCompanies(env, companies);
     return showBrainCompanies(env, chatId,
-      gone ? `🗑 شرکت <b>${escapeHtml(gone.name)}</b> حذف شد.` : '');
+      gone ? `🗑 شرکت <b>${escapeHtml(gone.name)}</b> حذف شد.` : '', ui);
   }
   m = data.match(/^brain_name_del:(\d+):(\d+)$/);
   if (m) {
@@ -4998,7 +5110,7 @@ async function handleBrainCallback(env, origin, cq) {
     const gone = c?.names?.splice(Number(m[2]), 1)?.[0];
     if (c) await saveBrainCompanies(env, companies);
     return showBrainCompany(env, chatId, Number(m[1]),
-      gone ? `🗑 زیرمجموعه <b>${escapeHtml(gone)}</b> حذف شد.` : '');
+      gone ? `🗑 زیرمجموعه <b>${escapeHtml(gone)}</b> حذف شد.` : '', ui);
   }
   m = data.match(/^brain_name_add:(\d+)$/);
   if (m) {
@@ -5009,16 +5121,16 @@ async function handleBrainCallback(env, origin, cq) {
     await saveSession(env, userId, sess);
     return ask(env, sess,
       '📂 اسم زیرمجموعه رو دقیقاً همون‌طور که توی عنوان ناتی‌بلاگ میاد بفرست (با فاصله‌ها):',
-      cancelKeyboard());
+      cancelKeyboard(), ui);
   }
   m = data.match(/^brain_magnet:([A-Za-z0-9_-]{1,40})$/);
   if (m) {
     const draft = await loadDraft(env, m[1]).catch(() => null);
     if (!draft || draft.status === 'published') {
-      return send(env, chatId, '✅ این فیلم منتشر شده یا پیدا نشد.',
-        await panelKeyboardFor(env));
+      return showText(env, chatId, '✅ این فیلم منتشر شده یا پیدا نشد.',
+        await panelKeyboardFor(env), ui);
     }
-    if (!draft.waitingMagnet) return openQueueItem(env, origin, userId, chatId, draft.jobId, false);
+    if (!draft.waitingMagnet) return openQueueItem(env, origin, userId, chatId, draft.jobId, false, ui);
     const sess = await activateDraft(env, userId, chatId, draft, origin,
       { fromQueue: true, render: false });
     if (!sess?.data) return sess;
@@ -5032,7 +5144,7 @@ async function handleBrainCallback(env, origin, cq) {
       { inline_keyboard: [
         [btn('↩️ برگشت به پیش‌نمایش', 'edit_back', 'primary')],
         [btn('🧲 صف انتظار مگنت', 'magnet_list')],
-      ] });
+      ] }, ui);
   }
   return null;
 }
@@ -5117,11 +5229,12 @@ async function handleMagnetCallback(env, origin, cq) {
   const userId = cq.from.id;
   const chatId = cq.message?.chat?.id;
   const data = cq.data || '';
-  if (data === 'magnet_list') return showMagnetQueue(env, chatId);
+  const ui = uiOf(cq);
+  if (data === 'magnet_list') return showMagnetQueue(env, chatId, '', null, ui);
   if (data === 'magnet_select') {
     const sess = { step: 'magnet_select', chatId, magnetSelected: [], data: freshData() };
     await saveSession(env, userId, sess);
-    return showMagnetQueue(env, chatId, '', new Set());
+    return showMagnetQueue(env, chatId, '', new Set(), ui);
   }
   let m = data.match(/^magnet_toggle:([A-Za-z0-9_-]{1,40})$/);
   if (m) {
@@ -5131,21 +5244,21 @@ async function handleMagnetCallback(env, origin, cq) {
     await saveSession(env, userId, {
       step: 'magnet_select', chatId, magnetSelected: [...sel], data: freshData(),
     });
-    return showMagnetQueue(env, chatId, '', sel);
+    return showMagnetQueue(env, chatId, '', sel, ui);
   }
   if (data === 'magnet_delete_ask') {
     const sess = await loadSession(env, userId).catch(() => null);
     const sel = sess?.step === 'magnet_select' ? sess.magnetSelected || [] : [];
     if (!sel.length) {
       return showMagnetQueue(env, chatId,
-        '⚠️ اول حداقل یه فیلم رو تیک بزن ✅', new Set(sel));
+        '⚠️ اول حداقل یه فیلم رو تیک بزن ✅', new Set(sel), ui);
     }
-    return send(env, chatId,
+    return showText(env, chatId,
       `🗑 <b>${sel.length} فیلم</b> از صف انتظار مگنت حذف بشه؟\nمغز دیگه اینا رو دوباره نمیاره.`,
       { inline_keyboard: [
         [btn('✅ آره، حذف کن', 'magnet_delete_confirm', 'danger')],
         [btn('↩️ برگشت به انتخاب', 'magnet_select')],
-      ] });
+      ] }, ui);
   }
   if (data === 'magnet_delete_confirm') {
     const sess = await loadSession(env, userId).catch(() => null);
@@ -5153,18 +5266,18 @@ async function handleMagnetCallback(env, origin, cq) {
     const gone = await deleteMagnetDrafts(env, sel);
     await clearSession(env, userId).catch(() => {});
     return showMagnetQueue(env, chatId,
-      gone ? `🗑 <b>${gone} فیلم</b> حذف شد و مغز دیگه نمیارتشون ✅` : '⚠️ چیزی حذف نشد.');
+      gone ? `🗑 <b>${gone} فیلم</b> حذف شد و مغز دیگه نمیارتشون ✅` : '⚠️ چیزی حذف نشد.', null, ui);
   }
   m = data.match(/^magnet_del_one:([A-Za-z0-9_-]{1,40})$/);
   if (m) {
     const draft = await loadDraft(env, m[1]).catch(() => null);
-    if (!draft || !isWaitingMagnet(draft)) return showMagnetQueue(env, chatId);
-    return send(env, chatId,
+    if (!draft || !isWaitingMagnet(draft)) return showMagnetQueue(env, chatId, '', null, ui);
+    return showText(env, chatId,
       `🗑 این فیلم از صف انتظار مگنت حذف بشه؟\n🎬 <code>${escapeHtml(magnetItemLabel(draft))}</code>\nمغز دیگه نمیارتش.`,
       { inline_keyboard: [
         [btn('✅ آره، حذف کن', `magnet_del_one_confirm:${draft.jobId}`, 'danger')],
         [btn('🧲 برگشت به صف انتظار مگنت', 'magnet_list')],
-      ] });
+      ] }, ui);
   }
   m = data.match(/^magnet_del_one_confirm:([A-Za-z0-9_-]{1,40})$/);
   if (m) {
@@ -5172,7 +5285,7 @@ async function handleMagnetCallback(env, origin, cq) {
     const sess = await loadSession(env, userId).catch(() => null);
     if (sess?.draftJobId === m[1]) await clearSession(env, userId).catch(() => {});
     return showMagnetQueue(env, chatId,
-      gone ? '🗑 فیلم حذف شد و مغز دیگه نمیارتش ✅' : '⚠️ چیزی حذف نشد.');
+      gone ? '🗑 فیلم حذف شد و مغز دیگه نمیارتش ✅' : '⚠️ چیزی حذف نشد.', null, ui);
   }
   return null;
 }
@@ -5181,21 +5294,22 @@ async function handleQueueCallback(env, origin, cq) {
   const userId = cq.from.id;
   const chatId = cq.message?.chat?.id;
   const data = cq.data || '';
-  if (data === 'queue_list') return showQueue(env, chatId);
-  if (data === 'queue_settings') return showQueueSettings(env, chatId);
+  const ui = uiOf(cq);
+  if (data === 'queue_list') return showQueue(env, chatId, '', ui);
+  if (data === 'queue_settings') return showQueueSettings(env, chatId, '', ui);
   const wmMatch = data.match(/^wm_(off|retry)_draft:([A-Za-z0-9_-]{1,40})$/);
   if (wmMatch) {
     const draft = await loadDraft(env, wmMatch[2]).catch(() => null);
     if (!draft || draft.status === 'published') {
-      return send(env, chatId, '✅ این فیلم قبلاً منتشر شده یا پیدا نشد.',
-        await panelKeyboardFor(env));
+      return showText(env, chatId, '✅ این فیلم قبلاً منتشر شده یا پیدا نشد.',
+        await panelKeyboardFor(env), ui);
     }
     if (wmMatch[1] === 'off') {
-      return turnOffDraftWatermark(env, origin, userId, chatId, draft);
+      return turnOffDraftWatermark(env, origin, userId, chatId, draft, ui);
     }
     const dataSnap = draftDataSnapshot(draft);
     if (!watermarkOn(dataSnap)) {
-      return turnOffDraftWatermark(env, origin, userId, chatId, draft);
+      return turnOffDraftWatermark(env, origin, userId, chatId, draft, ui);
     }
     const out = await ensureDraftWatermark(env, origin, draft,
       { data: dataSnap, userId, chatId, force: true });
@@ -5204,13 +5318,12 @@ async function handleQueueCallback(env, origin, cq) {
       if (fresh.pendingPublish) {
         return executeStoredPending(env, origin, fresh, userId, chatId);
       }
-      await send(env, chatId, '💧✅ واترمارک کاور آماده شد.');
-      return openQueueItem(env, origin, userId, chatId, fresh.jobId, true);
+      return openQueueItem(env, origin, userId, chatId, fresh.jobId, true, ui, '💧✅ واترمارک کاور آماده شد.');
     }
     return sendWatermarkWait(env, chatId, fresh.jobId, {
       error: out.status === 'failed' ? out.error : '',
       pending: !!fresh.pendingPublish,
-      action: fresh.pendingPublish?.action,
+      action: fresh.pendingPublish?.action, ui,
     });
   }
   if (data.startsWith('queue_pause:')) {
@@ -5221,8 +5334,8 @@ async function handleQueueCallback(env, origin, cq) {
       ? '⏸ انتشار زمان‌بندی‌شده متوقف شد؛ هیچ پستی خودکار منتشر نمی‌شه.'
       : '▶️ انتشار زمان‌بندی‌شده ادامه پیدا کرد؛ موردهای سررسیدشده یکی‌یکی منتشر می‌شن.';
     return data.endsWith(':settings')
-      ? showQueueSettings(env, chatId, note)
-      : showQueue(env, chatId, note);
+      ? showQueueSettings(env, chatId, note, ui)
+      : showQueue(env, chatId, note, ui);
   }
   const intMatch = data.match(/^queue_int:(30|60|120|180)$/);
   if (intMatch) {
@@ -5232,7 +5345,7 @@ async function handleQueueCallback(env, origin, cq) {
     const moved = await rescheduleQueue(env);
     return showQueueSettings(env, chatId,
       `✅ فاصله انتشار شد <b>${intervalLabel(settings.intervalMin)}</b>.` +
-      (moved.length ? `\n${movedText(moved)}` : '\nاز مورد بعدی همین فاصله اعمال می‌شه.'));
+      (moved.length ? `\n${movedText(moved)}` : '\nاز مورد بعدی همین فاصله اعمال می‌شه.'), ui);
   }
   const startMatch = data.match(/^queue_start:(next|\d{10,})$/);
   if (startMatch) {
@@ -5241,45 +5354,45 @@ async function handleQueueCallback(env, origin, cq) {
       settings.startAt = null;
       await saveQueueSettings(env, settings);
       return showQueueSettings(env, chatId,
-        '✅ شروع صف شد «از اسلات بعدی»؛ اسلات‌های فعلی سر جاشون موندن.');
+        '✅ شروع صف شد «از اسلات بعدی»؛ اسلات‌های فعلی سر جاشون موندن.', ui);
     }
     settings.startAt = Number(startMatch[1]);
     await saveQueueSettings(env, settings);
     const moved = await rescheduleQueue(env);
     return showQueueSettings(env, chatId,
       `✅ شروع صف: <b>${tehranDayLabel(settings.startAt)} ساعت ${tehranHHMM(settings.startAt)} تهران</b>.` +
-      (moved.length ? `\n${movedText(moved)}` : ''));
+      (moved.length ? `\n${movedText(moved)}` : ''), ui);
   }
   const openMatch = data.match(/^queue_(open|force):([A-Za-z0-9_-]{1,40})$/);
   if (openMatch) {
     return openQueueItem(env, origin, userId, chatId, openMatch[2],
-      openMatch[1] === 'force');
+      openMatch[1] === 'force', ui);
   }
   const pubMatch = data.match(/^queue_pubdraft:([A-Za-z0-9_-]{1,40})$/);
   if (pubMatch) {
     const draft = await loadDraft(env, pubMatch[1]).catch(() => null);
     if (!draft || draft.status === 'published') {
-      return send(env, chatId, '✅ این فیلم قبلاً منتشر شده یا پیدا نشد.',
-        await panelKeyboardFor(env));
+      return showText(env, chatId, '✅ این فیلم قبلاً منتشر شده یا پیدا نشد.',
+        await panelKeyboardFor(env), ui);
     }
     if (!draft.publishData && !draft.pendingPublish) {
-      return openQueueItem(env, origin, userId, chatId, draft.jobId, false);
+      return openQueueItem(env, origin, userId, chatId, draft.jobId, false, ui);
     }
     const out = await publishQueuedDraft(env, draft, Date.now(), {
       origin, userId, chatId, action: 'now',
     });
     if (out.skipped) {
-      return send(env, chatId, '⏳ این پست همین الان در حال انتشاره.',
-        { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] });
+      return showText(env, chatId, '⏳ این پست همین الان در حال انتشاره.',
+        { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] }, ui);
     }
-    return showQueue(env, chatId);
+    return showQueue(env, chatId, '', ui);
   }
   const coverMatch = data.match(/^cover_(retry|replace):([A-Za-z0-9_-]{1,40})$/);
   if (coverMatch) {
     const draft = await loadDraft(env, coverMatch[2]).catch(() => null);
     if (!draft || draft.status === 'published') {
-      return send(env, chatId, '✅ این فیلم قبلاً منتشر شده یا پیدا نشد.',
-        await panelKeyboardFor(env));
+      return showText(env, chatId, '✅ این فیلم قبلاً منتشر شده یا پیدا نشد.',
+        await panelKeyboardFor(env), ui);
     }
     if (coverMatch[1] === 'replace') {
       const sess = await activateDraft(env, userId, chatId, draft, origin,
@@ -5292,7 +5405,7 @@ async function handleQueueCallback(env, origin, cq) {
         { inline_keyboard: [
           [btn('↩️ برگشت به پیش‌نمایش', 'edit_back', 'primary')],
           [btn('🗓 صف انتشار', 'queue_list')],
-        ] });
+        ] }, ui);
     }
     // Legacy «تلاش دوباره پردازش کاور» buttons: processing is gone, so
     // a stored choice executes instantly; otherwise reopen the item.
@@ -5300,7 +5413,7 @@ async function handleQueueCallback(env, origin, cq) {
       const pending = draft.pendingPublish;
       await executeStoredPending(env, origin, draft,
         pending.userId || userId, pending.chatId || chatId);
-      return showQueue(env, chatId);
+      return showQueue(env, chatId, '', ui);
     }
     return openQueueItem(env, origin, userId, chatId, draft.jobId, false);
   }
@@ -5312,9 +5425,17 @@ async function handleCallback(env, origin, cq, ctx) {
   const userId = cq.from.id;
   const chatId = cq.message?.chat?.id;
   const data = cq.data || '';
+  const ui = uiOf(cq);
   await tg(env, 'answerCallbackQuery', { callback_query_id: cq.id }).catch(() => {});
 
-  if (data === 'help') return send(env, chatId, HELP, await panelKeyboardFor(env));
+  if (data === 'help') return showText(env, chatId, HELP, await panelKeyboardFor(env), ui);
+  if (data === 'nb_add') {
+    const sess = { step: 'nb_add', chatId, data: freshData() };
+    await saveSession(env, userId, sess);
+    return ask(env, sess,
+      '➕ <b>ساخت پست از ناتی‌بلاگ</b>\nلینک پست فیلم رو از ناتی‌بلاگ بفرست:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>\n\nاطلاعات و کاورش رو خودم درمیارم و فیلم مستقیم می‌ره توی «🧲 صف انتظار مگنت»؛ اونجا فقط مگنت رو می‌دی 👀',
+      cancelKeyboard(), ui);
+  }
   if (data.startsWith('brain_')) {
     const out = await handleBrainCallback(env, origin, cq);
     if (out) return out;
@@ -5344,17 +5465,17 @@ async function handleCallback(env, origin, cq, ctx) {
 
   if (data === 'nb_new' || data === 'nb_new_force' || data === 'nb_force') {
     // Stage-1 entry points removed; old buttons just explain the flow.
-    return nbHint(env, chatId);
+    return nbHint(env, chatId, ui);
   }
 
   if (data === 'nb_retry') {
     const cur = await loadSession(env, userId);
     if (!cur?.auto?.nbUrl) {
-      return send(env, chatId,
+      return showText(env, chatId,
         '⚠️ پیش‌نمایش فعالی با لینک ناتی‌بلاگ پیدا نشد؛ لینک + مگنت رو به دانلودر بده تا پیش‌نمایش بیاد.',
-        await panelKeyboardFor(env));
+        await panelKeyboardFor(env), ui);
     }
-    return retryNbExtract(env, origin, userId, chatId, cur);
+    return retryNbExtract(env, origin, userId, chatId, cur, ui);
   }
 
   const attachMatch = data.match(/^(?:draft_attach|da):([A-Za-z0-9_-]{1,40}):([A-Za-z0-9_-]{1,64})$/);
@@ -5362,10 +5483,10 @@ async function handleCallback(env, origin, cq, ctx) {
     const draft = await loadDraft(env, attachMatch[1]);
     const rec = await loadMetaRec(env, attachMatch[2]);
     if (!draft || !rec) {
-      return send(env, chatId, '⚠️ پیش‌نویس یا اطلاعات فیلم پیدا نشد؛ شاید منقضی شده.', await panelKeyboardFor(env));
+      return showText(env, chatId, '⚠️ پیش‌نویس یا اطلاعات فیلم پیدا نشد؛ شاید منقضی شده.', await panelKeyboardFor(env), ui);
     }
     if (draft.status === 'published') {
-      return send(env, chatId, '✅ این فیلم قبلاً منتشر شده؛ پیش‌نویسش دوباره باز نمی‌شه.', await panelKeyboardFor(env));
+      return showText(env, chatId, '✅ این فیلم قبلاً منتشر شده؛ پیش‌نویسش دوباره باز نمی‌شه.', await panelKeyboardFor(env), ui);
     }
     draft.meta = rec.meta;
     draft.filmKey = rec.filmKey;
@@ -5377,62 +5498,62 @@ async function handleCallback(env, origin, cq, ctx) {
     if (!rec.draftJobId) { rec.draftJobId = draft.jobId; await saveMetaRec(env, rec).catch(() => {}); }
     const cur = await loadSession(env, userId);
     if (cur && cur.draftJobId === draft.jobId) {
-      await send(env, chatId, '📌 اطلاعات و کاور فیلم به پیش‌نویس چسبید ✅');
-      return activateDraft(env, userId, chatId, draft, origin);
+      return activateDraft(env, userId, chatId, draft, origin,
+        { ui, notice: '📌 اطلاعات و کاور فیلم به پیش‌نویس چسبید ✅' });
     }
-    return send(env, chatId,
+    return showText(env, chatId,
       '📌 اطلاعات و کاور فیلم به پیش‌نویس چسبید ✅\nبرای دیدن پیش‌نمایش قابل ویرایش دکمه زیر رو بزن 👇',
       { inline_keyboard: [
         [btn('✏️ ادامه ساخت پست', `draft_resume:${draft.jobId}`, 'primary')],
-      ] });
+      ] }, ui);
   }
 
   const watchMatch = data.match(/^cover_watch_(\w+)$/);
   if (watchMatch) {
     const raw = await storageFor(env).get(coverJobKey(watchMatch[1]));
-    if (!raw) return send(env, chatId, '⚠️ این درخواست قدیمی شده؛ دوباره /cover رو بزن.', await panelKeyboardFor(env));
+    if (!raw) return showText(env, chatId, '⚠️ این درخواست قدیمی شده؛ دوباره /cover رو بزن.', await panelKeyboardFor(env), ui);
     const job = JSON.parse(raw);
     const list = await loadWatches(env);
     if (!list.some((w) => w.id === job.id)) {
       list.push({ ...job, lastCheckAt: Date.now() });
       await saveWatches(env, list);
     }
-    return send(env, chatId,
+    return showText(env, chatId,
       '👀 چشم؛ این فیلم رو زیر نظر گرفتم. هر ۶ ساعت هر ۴ سایت رو چک می‌کنم و به محض اومدن آلبوم، لینکش رو همین‌جا برات می‌فرستم.',
-      await panelKeyboardFor(env));
+      await panelKeyboardFor(env), ui);
   }
 
   const draftMatch = data.match(/^draft_(resume|force):([A-Za-z0-9_-]{1,40})$/);
   if (draftMatch) {
     const draft = await loadDraft(env, draftMatch[2]);
     if (!draft) {
-      return send(env, chatId,
+      return showText(env, chatId,
         '⚠️ این پیش‌نویس پیدا نشد؛ شاید منقضی شده یا چند ثانیه دیگه می‌رسه. یه بار دیگه دکمه رو بزن.',
-        await panelKeyboardFor(env));
+        await panelKeyboardFor(env), ui);
     }
     if (draft.status === 'published') {
-      return send(env, chatId, '✅ این فیلم قبلاً منتشر شده؛ پیش‌نویسش دوباره باز نمی‌شه.', await panelKeyboardFor(env));
+      return showText(env, chatId, '✅ این فیلم قبلاً منتشر شده؛ پیش‌نویسش دوباره باز نمی‌شه.', await panelKeyboardFor(env), ui);
     }
     const cur = await loadSession(env, userId);
     if (cur && cur.draftJobId === draft.jobId) {
-      return send(env, chatId, '✏️ همین پیش‌نویس الان در حال ساخته؛ از همون مرحله‌ای که بودی ادامه بده.');
+      return showText(env, chatId, '✏️ همین پیش‌نویس الان در حال ساخته؛ از همون مرحله‌ای که بودی ادامه بده.', null, ui);
     }
     if (cur && draftMatch[1] !== 'force') {
-      return send(env, chatId,
+      return showText(env, chatId,
         '⚠️ الان یه ساخت پست دیگه در جریانه. اگه پیش‌نویس خودکار رو باز کنی، اون ساخت نیمه‌کاره پاک می‌شه. مطمئنی؟',
         { inline_keyboard: [
           [btn('✅ آره، پیش‌نویس رو باز کن', `draft_force:${draft.jobId}`, 'danger')],
           [btn('🏠 پنل', 'panel')],
-        ] });
+        ] }, ui);
     }
-    return activateDraft(env, userId, chatId, draft, origin);
+    return activateDraft(env, userId, chatId, draft, origin, { ui });
   }
 
   if (data === 'restart') {
     const cur = await loadSession(env, userId);
     if (cur && cur.draftJobId) {
       const draft = await loadDraft(env, cur.draftJobId);
-      if (draft && draft.status !== 'published') return activateDraft(env, userId, chatId, draft, origin);
+      if (draft && draft.status !== 'published') return activateDraft(env, userId, chatId, draft, origin, { ui });
     }
   }
   if (data === 'new' || data === 'restart') {
@@ -5443,7 +5564,7 @@ async function handleCallback(env, origin, cq, ctx) {
   }
 
   const sess = await loadSession(env, userId);
-  if (!sess) return showPanel(env, chatId);
+  if (!sess) return showPanel(env, chatId, ui);
   sess.chatId = chatId;
   const d = sess.data;
   const editKb = (kb) => tg(env, 'editMessageReplyMarkup', {
@@ -5456,18 +5577,19 @@ async function handleCallback(env, origin, cq, ctx) {
   const goEditStep = async (step, text) => {
     sess.step = step;
     await saveSession(env, userId, sess);
-    return ask(env, sess, text, editBackKb);
+    return ask(env, sess, text, editBackKb, ui);
   };
 
   switch (data) {
     case 'cancel':
       await clearSession(env, userId);
-      await send(env, chatId, '❌ ساخت پست لغو شد.');
-      return showPanel(env, chatId);
+      return showText(env, chatId,
+        '❌ ساخت پست لغو شد.\n\n😈 <b>ربات پست‌ساز جانفدا</b>\n\nبرای ساخت پست جدید دکمه زیر رو بزن 👇',
+        await panelKeyboardFor(env), ui);
 
     // ---- Phase 2 editable preview buttons ----
     case 'edit_back':
-      return updateEditPreviewCaption(env, origin, userId, sess);
+      return updateEditPreviewCaption(env, origin, userId, sess, ui);
 
     case 'edit_cover':
       return goEditStep('edit_cover',
@@ -5496,7 +5618,7 @@ async function handleCallback(env, origin, cq, ctx) {
     case 'edit_new':
       d.newRelease = !(d.newRelease !== false);
       await syncMetaFromSession(env, userId, sess);
-      return updateEditPreviewCaption(env, origin, userId, sess);
+      return updateEditPreviewCaption(env, origin, userId, sess, ui);
 
     case 'edit_spoiler': {
       d.spoiler = !d.spoiler;
@@ -5519,8 +5641,9 @@ async function handleCallback(env, origin, cq, ctx) {
           return;
         } catch (e) {
           if (!/not modified/i.test(e.message)) {
-            await send(env, chatId,
-              `⚠️ سانسور پیش‌نمایش عوض نشد ولی برای انتشار ثبت شد: <b>${d.spoiler ? 'روشن 🙈' : 'خاموش'}</b>\n🔍 <code>${escapeHtml(e.message)}</code>`);
+            await showText(env, chatId,
+              `⚠️ سانسور پیش‌نمایش عوض نشد ولی برای انتشار ثبت شد: <b>${d.spoiler ? 'روشن 🙈' : 'خاموش'}</b>\n🔍 <code>${escapeHtml(e.message)}</code>`,
+              kb, ui);
           }
           sess.step = 'edit_preview';
           await saveSession(env, userId, sess);
@@ -5530,9 +5653,10 @@ async function handleCallback(env, origin, cq, ctx) {
       // Text-only preview: toggle is recorded; applies once a cover exists.
       sess.step = 'edit_preview';
       await saveSession(env, userId, sess);
-      if (sess.previewMsgId) await editKb(kb);
-      return send(env, chatId,
-        `🙈 سانسور کاور: <b>${d.spoiler ? 'روشن' : 'خاموش'}</b>${sess.previewIsPhoto ? '' : ' (پیش‌نمایش متنیه؛ وقتی کاور بیاد اعمال می‌شه)'}`);
+      if (sess.previewMsgId || ui) return editKb(kb);
+      return showText(env, chatId,
+        `🙈 سانسور کاور: <b>${d.spoiler ? 'روشن' : 'خاموش'}</b> (پیش‌نمایش متنیه؛ وقتی کاور بیاد اعمال می‌شه)`,
+        kb, ui);
     }
 
     case 'edit_watermark': {
@@ -5549,7 +5673,7 @@ async function handleCallback(env, origin, cq, ctx) {
         if (sess.draftJobId) {
           const draft = await loadDraft(env, sess.draftJobId).catch(() => null);
           if (draft?.pendingPublish) {
-            return turnOffDraftWatermark(env, origin, userId, chatId, draft);
+            return turnOffDraftWatermark(env, origin, userId, chatId, draft, ui);
           }
         }
         if (sess.pendingPublish === 'now') {
@@ -5558,19 +5682,18 @@ async function handleCallback(env, origin, cq, ctx) {
           return publishSession(env, origin, userId, chatId, sess, cq.message,
             { authoritative: !!(sess.editFlow || sess.auto) });
         }
-        await send(env, chatId,
-          '💧 واترمارک خاموش شد؛ کاور اصلی بدون واترمارک آنی استفاده می‌شه ✅');
+        var wmNotice = '💧 واترمارک خاموش شد؛ کاور اصلی آنی استفاده می‌شه ✅';
       } else {
         const out = await ensureSessionWatermark(env, origin, userId, sess)
           .catch(() => null);
-        await send(env, chatId, out?.status === 'ready'
+        var wmNotice = out?.status === 'ready'
           ? '💧 واترمارک روشن شد و کاور واترمارک‌دار آماده‌ست ✅'
-          : '💧 واترمارک روشن شد؛ پردازشش شروع شد و وقتی آماده شد روی پیش‌نمایش می‌شینه. اگه گیر کرد، همین دکمه رو خاموش کن تا آنی ادامه بدیم 👀');
+          : '💧 واترمارک روشن شد؛ پردازشش شروع شد. اگه گیر کرد، همین دکمه رو خاموش کن تا آنی ادامه بدیم 👀';
       }
       if (sess.editFlow || sess.auto) {
-        return renderEditPreview(env, origin, userId, sess, { forceNew: true });
+        return renderEditPreview(env, origin, userId, sess, { ui, notice: wmNotice });
       }
-      return startProcessing(env, origin, userId, sess);
+      return startProcessing(env, origin, userId, sess, ui);
     }
 
     case 'wm_off_continue': {
@@ -5578,7 +5701,7 @@ async function handleCallback(env, origin, cq, ctx) {
       await syncMetaFromSession(env, userId, sess);
       if (sess.draftJobId) {
         const draft = await loadDraft(env, sess.draftJobId).catch(() => null);
-        if (draft) return turnOffDraftWatermark(env, origin, userId, chatId, draft);
+        if (draft) return turnOffDraftWatermark(env, origin, userId, chatId, draft, ui);
       }
       sess.pendingPublish = null;
       await saveSession(env, userId, sess);
@@ -5595,7 +5718,7 @@ async function handleCallback(env, origin, cq, ctx) {
         ? await loadDraft(env, sess.draftJobId).catch(() => null) : null;
       if (watermarkReady(d, draft, sess)) {
         if (draft?.pendingPublish) {
-          return executeStoredPending(env, origin, draft, userId, chatId);
+          return executeStoredPending(env, origin, draft, userId, chatId, { ui });
         }
         if (sess.pendingPublish === 'now') {
           sess.pendingPublish = null;
@@ -5603,13 +5726,13 @@ async function handleCallback(env, origin, cq, ctx) {
           return publishSession(env, origin, userId, chatId, sess, cq.message,
             { authoritative: !!(sess.editFlow || sess.auto) });
         }
-        await send(env, chatId, '💧✅ واترمارک کاور آماده شد.');
         return (sess.editFlow || sess.auto)
-          ? renderEditPreview(env, origin, userId, sess, { forceNew: true })
-          : startProcessing(env, origin, userId, sess);
+          ? renderEditPreview(env, origin, userId, sess,
+            { ui, notice: '💧✅ واترمارک کاور آماده شد.' })
+          : startProcessing(env, origin, userId, sess, ui);
       }
       return sendWatermarkWait(env, chatId, sess.draftJobId || '', {
-        error: out.status === 'failed' ? out.error : '',
+        ui, error: out.status === 'failed' ? out.error : '',
         pending: !!(draft?.pendingPublish || sess.pendingPublish),
         action: draft?.pendingPublish?.action || sess.pendingPublish,
       });
@@ -5629,7 +5752,7 @@ async function handleCallback(env, origin, cq, ctx) {
         }
       }
       if (linksComplete(sess.data)) {
-        if (sess.draftJobId) return showPublishChoice(env, chatId, sess);
+        if (sess.draftJobId) return showPublishChoice(env, chatId, sess, ui);
         return publishSession(env, origin, userId, chatId, sess, cq.message,
           { authoritative: true });
       }
@@ -5638,12 +5761,13 @@ async function handleCallback(env, origin, cq, ctx) {
       sess.step = 'edit_preview';
       await saveSession(env, userId, sess);
       const filename = sess.auto?.filename || filmFilename(d.stars, d.title, '');
-      return send(env, chatId,
+      return showText(env, chatId,
         '✅ <b>اطلاعات فیلم ذخیره شد</b>\n' +
         (filename ? `🎞 اسم فایل فیلم:\n<code>${escapeHtml(filename)}</code>\n\n` : '') +
         'قدم بعدی: مگنت فیلم رو همراه با <b>همون لینک ناتی‌بلاگ</b> به ربات دانلودر بده؛ ' +
         'وقتی خروجی‌ها آماده شدن، لینک‌ها خودکار به همین پیش‌نمایش می‌چسبن و پیش‌نمایش نهایی برای انتشار میاد 👀\n' +
-        'تا اون موقع با دکمه‌های پیش‌نمایش می‌تونی هر مشخصاتی رو ویرایش کنی.');
+        'تا اون موقع با دکمه‌های پیش‌نمایش می‌تونی هر مشخصاتی رو ویرایش کنی.',
+        editPreviewKeyboard(d, linksComplete(d), previewOpts(sess)), ui);
     }
 
     case 'queue_choice_now':
@@ -5661,9 +5785,9 @@ async function handleCallback(env, origin, cq, ctx) {
         if (freshDraft) sess.data = hydrateDataLinks(sess.data, freshDraft);
       }
       if (!linksComplete(sess.data) || !sess.draftJobId) {
-        return send(env, chatId,
+        return showText(env, chatId,
           '⚠️ لینک‌های فیلم کامل نیست؛ اول هر چهار لینک باید برسه.',
-          { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] });
+          { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] }, ui);
       }
       return scheduleSession(env, origin, userId, chatId, sess, cq.message);
 
@@ -5680,14 +5804,13 @@ async function handleCallback(env, origin, cq, ctx) {
       }
       sess.scheduledAt = null;
       await saveSession(env, userId, sess);
-      await send(env, chatId,
-        '↩️ زمان‌بندی لغو شد؛ فیلم برگشت به «منتظر تأیید» توی صف و خودکار منتشر نمی‌شه.');
-      return updateEditPreviewCaption(env, origin, userId, sess);
+      return renderEditPreview(env, origin, userId, sess, { ui,
+        notice: '↩️ زمان‌بندی لغو شد؛ فیلم برگشت به «منتظر تأیید» و خودکار منتشر نمی‌شه.' });
     }
 
     case 'skip_cover':
       d.coverFileId = '';
-      return goNewRelease(env, userId, sess);
+      return goNewRelease(env, userId, sess, ui);
 
     case 'spoiler_toggle':
       d.spoiler = !d.spoiler;
@@ -5695,7 +5818,7 @@ async function handleCallback(env, origin, cq, ctx) {
       return editKb(coverOptionsKeyboard(d.spoiler));
 
     case 'cover_done':
-      return goNewRelease(env, userId, sess);
+      return goNewRelease(env, userId, sess, ui);
 
     case 'wm_tl': case 'wm_tr': case 'wm_bl': case 'wm_br':
       d.wmPos = data.slice(3);
@@ -5704,7 +5827,7 @@ async function handleCallback(env, origin, cq, ctx) {
 
     case 'wm_done':
     case 'skip_wm':
-      return goNewRelease(env, userId, sess);
+      return goNewRelease(env, userId, sess, ui);
 
     case 'new_toggle':
       d.newRelease = !d.newRelease;
@@ -5712,95 +5835,158 @@ async function handleCallback(env, origin, cq, ctx) {
       return editKb(newReleaseKeyboard(d.newRelease));
 
     case 'new_done':
-      return goStudio(env, userId, sess);
+      return goStudio(env, userId, sess, ui);
 
     case 'skip_studio':
       d.studio = '';
-      return goSeries(env, userId, sess);
+      return goSeries(env, userId, sess, ui);
 
     case 'skip_series':
       d.series = '';
-      return goTitle(env, userId, sess);
+      return goTitle(env, userId, sess, ui);
 
     case 'skip_title':
       d.title = '';
-      return goDate(env, userId, sess);
+      return goDate(env, userId, sess, ui);
 
     case 'skip_date':
       d.date = '';
-      return goStars(env, userId, sess);
+      return goStars(env, userId, sess, ui);
 
     case 'skip_stars':
       d.stars = [];
-      return goQuality(env, userId, sess);
+      return goQuality(env, userId, sess, ui);
 
     case 'skip_quality':
       d.qualityMode = '';
       d.downloads = [];
-      return goShot(env, userId, sess);
+      return goShot(env, userId, sess, ui);
 
     case 'quality_single':
     case 'quality_multi': {
       d.qualityMode = data === 'quality_multi' ? 'multi' : 'single';
       await saveSession(env, userId, sess);
       const label = d.qualityMode === 'multi' ? 'چندکیفیت 🎞🎞' : 'تک‌کیفیت 🎞';
-      await send(env, chatId, `✅ ${label} انتخاب شد.`);
-      return goShot(env, userId, sess);
+      return goShot(env, userId, sess, ui);
     }
 
     case 'skip_shot':
       d.screenshots = '';
-      return goTeaser(env, userId, sess);
+      return goTeaser(env, userId, sess, ui);
 
     case 'skip_teaser':
       d.teaser = '';
-      return afterTeaser(env, userId, sess);
+      return afterTeaser(env, userId, sess, ui);
 
     case 'skip_dl_label':
       // No (more) qualities.
-      return goNote(env, userId, sess);
+      return goNote(env, userId, sess, ui);
 
     case 'skip_dl_file':
       d.pendingFile = '';
-      return goDlDirect(env, userId, sess);
+      return goDlDirect(env, userId, sess, ui);
 
     case 'skip_dl_direct':
       d.pendingDirect = '';
-      return finishQuality(env, userId, sess);
+      return finishQuality(env, userId, sess, ui);
 
     case 'dl_more':
-      return goDlLabel(env, userId, sess, false);
+      return goDlLabel(env, userId, sess, false, ui);
 
     case 'dl_done':
       if (!d.downloads.length) {
-        return ask(env, sess, '⚠️ هنوز هیچ کیفیتی ثبت نشده؛ اول برچسب کیفیت رو بفرست.', skipKeyboard('skip_dl_label'));
+        return ask(env, sess, '⚠️ هنوز هیچ کیفیتی ثبت نشده؛ اول برچسب کیفیت رو بفرست.', skipKeyboard('skip_dl_label'), ui);
       }
-      return goNote(env, userId, sess);
+      return goNote(env, userId, sess, ui);
 
     case 'skip_note':
       d.note = '';
-      return startProcessing(env, origin, userId, sess);
+      return startProcessing(env, origin, userId, sess, ui);
 
     case 'retry_preview':
       if (sess.editFlow || sess.auto) {
-        return renderEditPreview(env, origin, userId, sess, { forceNew: true });
+        return renderEditPreview(env, origin, userId, sess, { ui });
       }
-      return startProcessing(env, origin, userId, sess);
+      return startProcessing(env, origin, userId, sess, ui);
 
     case 'publish':
       return publishSession(env, origin, userId, chatId, sess, cq.message, {});
 
     default:
-      return showPanel(env, chatId);
+      return showPanel(env, chatId, ui);
   }
 }
 
-async function afterTeaser(env, userId, sess) {
+async function afterTeaser(env, userId, sess, ui = null) {
   const d = sess.data;
-  if (!d.qualityMode) return goNote(env, userId, sess); // downloads skipped
-  if (d.qualityMode === 'multi') return goDlLabel(env, userId, sess, true);
+  if (!d.qualityMode) return goNote(env, userId, sess, ui); // downloads skipped
+  if (d.qualityMode === 'multi') return goDlLabel(env, userId, sess, true, ui);
   d.pendingLabel = '';
-  return goDlFile(env, userId, sess);
+  return goDlFile(env, userId, sess, ui);
+}
+
+// Carter 2026-12-20: manual add from NaughtyBlog. Tap the panel
+// button, send the link, extraction runs (existing nb_extract runner
+// path, captcha diag + retry, no bypass) and the film goes straight
+// into «🧲 صف انتظار مگنت» like a brain-found film — no ثبت stage.
+async function manualNbAdd(env, origin, userId, chatId, nbUrl) {
+  const filmKey = await filmKeyFromNbUrl(nbUrl);
+  const drafts = await listQueueDrafts(env, { includePublished: true })
+    .catch(() => []);
+  const dup = drafts.find((d) => d.filmKey === filmKey);
+  const rec = await loadMetaRec(env, filmKey).catch(() => null);
+  if (dup || rec?.status === 'published') {
+    const where = (!dup || dup.status === 'published'
+      || rec?.status === 'published')
+      ? 'قبلاً منتشر شده ✅'
+      : isWaitingMagnet(dup)
+        ? 'همین الان توی «🧲 صف انتظار مگنت» هست 🧲'
+        : 'همین الان توی «🗓 صف انتشار» هست 🗓';
+    return showText(env, chatId,
+      `⚠️ این فیلم تکراریه؛ ${where}\nدوباره اضافه‌ش نمی‌کنم که صف شلوغ نشه.`,
+      { inline_keyboard: [
+        [btn('🧲 صف انتظار مگنت', 'magnet_list', 'primary'),
+         btn('🗓 صف انتشار', 'queue_list', 'primary')],
+        [btn('🏠 پنل', 'panel')],
+      ] });
+  }
+  const jobId = 'nb' + filmKey;
+  const draft = {
+    jobId,
+    links: { screenshot: '', teaser: '', video: '', direct: '' },
+    title: '', label: '', filmKey, nbUrl, meta: null,
+    metaStatus: 'extracting', metaError: '', attachCandidates: [],
+    waitingMagnet: true, brainCompany: '', brainSub: '', manualNb: true,
+    publishState: '', scheduledAt: null, publishError: '', publishData: null,
+    captchaAttempts: 0, captchaNextAt: null, captchaExhausted: false,
+    metaFailedAt: null, status: 'waiting_magnet', notified: true,
+    claimedBy: null, createdAt: Date.now(),
+  };
+  await saveDraft(env, draft);
+  const out = await extractMeta(env, origin, nbUrl, {
+    purpose: 'manual_nb', draftJobId: jobId, userId, chatId,
+  }).catch(() => null);
+  if (out?.status === 'ok' && out.rec?.meta) {
+    draft.meta = out.rec.meta;
+    draft.metaStatus = 'ok';
+    if (out.rec.meta.title) draft.title = out.rec.meta.title;
+    await saveDraft(env, draft);
+    await ensureDraftWatermark(env, origin, draft).catch(() => null);
+    return showMagnetQueue(env, chatId,
+      `✅ فیلم با اطلاعات کامل رفت توی صف انتظار مگنت: <b>${escapeHtml(magnetItemLabel(draft))}</b>\nبازش کن و «🧲 دادن مگنت» رو بزن؛ دانلود خودش شروع می‌شه 👀`);
+  }
+  if (out?.status === 'failed') {
+    draft.metaStatus = 'failed';
+    draft.metaError = (out.diag || []).join(' | ').slice(0, 500);
+    draft.metaFailedAt = Date.now();
+    draft.captchaNextAt = Date.now() + CAPTCHA_RETRY_MS;
+    await saveDraft(env, draft);
+    return showMagnetQueue(env, chatId,
+      '⚠️ فیلم رفت توی صف انتظار مگنت ولی اطلاعاتش از ناتی‌بلاگ خونده نشد (کپچای سایت). ' +
+      'بازش کن؛ دکمه‌ی «🔁 تلاش دوباره خواندن ناتی‌بلاگ» هست و خودم هم هر ۳ ساعت دوباره چک می‌کنم 👀');
+  }
+  return showMagnetQueue(env, chatId,
+    '⏳ فیلم رفت توی صف انتظار مگنت و دارم اطلاعاتش رو از ناتی‌بلاگ می‌خونم؛ حدود یک دقیقه دیگه آماده‌ست و خبرت می‌کنم 👀');
 }
 
 async function handleMessage(env, origin, msg, ctx) {
@@ -5838,6 +6024,16 @@ async function handleMessage(env, origin, msg, ctx) {
   }
 
   const sess = await loadSession(env, userId);
+  if (sess?.step === 'nb_add' && text) {
+    const url = (text.match(/https?:\/\/[^\s]+/i) || [])[0] || '';
+    if (!isNaughtyBlogUrl(url)) {
+      return ask(env, sess,
+        '⚠️ این لینک ناتی‌بلاگ نیست. لینک پست فیلم رو از naughtyblog.st یا naughtyblog.me بفرست:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>',
+        cancelKeyboard());
+    }
+    await clearSession(env, userId);
+    return manualNbAdd(env, origin, userId, chatId, url);
+  }
   if (!sess) {
     // Plain NaughtyBlog link: stage 1 is gone, explain downloader flow.
     if (isNaughtyBlogUrl(text)) return nbHint(env, chatId);
@@ -6305,6 +6501,18 @@ async function handleNbExtractDone(env, body) {
           .catch(() => {});
         updated = true;
       }
+      if (!updated && failDraft.manualNb && failDraft.waitingMagnet) {
+        for (const admin of admins(env)) {
+          await send(env, admin,
+            '❌ اطلاعات فیلم دستی از ناتی‌بلاگ خونده نشد؛ سایت کپچای «من ربات نیستم» گذاشته.\n🔍 تشخیص:\n' +
+            diag.map((x) => `• <code>${escapeHtml(x)}</code>`).join('\n') +
+            '\nفیلم توی صف انتظار مگنت مونده؛ بازش کن و «🔁 تلاش دوباره» رو بزن یا فیلدها رو دستی کامل کن 👇',
+            { inline_keyboard: [
+              [btn('✏️ باز کردن فیلم', `queue_open:${failDraft.jobId}`, 'primary')],
+              [btn('🧲 صف انتظار مگنت', 'magnet_list')],
+            ] }).catch(() => {});
+        }
+      }
       if (!updated && !failDraft.meta && !failDraft.waitingMagnet) {
         await presentDraft(env, origin, failDraft).catch(() => {});
       }
@@ -6374,6 +6582,16 @@ async function handleNbExtractDone(env, body) {
       await renderEditPreview(env, origin, admin, cur, { forceNew: true })
         .catch(() => {});
       filled = true;
+    }
+    if (!filled && draft.manualNb && draft.waitingMagnet) {
+      for (const admin of admins(env)) {
+        await send(env, admin,
+          `✅ اطلاعات فیلم دستی از ناتی‌بلاگ رسید: <b>${escapeHtml(magnetItemLabel(draft))}</b>\nتوی صف انتظار مگنته؛ بازش کن و «🧲 دادن مگنت» رو بزن 👀`,
+          { inline_keyboard: [
+            [btn('✏️ باز کردن فیلم', `queue_open:${draft.jobId}`, 'primary')],
+            [btn('🧲 صف انتظار مگنت', 'magnet_list')],
+          ] }).catch(() => {});
+      }
     }
     if (!filled && !draft.waitingMagnet) await presentDraft(env, origin, draft).catch(() => {});
   }
