@@ -693,8 +693,8 @@ function nbRunnerBase(env, origin) {
   return origin && !origin.includes('://internal') ? origin : '';
 }
 
-async function ensureNbExtractJob(env, origin, { filmKey, nbUrl, userId, chatId, purpose, draftJobId }) {
-  const existing = await loadNbJob(env, filmKey);
+async function ensureNbExtractJob(env, origin, { filmKey, nbUrl, userId, chatId, purpose, draftJobId, existingJob = undefined }) {
+  const existing = existingJob !== undefined ? existingJob : await loadNbJob(env, filmKey);
   if (existing?.status === 'pending'
     && Date.now() - (existing.createdAt || 0) < NB_JOB_FRESH_MS) {
     if (userId) { existing.userId = String(userId); existing.chatId = String(chatId || existing.chatId || ''); existing.purpose = purpose || existing.purpose; }
@@ -707,14 +707,14 @@ async function ensureNbExtractJob(env, origin, { filmKey, nbUrl, userId, chatId,
     nbUrl, userId: userId ? String(userId) : '', chatId: chatId ? String(chatId) : '',
     purpose: purpose || '', status: 'pending', diag: [], attempt: 1,
     draftJobId: draftJobId || null,
-    createdAt: Date.now(), updatedAt: Date.now(),
+    createdAt: Date.now(), updatedAt: Date.now(), dispatchedAt: Date.now(),
   };
-  await saveNbJob(env, job);
-  job.dispatchedAt = Date.now();
+  // One KV save, then dispatch immediately (was two saves first).
   await saveNbJob(env, job);
   const res = await dispatchCoverMaker(env, nbRunnerBase(env, origin), {
     kind: 'nb_extract', job_id: job.jobId, film_key: filmKey,
     nb_url: nbUrl, user_id: job.userId, chat_id: job.chatId,
+    dispatched_at: job.dispatchedAt,
   });
   if (!res.ok) {
     job.status = 'failed';
@@ -735,7 +735,9 @@ const runnerDiagOnly = (diag) => (Array.isArray(diag) ? diag : [])
   .filter((x) => String(x).startsWith('رانر'));
 async function extractMeta(env, origin, nbUrl, opts = {}) {
   const filmKey = await filmKeyFromNbUrl(nbUrl);
-  const rec = await loadMetaRec(env, filmKey);
+  const [rec, job] = await Promise.all([
+    loadMetaRec(env, filmKey), loadNbJob(env, filmKey),
+  ]);
   // Explicit retry re-reads the page (e.g. wrong cover rescue); the
   // cache only serves non-retry calls. Carter's edits still win.
   // Edited cache serves polls, but an explicit retry (manual/captcha)
@@ -746,7 +748,6 @@ async function extractMeta(env, origin, nbUrl, opts = {}) {
     || (rec.edited && metaScore(rec.meta) >= 4))) {
     return { status: 'ok', filmKey, rec, deduped: true, diag: ['اطلاعات از حافظه‌ی استخراج قبلی'] };
   }
-  const job = await loadNbJob(env, filmKey);
   if (job?.status === 'pending' && Date.now() - (job.createdAt || 0) < NB_JOB_FRESH_MS) {
     if (opts.userId || opts.draftJobId) {
       if (opts.userId) {
@@ -765,7 +766,7 @@ async function extractMeta(env, origin, nbUrl, opts = {}) {
   }
   const ensured = await ensureNbExtractJob(env, origin, {
     filmKey, nbUrl, userId: opts.userId, chatId: opts.chatId,
-    purpose: opts.purpose, draftJobId: opts.draftJobId,
+    purpose: opts.purpose, draftJobId: opts.draftJobId, existingJob: job,
   });
   if (ensured.dispatched) {
     return { status: 'pending', filmKey, job: ensured.job, diag: [] };
@@ -4619,9 +4620,26 @@ async function handleNbExtractDone(env, body) {
     else diag.push('رانر: متن رسید ولی مشخصات فیلم توش پیدا نشد');
   }
   const origin = nbRunnerBase(env, '');
-  const sess = job.userId ? await loadSession(env, job.userId) : null;
-  const waiting = sess?.step === 'nb_extracting' && sess.auto?.jobId === job.jobId;
+  // Stage timings (measured, never guessed): dispatch -> runner
+  // fetch start is GitHub queue+setup; fetch_ms is the page fetch.
+  const doneAt = Date.now();
+  job.timing = {
+    dispatchToDoneMs: job.dispatchedAt ? doneAt - job.dispatchedAt : null,
+    fetchMs: Number(body.fetch_ms) || null,
+    runnerQueueSetupMs: (Number(body.runner_elapsed_ms) && Number(body.fetch_ms))
+      ? Math.max(0, Number(body.runner_elapsed_ms) - Number(body.fetch_ms)) : null,
+  };
+  if (job.timing.dispatchToDoneMs) {
+    const sec = (ms) => `${(ms / 1000).toFixed(1)}s`;
+    diag.push(`رانر زمان‌بندی: دیسپچ تا نتیجه ${sec(job.timing.dispatchToDoneMs)}` +
+      (job.timing.runnerQueueSetupMs != null
+        ? ` (صف+آماده‌سازی رانر ${sec(job.timing.runnerQueueSetupMs)}، fetch ${sec(job.timing.fetchMs)})` : ''));
+  }
+  let sess = null;
+  let waiting = false;
   if (!meta) {
+    sess = job.userId ? await loadSession(env, job.userId) : null;
+    waiting = sess?.step === 'nb_extracting' && sess.auto?.jobId === job.jobId;
     // One automatic re-dispatch: a fresh GitHub runner = a fresh IP,
     // and the CF challenge verdict is per-IP (MomSwapped passed via
     // runner .me, AssMasterpiece 403d on the next run). Carter should
@@ -4630,10 +4648,12 @@ async function handleNbExtractDone(env, body) {
       job.attempt = (job.attempt || 1) + 1;
       job.jobId = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
       job.status = 'pending'; job.diag = diag; job.createdAt = Date.now();
+      job.dispatchedAt = Date.now();
       await saveNbJob(env, job);
       const res = await dispatchCoverMaker(env, origin, {
         kind: 'nb_extract', job_id: job.jobId, film_key: job.filmKey,
         nb_url: job.nbUrl, user_id: job.userId, chat_id: job.chatId,
+        dispatched_at: job.dispatchedAt,
       });
       if (res.ok) {
         if (waiting) {
@@ -4729,6 +4749,8 @@ async function handleNbExtractDone(env, body) {
   if (meta.coverDiag) diag.push(meta.coverDiag);
   job.status = 'done'; job.diag = diag;
   await saveNbJob(env, job);
+  sess = job.userId ? await loadSession(env, job.userId) : null;
+  waiting = sess?.step === 'nb_extracting' && sess.auto?.jobId === job.jobId;
   if (waiting) {
     const effective = rec.meta;
     const next = {
@@ -5017,6 +5039,7 @@ async function driveNbJobs(env) {
     const res = await dispatchCoverMaker(env, nbRunnerBase(env, ''), {
       kind: 'nb_extract', job_id: job.jobId, film_key: job.filmKey,
       nb_url: job.nbUrl, user_id: job.userId || '', chat_id: job.chatId || '',
+      dispatched_at: job.dispatchedAt,
     });
     if (!res.ok) {
       job.status = 'failed';

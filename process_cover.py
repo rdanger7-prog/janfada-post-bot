@@ -28,7 +28,11 @@ import traceback
 from pathlib import Path
 
 import requests
-from PIL import Image, ImageFilter
+
+try:
+    from PIL import Image, ImageFilter
+except ImportError:  # nb_extract path needs no Pillow
+    Image = ImageFilter = None
 
 ROOT = Path(__file__).resolve().parent
 TARGET_WIDTH = 1920  # Full HD output width (Carter round-2: watermark quality)
@@ -40,19 +44,19 @@ WM_MARGIN_RATIO = 0.02
 WM_POSITIONS = ("tl", "tr", "bl", "br")  # default top-left
 
 
-def load_watermark() -> Image.Image:
+def load_watermark():
     """Approved Janfada banner (girl + jan[fada] + @Janfadaxxx), transparent corners.
     Stored base64 in the repo because the push path is UTF-8 only."""
     b64 = (ROOT / "assets" / "watermark-janfada.b64").read_text().strip()
     return Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGBA")
 
 
-def save_jpeg(img: Image.Image, buf) -> None:
+def save_jpeg(img, buf) -> None:
     img.save(buf, "JPEG", quality=JPEG_QUALITY, subsampling=JPEG_SUBSAMPLING,
              optimize=True, progressive=True)
 
 
-def process_cover(img: Image.Image, watermark: Image.Image, wm_pos: str = "tl") -> Image.Image:
+def process_cover(img, watermark, wm_pos: str = "tl"):
     """Watermark only (censoring is Telegram has_spoiler, not pixel blur).
 
     Full HD: cover is scaled to 1920px wide (Lanczos up or down) BEFORE the
@@ -384,7 +388,7 @@ def nb_fetch_routes(url, get, sleep=lambda s: None):
     variants = nb_variants(url)
     for variant in variants:
         host = re.match(r"https?://([^/]+)", variant).group(1)
-        hit = attempt(host, variant, NB_BROWSER_HEADERS, 25)
+        hit = attempt(host, variant, NB_BROWSER_HEADERS, 12)
         if hit and len(hit) == 2:
             return hit[0], hit[1], diag
     # jina: .me target first, then original with no-cache (a cached
@@ -397,16 +401,16 @@ def nb_fetch_routes(url, get, sleep=lambda s: None):
           "x-no-cache": "true", "x-return-format": "markdown"}),
     ]
     for label, target, headers in jina_targets:
-        hit = attempt(label, target, headers, 45)
+        hit = attempt(label, target, headers, 30)
         if hit and len(hit) == 2:
             return hit[0], url, diag
         if hit and hit[0] == 429:
             break
     # Direct retry round: challenge verdicts vary per session/IP.
-    sleep(3)
+    sleep(1)
     for variant in variants[:2]:
         host = re.match(r"https?://([^/]+)", variant).group(1)
-        hit = attempt(host + " (تلاش دوم)", variant, NB_BROWSER_HEADERS, 25)
+        hit = attempt(host + " (تلاش دوم)", variant, NB_BROWSER_HEADERS, 12)
         if hit and len(hit) == 2:
             return hit[0], hit[1], diag
     return "", url, diag
@@ -431,7 +435,12 @@ def run_nb_extract(payload):
             r = requests.get(u, headers=headers, timeout=timeout)
         return r.status_code, r.text, str(r.url)
 
+    fetch_started = time.time()
     text, final, diag = nb_fetch_routes(url, get, sleep=time.sleep)
+    fetch_ms = int((time.time() - fetch_started) * 1000)
+    dispatched_at = payload.get("dispatched_at") or 0
+    runner_elapsed_ms = (int(time.time() * 1000) - int(dispatched_at)
+                         if dispatched_at else 0)
     for line in diag:
         print("nb_extract diag:", line.encode("ascii", "backslashreplace").decode())
     base = (payload.get("base") or "").rstrip("/")
@@ -439,7 +448,8 @@ def run_nb_extract(payload):
         base + "/runner/done",
         json={"kind": "nb_extract", "job_id": payload.get("job_id"),
               "film_key": payload.get("film_key"), "ok": bool(text),
-              "diag": diag, "text": text[:600000], "final_url": final},
+              "diag": diag, "text": text[:600000], "final_url": final,
+              "fetch_ms": fetch_ms, "runner_elapsed_ms": runner_elapsed_ms},
         headers={"X-Runner-Key": os.environ.get("RUNNER_KEY", "")},
         timeout=60,
     )

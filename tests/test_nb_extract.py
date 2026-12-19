@@ -60,3 +60,16 @@ class NbRoutes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class NbSpeed(unittest.TestCase):
+    def test_me_first_and_short_timeouts(self):
+        calls = []
+        def get(u, headers, timeout):
+            calls.append((u, timeout))
+            if "r.jina.ai" in u:
+                return 200, CHALLENGE, u
+            return 403, "<title>Just a moment...</title>", u
+        nb_fetch_routes(URL, get)
+        self.assertIn("naughtyblog.me", calls[0][0])  # fast path first
+        for u, timeout in calls:
+            self.assertLessEqual(timeout, 30 if "r.jina.ai" in u else 12, u)
