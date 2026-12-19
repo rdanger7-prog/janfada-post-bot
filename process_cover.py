@@ -255,6 +255,107 @@ def run_job(payload: dict) -> None:
         sys.exit(1)
 
 
+
+# ---------------------------------------------------------------- nb_extract
+# Phase 2 live fix 2026-12-19: NaughtyBlog 403s the Worker edge (CF
+# challenge) and r.jina.ai 429s the Workers egress IP, while jina from
+# a normal IP returns the full markdown. The runner therefore fetches
+# the page itself: curl_cffi direct first, then r.jina.ai direct from
+# the runner IP. Raw text goes back to the Worker, which owns parsing.
+NB_BROWSER_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/124.0 Safari/537.36"),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.google.com/",
+}
+
+
+def nb_marker_count(text):
+    found = set()
+    for m in re.finditer(r"(Site|Cast|Released)\s*:", text or "", re.I):
+        found.add(m.group(1).lower())
+    return len(found)
+
+
+def nb_variants(url):
+    m = re.match(r"https?://[^/]+(/.*)", url or "")
+    path = m.group(1) if m else "/"
+    out = []
+    for cand in (url, "https://www.naughtyblog.st" + path,
+                 "https://naughtyblog.me" + path):
+        if cand and cand not in out:
+            out.append(cand)
+    return out
+
+
+def nb_fetch_routes(url, get):
+    """Try direct variants then jina; `get(url, headers, timeout)` ->
+    (status, text, final_url). Returns (text, final_url, diag)."""
+    diag = []
+    for variant in nb_variants(url)[:2]:
+        host = re.match(r"https?://([^/]+)", variant).group(1)
+        try:
+            status, text, final = get(variant, NB_BROWSER_HEADERS, 25)
+            markers = nb_marker_count(text)
+            diag.append(f"رانر {host} → {status}" + (
+                "، نشانگرها هست" if markers >= 2
+                else f"، نشانگر کافی نیست ({markers})"))
+            if status == 200 and markers >= 2:
+                return text, final or variant, diag
+        except Exception as e:
+            diag.append(f"رانر {host} → خطا: {type(e).__name__} {str(e)[:80]}")
+    try:
+        status, text, final = get(
+            "https://r.jina.ai/" + url,
+            {"Accept": "text/plain", "User-Agent": NB_BROWSER_HEADERS["User-Agent"]},
+            45)
+        markers = nb_marker_count(text)
+        diag.append(f"رانر r.jina.ai → {status}" + (
+            "، نشانگرها هست" if markers >= 2
+            else f"، نشانگر کافی نیست ({markers})"))
+        if status == 200 and markers >= 2:
+            return text, url, diag
+    except Exception as e:
+        diag.append(f"رانر r.jina.ai → خطا: {type(e).__name__} {str(e)[:80]}")
+    return "", url, diag
+
+
+def run_nb_extract(payload):
+    url = payload.get("nb_url") or ""
+    session = None
+    try:
+        from curl_cffi import requests as cffi_requests
+        session = cffi_requests.Session(impersonate="chrome124")
+        print("nb_extract engine curl_cffi/chrome124")
+    except Exception as e:
+        print(f"curl_cffi unavailable, plain requests: {e}")
+
+    def get(u, headers, timeout):
+        if session is not None:
+            r = session.get(u, headers=headers, timeout=timeout)
+        else:
+            r = requests.get(u, headers=headers, timeout=timeout)
+        return r.status_code, r.text, str(r.url)
+
+    text, final, diag = nb_fetch_routes(url, get)
+    for line in diag:
+        print("nb_extract diag:", line.encode("ascii", "backslashreplace").decode())
+    base = (payload.get("base") or "").rstrip("/")
+    r = requests.post(
+        base + "/runner/done",
+        json={"kind": "nb_extract", "job_id": payload.get("job_id"),
+              "film_key": payload.get("film_key"), "ok": bool(text),
+              "diag": diag, "text": text[:600000], "final_url": final},
+        headers={"X-Runner-Key": os.environ.get("RUNNER_KEY", "")},
+        timeout=60,
+    )
+    print(f"worker /runner/done nb_extract HTTP {r.status_code} ok={bool(text)}")
+    if r.status_code != 200:
+        sys.exit(1)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--input")
@@ -269,6 +370,9 @@ def main() -> None:
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     payload = event["client_payload"]
     kind = payload.get("kind")
+    if kind == "nb_extract":
+        run_nb_extract(payload)
+        return
     if kind == "cover_maker":
         from cover_maker import run_cover_maker
         run_cover_maker(payload)

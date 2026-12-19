@@ -645,6 +645,103 @@ export async function fetchNaughtyBlog(env, url) {
   return { meta: best?.meta || null, diag };
 }
 
+// ---- Runner extraction fallback (live fix 2026-12-19) ----
+// Evidence: NaughtyBlog sits behind a Cloudflare challenge (403
+// 'Just a moment...' for datacenter IPs incl. the Worker edge on all
+// domain variants; .me redirects to www.st) and r.jina.ai rate-limits
+// the shared Workers egress IP (429), while r.jina.ai from a normal IP
+// returns 200 with all Site/Cast/Released markers. So when the Worker
+// fast path fails, the GitHub runner fetches the page (curl_cffi
+// direct, then r.jina.ai direct from the runner IP) and posts the raw
+// text back to /runner/done; parsing stays here, single source.
+const nbJobKey = (filmKey) => `nbjob:${filmKey}`;
+const NB_JOB_FRESH_MS = 10 * 60 * 1000;
+
+async function loadNbJob(env, filmKey) {
+  if (!filmKey) return null;
+  try {
+    const raw = await env.POSTBOT_KV.get(nbJobKey(filmKey));
+    return raw ? JSON.parse(raw) : null;
+  } catch { return null; }
+}
+
+async function saveNbJob(env, job) {
+  job.updatedAt = Date.now();
+  await env.POSTBOT_KV.put(nbJobKey(job.filmKey), JSON.stringify(job),
+    { expirationTtl: 24 * 3600 });
+}
+
+function nbRunnerBase(env, origin) {
+  if (env.WORKER_URL) return env.WORKER_URL;
+  return origin && !origin.includes('://internal') ? origin : '';
+}
+
+async function ensureNbExtractJob(env, origin, { filmKey, nbUrl, userId, chatId, purpose, diag }) {
+  const existing = await loadNbJob(env, filmKey);
+  if (existing?.status === 'pending'
+    && Date.now() - (existing.createdAt || 0) < NB_JOB_FRESH_MS) {
+    if (userId) { existing.userId = String(userId); existing.chatId = String(chatId || existing.chatId || ''); existing.purpose = purpose || existing.purpose; }
+    await saveNbJob(env, existing);
+    return { job: existing, dispatched: true, deduped: true };
+  }
+  const job = {
+    filmKey, jobId: Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+    nbUrl, userId: userId ? String(userId) : '', chatId: chatId ? String(chatId) : '',
+    purpose: purpose || '', status: 'pending', diag: diag || [],
+    createdAt: Date.now(), updatedAt: Date.now(),
+  };
+  await saveNbJob(env, job);
+  const res = await dispatchCoverMaker(env, nbRunnerBase(env, origin), {
+    kind: 'nb_extract', job_id: job.jobId, film_key: filmKey,
+    nb_url: nbUrl, user_id: job.userId, chat_id: job.chatId,
+  });
+  if (!res.ok) {
+    job.status = 'failed';
+    job.diag = [...job.diag, `رانر شروع نشد: ${res.error}`];
+    await saveNbJob(env, job);
+    return { job, dispatched: false, error: res.error };
+  }
+  return { job, dispatched: true };
+}
+
+// Shared extraction: cached meta -> pending runner job -> recent
+// failure (no hammering) -> Worker fast path -> runner fallback.
+// Returns { status: 'ok'|'pending'|'failed', filmKey, rec?, job?, diag }.
+async function extractMeta(env, origin, nbUrl, opts = {}) {
+  const filmKey = await filmKeyFromNbUrl(nbUrl);
+  const rec = await loadMetaRec(env, filmKey);
+  if (rec?.meta && (rec.edited || metaScore(rec.meta) >= 4)) {
+    return { status: 'ok', filmKey, rec, deduped: true, diag: ['اطلاعات از حافظه‌ی استخراج قبلی'] };
+  }
+  const job = await loadNbJob(env, filmKey);
+  if (job?.status === 'pending' && Date.now() - (job.createdAt || 0) < NB_JOB_FRESH_MS) {
+    if (opts.userId) {
+      job.userId = String(opts.userId);
+      job.chatId = String(opts.chatId || job.chatId || '');
+      job.purpose = opts.purpose || job.purpose;
+      await saveNbJob(env, job);
+    }
+    return { status: 'pending', filmKey, job, diag: job.diag || [] };
+  }
+  if (job?.status === 'failed' && !opts.retry
+    && Date.now() - (job.updatedAt || 0) < NB_JOB_FRESH_MS) {
+    return { status: 'failed', filmKey, job, diag: job.diag || [] };
+  }
+  const { meta, diag } = await fetchNaughtyBlog(env, nbUrl);
+  if (meta) {
+    const up = await upsertMeta(env, { filmKey, slug: slugFromNbUrl(nbUrl), nbUrl, meta });
+    return { status: 'ok', filmKey, rec: up.rec, deduped: up.deduped, diag };
+  }
+  const ensured = await ensureNbExtractJob(env, origin, {
+    filmKey, nbUrl, userId: opts.userId, chatId: opts.chatId,
+    purpose: opts.purpose, diag,
+  });
+  if (ensured.dispatched) {
+    return { status: 'pending', filmKey, job: ensured.job, diag };
+  }
+  return { status: 'failed', filmKey, job: ensured.job, diag: ensured.job.diag };
+}
+
 // ---------------------------------------------------------------- telegram
 async function tg(env, method, payload) {
   if (!env.BOT_TOKEN) throw new Error('BOT_TOKEN تنظیم نشده است');
@@ -2072,7 +2169,7 @@ async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts
 
 // POST /internal/extract { nb_url } — downloader (or intake) gets meta +
 // filename synchronously; meta:<film_key> is upserted for the merge.
-export async function handleInternalExtract(request, env) {
+export async function handleInternalExtract(request, env, origin = '') {
   if (!env.AUTO_KEY || request.headers.get('x-auto-key') !== env.AUTO_KEY) {
     return Response.json({ ok: false, error: 'forbidden' }, { status: 403 });
   }
@@ -2081,17 +2178,19 @@ export async function handleInternalExtract(request, env) {
   if (!isNaughtyBlogUrl(nbUrl)) {
     return Response.json({ ok: false, error: 'bad_nb_url' }, { status: 400 });
   }
-  const { meta, diag } = await fetchNaughtyBlog(env, nbUrl);
-  if (!meta) {
-    return Response.json({ ok: false, error: 'extract_failed', diag }, { status: 502 });
+  const out = await extractMeta(env, origin, nbUrl, { purpose: 'downloader' });
+  if (out.status === 'pending') {
+    // Runner fallback in flight; caller polls this endpoint again.
+    return Response.json({
+      ok: true, pending: true, film_key: out.filmKey, meta: null, diag: out.diag,
+    });
   }
-  const filmKey = await filmKeyFromNbUrl(nbUrl);
-  const { rec, deduped } = await upsertMeta(env, {
-    filmKey, slug: slugFromNbUrl(nbUrl), nbUrl, meta,
-  });
+  if (out.status !== 'ok') {
+    return Response.json({ ok: false, error: 'extract_failed', diag: out.diag }, { status: 502 });
+  }
   return Response.json({
-    ok: true, film_key: filmKey, meta: rec.meta,
-    missing: rec.meta.missing || [], deduped, diag,
+    ok: true, film_key: out.filmKey, meta: out.rec.meta,
+    missing: out.rec.meta.missing || [], deduped: !!out.deduped, diag: out.diag,
   });
 }
 
@@ -2118,21 +2217,31 @@ async function startNbIntake(env, origin, userId, chatId, url, opts = {}) {
       ] });
   }
   await send(env, chatId, '⏳ دارم اطلاعات فیلم رو از ناتی‌بلاگ می‌خونم…');
-  const { meta, diag } = await fetchNaughtyBlog(env, url);
-  if (!meta) {
+  const out = await extractMeta(env, origin, url,
+    { userId, chatId, purpose: 'intake', retry: true });
+  if (out.status === 'pending') {
+    const sess = {
+      step: 'nb_extracting', chatId, data: freshData(),
+      auto: { filmKey: out.filmKey, nbUrl: url, jobId: out.job.jobId },
+    };
+    await saveSession(env, userId, sess);
+    return send(env, chatId,
+      '⏳ مسیر مستقیم ناتی‌بلاگ جواب نداد؛ دارم از مسیر دوم (رانر) می‌خونمش، حدود یک دقیقه صبر کن…\n🔍 تشخیص مسیر مستقیم:\n' +
+      out.diag.map((x) => `• <code>${escapeHtml(x)}</code>`).join('\n') +
+      '\n\nپیش‌نمایش خودش میاد؛ لازم نیست کاری کنی 👀',
+      cancelKeyboard());
+  }
+  if (out.status !== 'ok') {
     const sess = { step: 'nb_link', chatId, data: freshData() };
     await saveSession(env, userId, sess);
     return send(env, chatId,
       '❌ اطلاعات فیلم از ناتی‌بلاگ خونده نشد.\n🔍 تشخیص:\n' +
-      diag.map((x) => `• <code>${escapeHtml(x)}</code>`).join('\n') +
+      out.diag.map((x) => `• <code>${escapeHtml(x)}</code>`).join('\n') +
       '\n\nیه لینک دیگه بفرست یا لغو کن.',
       cancelKeyboard());
   }
-  const filmKey = await filmKeyFromNbUrl(url);
-  const { rec } = await upsertMeta(env, {
-    filmKey, slug: slugFromNbUrl(url), nbUrl: url, meta,
-  });
-  const effective = rec.meta;
+  const filmKey = out.filmKey;
+  const effective = out.rec.meta;
   const sess = {
     step: 'edit_preview', chatId, editFlow: true,
     auto: {
@@ -3206,12 +3315,74 @@ export async function handleUpdate(update, env, origin, ctx) {
   if (update.message) return handleMessage(env, origin, update.message, ctx);
 }
 
+// Runner extraction callback: raw NaughtyBlog page text (or failure
+// diag). Parses here, upserts meta, and if Carter's intake session is
+// still waiting on this exact job, renders the editable preview.
+async function handleNbExtractDone(env, body) {
+  const job = await loadNbJob(env, String(body.film_key || ''));
+  if (!job || job.jobId !== body.job_id) {
+    return Response.json({ ok: true, skipped: true });
+  }
+  const diag = [...(job.diag || []), ...(Array.isArray(body.diag) ? body.diag : [])];
+  let meta = null;
+  if (body.ok && body.text) {
+    const parsed = parseNaughtyBlogPage(String(body.text).slice(0, 1024 * 1024),
+      String(body.final_url || job.nbUrl));
+    if (parsed.studio || parsed.title || parsed.stars.length) meta = parsed;
+    else diag.push('رانر: متن رسید ولی مشخصات فیلم توش پیدا نشد');
+  }
+  const origin = nbRunnerBase(env, '');
+  const sess = job.userId ? await loadSession(env, job.userId) : null;
+  const waiting = sess?.step === 'nb_extracting' && sess.auto?.jobId === job.jobId;
+  if (!meta) {
+    job.status = 'failed'; job.diag = diag;
+    await saveNbJob(env, job);
+    if (waiting) {
+      await saveSession(env, job.userId, { step: 'nb_link', chatId: sess.chatId, data: freshData() });
+      await send(env, sess.chatId,
+        '❌ اطلاعات فیلم از ناتی‌بلاگ خونده نشد (مسیر رانر هم جواب نداد).\n🔍 تشخیص:\n' +
+        diag.map((x) => `• <code>${escapeHtml(x)}</code>`).join('\n') +
+        '\n\nیه لینک دیگه بفرست یا لغو کن.',
+        cancelKeyboard()).catch(() => {});
+    }
+    return Response.json({ ok: true, extracted: false });
+  }
+  const { rec } = await upsertMeta(env, {
+    filmKey: job.filmKey, slug: slugFromNbUrl(job.nbUrl), nbUrl: job.nbUrl, meta,
+  });
+  job.status = 'done'; job.diag = diag;
+  await saveNbJob(env, job);
+  if (waiting) {
+    const effective = rec.meta;
+    const next = {
+      step: 'edit_preview', chatId: sess.chatId, editFlow: true,
+      auto: {
+        filmKey: job.filmKey, nbUrl: job.nbUrl,
+        filename: effective.filename || '', missing: effective.missing || [],
+      },
+      data: dataFromMeta(effective),
+    };
+    await saveSession(env, job.userId, next);
+    if (effective.missing?.length) {
+      await send(env, sess.chatId,
+        `⚠️ این مشخصات از ناتی‌بلاگ پیدا نشد: <b>${escapeHtml(missingText(effective.missing))}</b>\nبا دکمه‌های زیر پیش‌نمایش می‌تونی خودت کاملشون کنی 👇`).catch(() => {});
+    }
+    await renderEditPreview(env, origin, job.userId, next, { forceNew: true });
+  } else if (job.purpose === 'intake' && job.chatId) {
+    await send(env, job.chatId,
+      '✅ اطلاعات فیلم از ناتی‌بلاگ خونده شد، ولی ساخت خودکار دیگه فعال نبود؛ لینک رو دوباره بفرست تا پیش‌نمایش بیاد.',
+      panelKeyboard()).catch(() => {});
+  }
+  return Response.json({ ok: true, extracted: true });
+}
+
 // Runner (GitHub Actions) reports the processed preview photo file_id here.
-async function handleRunnerDone(request, env) {
+export async function handleRunnerDone(request, env) {
   if (!env.RUNNER_KEY || request.headers.get('x-runner-key') !== env.RUNNER_KEY) {
     return new Response('forbidden', { status: 403 });
   }
   const body = await request.json().catch(() => ({}));
+  if (body.kind === 'nb_extract') return handleNbExtractDone(env, body);
   if (body.kind === 'cover_meta' && body.job_id) {
     const raw = await env.POSTBOT_KV.get(coverJobKey(body.job_id));
     const job = raw ? JSON.parse(raw) : { id: body.job_id };
@@ -3366,7 +3537,7 @@ export default {
         return await handleInternalDraft(request, env);
       }
       if (url.pathname === '/internal/extract' && request.method === 'POST') {
-        return await handleInternalExtract(request, env);
+        return await handleInternalExtract(request, env, origin);
       }
       if (url.pathname === '/internal/health') {
         if (!env.AUTO_KEY || request.headers.get('x-auto-key') !== env.AUTO_KEY) {

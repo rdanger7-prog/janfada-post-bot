@@ -900,7 +900,7 @@ test('draft: resume does not clobber an active manual session without force', as
 import {
   parseNaughtyBlogPage, joinSiteName, parseReleasedDate, filmKeyFromNbUrl,
   slugFromNbUrl, isNaughtyBlogUrl, handleInternalExtract, editPreviewKeyboard,
-  linksComplete, metaKey, sanitizeMetadata,
+  linksComplete, metaKey, sanitizeMetadata, handleRunnerDone,
 } from '../worker.js';
 
 const EVIL_HTML = `<html><head>
@@ -1083,19 +1083,134 @@ test('phase2 extract endpoint: auth, allowlist, dedupe, edited preserved', async
   } finally { restore(); }
 });
 
-test('phase2 extract endpoint: total fetch failure -> 502 + diag', async () => {
-  const env = mockEnv(); env.AUTO_KEY = 'autokey';
+test('phase2 extract: worker 403/429 -> runner fallback pending, callback completes', async () => {
+  const env = mockEnv(); env.AUTO_KEY = 'autokey'; env.RUNNER_KEY = 'runnerkey';
+  env.WORKER_URL = 'https://janfada-post-bot.example.workers.dev';
   const calls = [];
   const restore = mockFetchNb(calls, '<html>Just a moment... captcha</html>', { nbStatus: 403 });
+  const nb = 'https://www.naughtyblog.st/evil-angel-hardcore-reverse-orgy/';
+  const post = () => handleInternalExtract(new Request('https://x/internal/extract', {
+    method: 'POST', headers: { 'x-auto-key': 'autokey', 'content-type': 'application/json' },
+    body: JSON.stringify({ nb_url: nb }),
+  }), env);
   try {
-    const r = await handleInternalExtract(new Request('https://x/internal/extract', {
-      method: 'POST', headers: { 'x-auto-key': 'autokey', 'content-type': 'application/json' },
-      body: JSON.stringify({ nb_url: 'https://www.naughtyblog.st/evil-angel-x/' }),
+    const r1 = await post();
+    assert.equal(r1.status, 200);
+    const j1 = await r1.json();
+    assert.equal(j1.pending, true, 'runner fallback pending');
+    assert.equal(j1.meta, null);
+    assert.ok(j1.diag.length >= 2, 'diagnostic per variant + jina');
+    const dispatch = calls.find((c) => c.url.includes('api.github.com'));
+    assert.equal(dispatch.body.client_payload.kind, 'nb_extract');
+    assert.equal(dispatch.body.client_payload.nb_url, nb);
+    assert.equal(dispatch.body.client_payload.base, env.WORKER_URL);
+    // Poll while pending: no second dispatch, no refetch hammering.
+    const callsBefore = calls.length;
+    const j2 = await (await post()).json();
+    assert.equal(j2.pending, true);
+    assert.equal(calls.length, callsBefore, 'poll served from job store');
+    // Runner callback with jina-style markdown completes extraction.
+    const md = [
+      'Title: Evil Angel - Hardcore Reverse Orgy 4on6',
+      '![Image 1](https://www.naughtyblog.st/wp-content/uploads/cover.jpg)',
+      'Breiny Zoe, Jasminy Villar & Yessica Bunny - Hardcore Reverse Orgy 4on6',
+      '**Site:** Evil Angel',
+      '**Cast:** Breiny Zoe, Jasminy Villar, Yessica Bunny',
+      '**Released:** December 16, 2026',
+    ].join('\n');
+    const cb = await handleRunnerDone(new Request('https://x/runner/done', {
+      method: 'POST', headers: { 'x-runner-key': 'runnerkey', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'nb_extract', job_id: dispatch.body.client_payload.job_id,
+        film_key: j1.film_key, ok: true, text: md, final_url: nb,
+        diag: ['رانر www.naughtyblog.st → 403، نشانگر کافی نیست (0)', 'رانر r.jina.ai → 200، نشانگرها هست'],
+      }),
     }), env);
-    assert.equal(r.status, 502);
-    const j = await r.json();
-    assert.equal(j.ok, false);
-    assert.ok(j.diag.length >= 2, 'diagnostic per variant + jina');
+    assert.equal((await cb.json()).extracted, true);
+    // Next poll returns cached meta, no fetch at all.
+    const callsBefore2 = calls.length;
+    const j3 = await (await post()).json();
+    assert.equal(j3.ok, true);
+    assert.equal(j3.meta.studio, 'EvilAngel');
+    assert.equal(j3.meta.date, '2026-12-16');
+    assert.match(j3.meta.filename, /^@Janfadaxxx Breiny Zoe/);
+    assert.equal(calls.length, callsBefore2, 'cached meta, zero fetch');
+    // Stale callback for old job id is ignored.
+    const stale = await handleRunnerDone(new Request('https://x/runner/done', {
+      method: 'POST', headers: { 'x-runner-key': 'runnerkey', 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'nb_extract', job_id: 'stale', film_key: j1.film_key, ok: false, diag: [] }),
+    }), env);
+    assert.equal((await stale.json()).skipped, true);
+  } finally { restore(); }
+});
+
+test('phase2 intake: worker blocked -> wait message, runner callback renders preview', async () => {
+  const env = mockEnv(); env.AUTO_KEY = 'autokey'; env.RUNNER_KEY = 'runnerkey';
+  env.WORKER_URL = 'https://janfada-post-bot.example.workers.dev';
+  const calls = [];
+  const restore = mockFetchNb(calls, '<html>Just a moment...</html>', { nbStatus: 403 });
+  try {
+    await handleUpdate(msg({ text: 'https://www.naughtyblog.st/cum4k-juniper-ren-wild-ride/' }), env, ORIGIN);
+    let sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.step, 'nb_extracting');
+    const dispatch = calls.find((c) => c.url.includes('api.github.com')
+      && c.body.client_payload.kind === 'nb_extract');
+    assert.ok(dispatch, 'nb_extract dispatched');
+    const md = [
+      'Title: PornPros - Juniper Ren - Wild Ride',
+      '![Image 1](https://cdn.example.com/wp-content/uploads/cover.jpg)',
+      'Juniper Ren - Wild Ride',
+      '**Site:** Cum 4K, PornPros',
+      '**Cast:** Juniper Ren',
+      '**Released:** December 17, 2026',
+    ].join('\n');
+    await handleRunnerDone(new Request('https://x/runner/done', {
+      method: 'POST', headers: { 'x-runner-key': 'runnerkey', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'nb_extract', job_id: dispatch.body.client_payload.job_id,
+        film_key: dispatch.body.client_payload.film_key, ok: true,
+        text: md, final_url: 'https://www.naughtyblog.st/cum4k-juniper-ren-wild-ride/',
+        diag: ['رانر r.jina.ai → 200، نشانگرها هست'],
+      }),
+    }), env);
+    sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.step, 'edit_preview');
+    assert.equal(sess.data.studio, 'PornPros');
+    assert.equal(sess.data.series, 'Cum4k');
+    const coverDispatch = calls.filter((c) => c.url.includes('api.github.com'))
+      .find((c) => c.body.client_payload.kind === 'cover');
+    assert.ok(coverDispatch, 'cover processing dispatched');
+    assert.equal(coverDispatch.body.client_payload.cover_url,
+      'https://cdn.example.com/wp-content/uploads/cover.jpg');
+    const kb = JSON.stringify(coverDispatch.body.client_payload.reply_markup);
+    assert.match(kb, /سانسور/);
+    assert.match(kb, /ثبت/);
+  } finally { restore(); }
+});
+
+test('phase2 intake: runner failure -> diagnostic with every route status', async () => {
+  const env = mockEnv(); env.AUTO_KEY = 'autokey'; env.RUNNER_KEY = 'runnerkey';
+  env.WORKER_URL = 'https://janfada-post-bot.example.workers.dev';
+  const calls = [];
+  const restore = mockFetchNb(calls, '<html>Just a moment...</html>', { nbStatus: 403 });
+  try {
+    await handleUpdate(msg({ text: 'https://www.naughtyblog.st/evil-angel-x-y/' }), env, ORIGIN);
+    const dispatch = calls.find((c) => c.body.client_payload?.kind === 'nb_extract');
+    await handleRunnerDone(new Request('https://x/runner/done', {
+      method: 'POST', headers: { 'x-runner-key': 'runnerkey', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'nb_extract', job_id: dispatch.body.client_payload.job_id,
+        film_key: dispatch.body.client_payload.film_key, ok: false, text: '',
+        diag: ['رانر www.naughtyblog.st → 403، نشانگر کافی نیست (0)',
+          'رانر r.jina.ai → 429، نشانگر کافی نیست (0)'],
+      }),
+    }), env);
+    const sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.step, 'nb_link', 'back to link prompt for retry');
+    const sent = calls.filter((c) => c.url.includes('api.telegram.org'))
+      .map((c) => c.body.text || '').join('\n');
+    assert.match(sent, /رانر r\.jina\.ai → 429/);
+    assert.match(sent, /www\.naughtyblog\.st → 403/);
   } finally { restore(); }
 });
 
