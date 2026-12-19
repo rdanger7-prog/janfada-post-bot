@@ -124,7 +124,6 @@ export function panelKeyboard() {
   return {
     inline_keyboard: [
       [btn('➕ ساخت پست جدید', 'new', 'primary')],
-      [btn('🤖 ساخت خودکار از ناتی‌بلاگ', 'nb_new', 'success')],
       [btn('🔎 پیدا کردن آلبوم عکس /cover', 'cover_maker', 'primary')],
       [btn('💾 بکاپ گرفتن', 'bk_go', 'success')],
       [btn('♻️ بازیابی کانال', 'rs_menu', 'primary'), btn('💾 وضعیت بکاپ', 'bk_menu')],
@@ -180,11 +179,12 @@ export function previewKeyboard() {
 
 // Phase 2 editable preview (Carter rule 8): one glass button per film
 // field + final «ثبت». Spoiler toggle included (cover censor).
-export function editPreviewKeyboard(data = {}, hasLinks = false) {
+export function editPreviewKeyboard(data = {}, hasLinks = false, opts = {}) {
   const newOn = data.newRelease !== false;
   const spoilerOn = !!data.spoiler;
   return {
     inline_keyboard: [
+      ...(opts.retry ? [[btn('🔁 تلاش دوباره خواندن ناتی‌بلاگ', 'nb_retry', 'primary')]] : []),
       [btn('🖼 تعویض کاور', 'edit_cover', 'primary')],
       [btn('🏢 شرکت', 'edit_studio')],
       [btn('🎬 عنوان', 'edit_title')],
@@ -883,7 +883,7 @@ const HELP =
   '⏭ هر مرحله دکمه «رد کن» داره؛ کاور رو رد کنی پست متنی می‌شه.\n' +
   '👀 آخرش پیش‌نمایش پست رو می‌بینی و با دکمه 📢 انتشار، مستقیم توی کانال منتشر می‌شه.\n' +
   '❌ هر لحظه با دکمه لغو می‌تونی ساخت پست رو متوقف کنی.\n\n' +
-  '🤖 «ساخت خودکار از ناتی‌بلاگ» (/auto): فقط لینک ناتی‌بلاگ رو بفرست؛ شرکت، عنوان، بازیگرها، تاریخ و کاور خودکار خونده می‌شن و پیش‌نمایش قابل ویرایش میاد. لینک ناتی‌بلاگ رو مستقیم هم بفرستی همین کار رو می‌کنه.\n' +
+  '🤖 اتوماسیون جانفدا: لینک ناتی‌بلاگ + مگنت تورنت رو با هم توی یه پیام به ربات دانلودر بده؛ دانلود که تموم شد و لینک‌ها ساخته شدن، پیش‌نمایش کامل با کاور و اطلاعات و هر چهار لینک خودش اینجا میاد و فقط ویرایش/سانسور و «✅ ثبت» می‌مونه.\n' +
   '🔎 «پیدا کردن آلبوم عکس» (/cover): لینک ناتی‌بلاگ فیلم رو بفرست؛ ربات توی ۴ سایت گالری دنبال آلبومش می‌گرده و لینک صفحه آلبوم رو می‌فرسته تا خودت دانلود کنی.\n' +
   '💾 «بکاپ گرفتن»: فایل بکاپ همه پست‌های ذخیره‌شده کانال اصلی رو همون لحظه برات می‌فرسته.\n' +
   '♻️ «بازیابی کانال»: اگه کانال اصلی مسدود شد، همه پست‌ها به همون ترتیب میرن توی کانال جدید.';
@@ -894,14 +894,13 @@ const HELP =
 // ensureCommands() refreshes automatically on any admin interaction.
 export const COMMANDS = [
   { command: 'start', description: '➕ پنل ساخت پست' },
-  { command: 'auto', description: '🤖 ساخت خودکار از ناتی‌بلاگ' },
   { command: 'cover', description: '🔎 پیدا کردن آلبوم عکس /cover' },
   { command: 'backup', description: '💾 بکاپ کانال' },
   { command: 'restore', description: '♻️ بازیابی کانال' },
   { command: 'help', description: 'ℹ️ راهنما' },
   { command: 'cancel', description: '❌ لغو ساخت پست' },
 ];
-export const COMMANDS_VERSION = 'v5-auto-nb';
+export const COMMANDS_VERSION = 'v6-no-stage1';
 export async function ensureCommands(env) {
   const key = `cmds:${COMMANDS_VERSION}`;
   try {
@@ -1626,7 +1625,35 @@ async function notifyDraft(env, draft) {
   return sent;
 }
 
-export async function handleInternalDraft(request, env) {
+// Downloader-only flow (Carter removed stage 1, 2026-12-19): when the
+// 4 links land here, the complete editable preview arrives by itself —
+// no resume tap, no first ثبت in this bot. An admin mid-manual-post is
+// never clobbered: he gets the resume-button DM instead.
+async function presentDraft(env, origin, draft) {
+  if (!draft || draft.status === 'published') return 0;
+  let presented = 0;
+  for (const admin of admins(env)) {
+    const sess = await loadSession(env, admin).catch(() => null);
+    if (sess && sess.draftJobId !== draft.jobId) continue;
+    try {
+      await send(env, admin,
+        '🤖✅ <b>دانلود تموم شد و هر چهار لینک ساخته شد</b>\n' +
+        (draft.meta
+          ? 'اطلاعات و کاور فیلم هم از ناتی‌بلاگ رسیده؛ پیش‌نمایش کامل پایینه، ویرایش/سانسور کن و «✅ ثبت» رو بزن 👇'
+          : draft.metaStatus === 'failed'
+            ? 'اطلاعات ناتی‌بلاگ خونده نشد (کپچای سایت)؛ پیش‌نمایش با لینک‌ها و فیلدهای خالی پایینه و دکمه‌ی تلاش دوباره هم هست 👇'
+            : 'اطلاعات ناتی‌بلاگ هنوز در راهه؛ پیش‌نمایش با لینک‌ها پایینه و وقتی اطلاعات رسید خودش پر می‌شه 👇'));
+      await activateDraft(env, admin, admin, draft, origin);
+      presented++;
+    } catch (e) { console.error(`present draft ${admin}: ${e.message}`); }
+  }
+  if (!presented) return notifyDraft(env, draft);
+  draft.notified = true;
+  await saveDraft(env, draft).catch(() => {});
+  return presented;
+}
+
+export async function handleInternalDraft(request, env, origin = '') {
   if (!env.AUTO_KEY || request.headers.get('x-auto-key') !== env.AUTO_KEY) {
     return Response.json({ ok: false, error: 'forbidden' }, { status: 403 });
   }
@@ -1652,6 +1679,9 @@ export async function handleInternalDraft(request, env) {
   }
   if (!filmKey && nbUrl) filmKey = await filmKeyFromNbUrl(nbUrl);
   const snapshot = sanitizeMetadata(body.metadata);
+  const metaStatus = ['ok', 'extracting', 'failed'].includes(body.meta_status)
+    ? body.meta_status : '';
+  const metaError = String(body.meta_error || '').slice(0, 500);
 
   // Resolve metadata: exact film_key match with a ready meta record, or
   // the payload snapshot (KV meta may not be visible yet — eventual
@@ -1691,13 +1721,23 @@ export async function handleInternalDraft(request, env) {
       existing.title = String(body.title).trim().slice(0, 120);
       changed = true;
     }
+    let stateChanged = false;
+    if (metaStatus && existing.metaStatus !== metaStatus) {
+      existing.metaStatus = metaStatus; changed = true; stateChanged = true;
+    }
+    if (metaError && existing.metaError !== metaError) {
+      existing.metaError = metaError; changed = true; stateChanged = true;
+    }
     if (changed) await saveDraft(env, existing);
     if (newlyAttached && resolvedRec && !resolvedRec.draftJobId) {
       resolvedRec.draftJobId = jobId;
       await saveMetaRec(env, resolvedRec).catch(() => {});
     }
-    if ((!existing.notified || newlyAttached) && existing.status !== 'published') {
-      const sent = await notifyDraft(env, existing);
+    if ((!existing.notified || newlyAttached || stateChanged)
+      && existing.status !== 'published') {
+      const sent = existing.filmKey
+        ? await presentDraft(env, origin, existing)
+        : await notifyDraft(env, existing);
       if (sent) { existing.notified = true; await saveDraft(env, existing); }
       else if (!existing.notified) {
         return Response.json({ ok: false, error: 'notify_failed', deduped: true }, { status: 502 });
@@ -1719,6 +1759,8 @@ export async function handleInternalDraft(request, env) {
     filmKey: filmKey || null,
     nbUrl: nbUrl || resolvedRec?.nbUrl || '',
     meta: resolvedMeta,
+    metaStatus: resolvedMeta ? 'ok' : metaStatus,
+    metaError,
     attachCandidates: [],
     status: 'pending', notified: false, claimedBy: null, createdAt: Date.now(),
   };
@@ -1726,7 +1768,36 @@ export async function handleInternalDraft(request, env) {
     resolvedRec.draftJobId = jobId;
     await saveMetaRec(env, resolvedRec).catch(() => {});
   }
-  if (!resolvedMeta) {
+  if (!resolvedMeta && filmKey && nbUrl && metaStatus !== 'failed') {
+    // Extraction may still be running (or its job record expired):
+    // make sure a runner job exists so meta lands into this preview.
+    const out = await extractMeta(env, origin, nbUrl, { purpose: 'downloader' })
+      .catch(() => null);
+    if (out?.status === 'ok' && out.rec?.meta) {
+      draft.meta = out.rec.meta;
+      draft.metaStatus = 'ok';
+      if (!draft.title && out.rec.meta.title) draft.title = out.rec.meta.title;
+    } else if (out?.status === 'failed') {
+      draft.metaStatus = 'failed';
+      draft.metaError = (out.diag || []).join(' | ').slice(0, 500);
+    } else if (out?.status === 'pending') {
+      draft.metaStatus = 'extracting';
+    }
+  }
+  if (filmKey) {
+    // Link the extraction job to this draft so the runner callback can
+    // fill/present the preview when meta lands after the links.
+    const nbJob = await loadNbJob(env, filmKey).catch(() => null);
+    if (nbJob && nbJob.draftJobId !== jobId) {
+      nbJob.draftJobId = jobId;
+      await saveNbJob(env, nbJob).catch(() => {});
+    }
+    if (resolvedRec && !resolvedRec.draftJobId) {
+      resolvedRec.draftJobId = jobId;
+      await saveMetaRec(env, resolvedRec).catch(() => {});
+    }
+  }
+  if (!draft.meta && !filmKey) {
     // Ambiguous: links arrived with no film_key but ready extractions
     // exist — offer attach buttons instead of guessing.
     const ready = await listReadyMetas(env, jobId);
@@ -1735,7 +1806,9 @@ export async function handleInternalDraft(request, env) {
     }));
   }
   await saveDraft(env, draft);
-  const sent = await notifyDraft(env, draft);
+  const sent = draft.filmKey
+    ? await presentDraft(env, origin, draft)
+    : await notifyDraft(env, draft);
   if (!sent) return Response.json({ ok: false, error: 'notify_failed' }, { status: 502 });
   draft.notified = true;
   await saveDraft(env, draft);
@@ -1746,26 +1819,42 @@ export async function handleInternalDraft(request, env) {
 }
 
 async function activateDraft(env, userId, chatId, draft, origin) {
-  if (draft.meta) {
-    // Merged Phase 2 draft: metadata + cover + links all present, so go
-    // straight to the editable preview (no cover/metadata stages).
+  if (draft.meta || draft.filmKey) {
+    // Downloader-only flow: links + (meta | pending | captcha-failed)
+    // go straight to the editable preview. No cover/metadata stages,
+    // no stage-1 intake in this bot.
+    const meta = draft.meta || {};
+    const failed = !draft.meta && draft.metaStatus === 'failed';
     const sess = {
       step: 'edit_preview', chatId, draftJobId: draft.jobId, editFlow: true,
       auto: {
         filmKey: draft.filmKey || '',
         nbUrl: draft.nbUrl || '',
-        filename: draft.meta.filename || '',
-        missing: draft.meta.missing || [],
+        filename: meta.filename || '',
+        missing: meta.missing || (draft.meta ? []
+          : ['studio', 'title', 'stars', 'date', 'coverUrl']),
+        extractFailed: failed,
+        extractPending: !draft.meta && !failed,
+        extractDiag: draft.metaError || '',
       },
-      data: dataFromMeta(draft.meta, { ...draft.links, label: draft.label || '' }),
+      data: dataFromMeta(meta, { ...draft.links, label: draft.label || '' }),
     };
+    if (!sess.data.title && draft.title) sess.data.title = draft.title;
     await saveSession(env, userId, sess);
     draft.status = 'active';
     draft.claimedBy = String(userId);
     await saveDraft(env, draft);
-    if (draft.meta.missing?.length) {
+    if (failed) {
       await send(env, chatId,
-        `⚠️ این مشخصات پیدا نشد: <b>${escapeHtml(missingText(draft.meta.missing))}</b>\nبا دکمه‌های زیر پیش‌نمایش می‌تونی کاملشون کنی 👇`);
+        '❌ اطلاعات فیلم از ناتی‌بلاگ خونده نشد؛ به‌نظر می‌رسه سایت الان کپچای «من ربات نیستم» گذاشته.' +
+        (draft.metaError ? `\n🔍 تشخیص: <code>${escapeHtml(draft.metaError)}</code>` : '') +
+        '\nلینک‌ها سر جاشونن؛ فیلدها رو دستی کامل کن یا دکمه‌ی «🔁 تلاش دوباره خواندن ناتی‌بلاگ» زیر پیش‌نمایش رو بزن 👇');
+    } else if (!draft.meta) {
+      await send(env, chatId,
+        '⏳ اطلاعات فیلم از ناتی‌بلاگ هنوز در راهه؛ وقتی رسید همین پیش‌نمایش خودش پر می‌شه 👀');
+    } else if (meta.missing?.length) {
+      await send(env, chatId,
+        `⚠️ این مشخصات پیدا نشد: <b>${escapeHtml(missingText(meta.missing))}</b>\nبا دکمه‌های زیر پیش‌نمایش می‌تونی کاملشون کنی 👇`);
     }
     return renderEditPreview(env, origin, userId, sess, { forceNew: true });
   }
@@ -1953,7 +2042,7 @@ async function renderEditPreview(env, origin, userId, sess, opts = {}) {
   sess.step = 'edit_preview';
   sess.editFlow = true;
   sess.caption = buildCaption(d);
-  const kb = editPreviewKeyboard(d, linksComplete(d));
+  const kb = editPreviewKeyboard(d, linksComplete(d), { retry: !!sess.auto?.extractFailed });
   const hasCover = !!(d.coverFileId || d.coverUrl);
   if (hasCover && captionVisibleLength(sess.caption) <= CAPTION_LIMIT) {
     if (sess.previewFileId && sess.previewMsgId && !opts.forceNew) {
@@ -1999,7 +2088,7 @@ async function updateEditPreviewCaption(env, origin, userId, sess) {
   const d = sess.data;
   sess.step = 'edit_preview';
   sess.caption = buildCaption(d);
-  const kb = editPreviewKeyboard(d, linksComplete(d));
+  const kb = editPreviewKeyboard(d, linksComplete(d), { retry: !!sess.auto?.extractFailed });
   if (sess.previewMsgId && !sess.previewPending) {
     try {
       if (sess.previewIsPhoto) {
@@ -2126,65 +2215,72 @@ export async function handleInternalExtract(request, env, origin = '') {
   });
 }
 
-async function promptNbLink(env, userId, chatId) {
-  const sess = { step: 'nb_link', chatId, data: freshData() };
-  await saveSession(env, userId, sess);
-  return ask(env, sess,
-    '🤖 <b>ساخت خودکار از ناتی‌بلاگ</b>\nلینک پست فیلم رو از ناتی‌بلاگ بفرست:\n<code>https://www.naughtyblog.st/evil-angel-...</code>\n\nشرکت، عنوان، بازیگرها، تاریخ و کاور خودکار خونده می‌شن و پیش‌نمایش قابل ویرایش میاد 👀',
-    cancelKeyboard());
+// Stage 1 removed (Carter, 2026-12-19): the NB link no longer comes to
+// this bot first. One NB+magnet message to the downloader is the whole
+// intake; the complete preview arrives here automatically.
+const NB_HINT =
+  '🤖 دیگه لازم نیست لینک ناتی‌بلاگ رو اول اینجا بفرستی ✅\n' +
+  'لینک ناتی‌بلاگ + مگنت تورنت رو با هم توی <b>یه پیام</b> به ربات دانلودر بده؛ ' +
+  'دانلود که تموم شد و لینک‌ها ساخته شدن، پیش‌نمایش کامل با کاور و اطلاعات و هر چهار لینک خودش اینجا میاد و فقط ویرایش/سانسور و «✅ ثبت» می‌مونه 😈';
+async function nbHint(env, chatId) {
+  return send(env, chatId, NB_HINT, panelKeyboard());
 }
 
-// Intake: NB link -> extract -> editable preview session. An active
-// different session is never clobbered without Carter's confirm tap.
-async function startNbIntake(env, origin, userId, chatId, url, opts = {}) {
-  const cur = await loadSession(env, userId);
-  if (cur && !opts.force && cur.step !== 'nb_link') {
-    await env.POSTBOT_KV.put(`nbpending:${userId}`,
-      JSON.stringify({ url, chatId, at: Date.now() }), { expirationTtl: 3600 });
-    return send(env, chatId,
-      '⚠️ الان یه ساخت پست دیگه در جریانه. اگه ساخت خودکار از ناتی‌بلاگ رو شروع کنی، اون ساخت نیمه‌کاره پاک می‌شه. مطمئنی؟',
-      { inline_keyboard: [
-        [btn('✅ آره، ساخت خودکار رو شروع کن', 'nb_force', 'danger')],
-        [btn('🏠 پنل', 'panel')],
-      ] });
+// Fill only empty session fields from landed metadata (Carter's edits
+// and a manually replaced cover are never overwritten).
+function fillSessionFromMeta(sess, meta) {
+  const d = sess.data;
+  if (!d.studio && meta.studio) d.studio = meta.studio;
+  if (!d.series && meta.series) d.series = meta.series;
+  if (!d.title && meta.title) d.title = meta.title;
+  if ((!d.stars || !d.stars.length) && meta.stars?.length) d.stars = meta.stars;
+  if (!d.date && meta.date) d.date = meta.date;
+  if (!d.coverFileId && !d.coverUrl && meta.coverUrl) d.coverUrl = meta.coverUrl;
+  if (!d.coverFileId && meta.coverFileId) d.coverFileId = meta.coverFileId;
+  sess.auto = sess.auto || {};
+  if (meta.filename) sess.auto.filename = meta.filename;
+  sess.auto.missing = meta.missing || [];
+  sess.auto.extractFailed = false;
+  sess.auto.extractPending = false;
+  sess.auto.extractDiag = '';
+}
+
+// «🔁 تلاش دوباره» inside the preview: re-extract without touching the
+// session, links, or Carter's edits. Success fills this same preview
+// (handleNbExtractDone); failure re-renders with diag + retry again.
+async function retryNbExtract(env, origin, userId, chatId, sess) {
+  const url = sess?.auto?.nbUrl;
+  if (!url) return send(env, chatId,
+    '⚠️ لینک ناتی‌بلاگ این پیش‌نمایش پیدا نشد؛ فیلدها رو دستی کامل کن.', panelKeyboard());
+  const out = await extractMeta(env, origin, url, { purpose: 'downloader', retry: true });
+  if (out.status === 'ok' && out.rec?.meta) {
+    fillSessionFromMeta(sess, out.rec.meta);
+    await saveSession(env, userId, sess);
+    await send(env, chatId, '✅ اطلاعات فیلم از ناتی‌بلاگ خونده شد و توی پیش‌نمایش نشست 👇');
+    return renderEditPreview(env, origin, userId, sess, { forceNew: true });
   }
-  const out = await extractMeta(env, origin, url,
-    { userId, chatId, purpose: 'intake', retry: true });
   if (out.status === 'pending') {
-    const sess = {
-      step: 'nb_extracting', chatId, data: freshData(),
-      auto: { filmKey: out.filmKey, nbUrl: url, jobId: out.job.jobId },
-    };
+    if (sess.draftJobId && sess.auto.filmKey) {
+      const nbJob = await loadNbJob(env, sess.auto.filmKey).catch(() => null);
+      if (nbJob && nbJob.draftJobId !== sess.draftJobId) {
+        nbJob.draftJobId = sess.draftJobId;
+        await saveNbJob(env, nbJob).catch(() => {});
+      }
+    }
+    sess.auto.extractPending = true;
+    sess.auto.extractFailed = false;
     await saveSession(env, userId, sess);
     return send(env, chatId,
-      '⏳ در حال خواندن اطلاعات از ناتی‌بلاگ… حدود یک دقیقه صبر کن، پیش‌نمایش خودش میاد 👀',
-      cancelKeyboard());
+      '⏳ دوباره دارم اطلاعات رو از ناتی‌بلاگ می‌خونم؛ حدود یک دقیقه صبر کن، پیش‌نمایش خودش پر می‌شه 👀');
   }
-  if (out.status !== 'ok') {
-    const sess = { step: 'nb_link', chatId, data: freshData() };
-    await saveSession(env, userId, sess);
-    return send(env, chatId,
-      '❌ اطلاعات فیلم از ناتی‌بلاگ خونده نشد.\n🔍 تشخیص:\n' +
-      out.diag.map((x) => `• <code>${escapeHtml(x)}</code>`).join('\n') +
-      '\n\nیه لینک دیگه بفرست یا لغو کن.',
-      cancelKeyboard());
-  }
-  const filmKey = out.filmKey;
-  const effective = out.rec.meta;
-  const sess = {
-    step: 'edit_preview', chatId, editFlow: true,
-    auto: {
-      filmKey, nbUrl: url,
-      filename: effective.filename || '',
-      missing: effective.missing || [],
-    },
-    data: dataFromMeta(effective),
-  };
+  sess.auto.extractFailed = true;
+  sess.auto.extractPending = false;
+  sess.auto.extractDiag = (out.diag || []).join(' | ').slice(0, 500);
   await saveSession(env, userId, sess);
-  if (effective.missing?.length) {
-    await send(env, chatId,
-      `⚠️ این مشخصات از ناتی‌بلاگ پیدا نشد: <b>${escapeHtml(missingText(effective.missing))}</b>\nبا دکمه‌های زیر پیش‌نمایش می‌تونی خودت کاملشون کنی 👇`);
-  }
+  await send(env, chatId,
+    '❌ باز هم خونده نشد؛ سایت هنوز کپچا داره.' +
+    (sess.auto.extractDiag ? `\n🔍 تشخیص: <code>${escapeHtml(sess.auto.extractDiag)}</code>` : '') +
+    '\nفیلدها رو دستی کامل کن یا بعداً دوباره تلاش کن 👇');
   return renderEditPreview(env, origin, userId, sess, { forceNew: true });
 }
 
@@ -2587,32 +2683,19 @@ async function handleCallback(env, origin, cq, ctx) {
       cancelKeyboard());
   }
 
-  if (data === 'nb_new' || data === 'nb_new_force') {
-    const cur = await loadSession(env, userId);
-    if (cur && data !== 'nb_new_force' && cur.step !== 'nb_link') {
-      return send(env, chatId,
-        '⚠️ الان یه ساخت پست دیگه در جریانه. اگه ساخت خودکار از ناتی‌بلاگ رو شروع کنی، اون ساخت نیمه‌کاره پاک می‌شه. مطمئنی؟',
-        { inline_keyboard: [
-          [btn('✅ آره، ساخت خودکار رو شروع کن', 'nb_new_force', 'danger')],
-          [btn('🏠 پنل', 'panel')],
-        ] });
-    }
-    return promptNbLink(env, userId, chatId);
+  if (data === 'nb_new' || data === 'nb_new_force' || data === 'nb_force') {
+    // Stage-1 entry points removed; old buttons just explain the flow.
+    return nbHint(env, chatId);
   }
 
   if (data === 'nb_retry') {
     const cur = await loadSession(env, userId);
-    const url = cur?.auto?.nbUrl;
-    if (!url) return send(env, chatId, '⚠️ لینک ناتی‌بلاگ این پیش‌نمایش پیدا نشد؛ دوباره لینک رو بفرست.', panelKeyboard());
-    return startNbIntake(env, origin, userId, chatId, url, { force: true });
-  }
-
-  if (data === 'nb_force') {
-    const raw = await env.POSTBOT_KV.get(`nbpending:${userId}`);
-    if (!raw) return send(env, chatId, '⚠️ این درخواست قدیمی شده؛ دوباره لینک ناتی‌بلاگ رو بفرست.', panelKeyboard());
-    await env.POSTBOT_KV.delete(`nbpending:${userId}`);
-    const pending = JSON.parse(raw);
-    return startNbIntake(env, origin, userId, chatId, pending.url, { force: true });
+    if (!cur?.auto?.nbUrl) {
+      return send(env, chatId,
+        '⚠️ پیش‌نمایش فعالی با لینک ناتی‌بلاگ پیدا نشد؛ لینک + مگنت رو به دانلودر بده تا پیش‌نمایش بیاد.',
+        panelKeyboard());
+    }
+    return retryNbExtract(env, origin, userId, chatId, cur);
   }
 
   const attachMatch = data.match(/^(?:draft_attach|da):([A-Za-z0-9_-]{1,40}):([A-Za-z0-9_-]{1,64})$/);
@@ -2759,7 +2842,7 @@ async function handleCallback(env, origin, cq, ctx) {
       d.spoiler = !d.spoiler;
       sess.caption = buildCaption(d);
       await syncMetaFromSession(env, userId, sess);
-      const kb = editPreviewKeyboard(d, linksComplete(d));
+      const kb = editPreviewKeyboard(d, linksComplete(d), { retry: !!sess.auto?.extractFailed });
       if (sess.previewIsPhoto && sess.previewFileId && sess.previewMsgId) {
         try {
           await tg(env, 'editMessageMedia', {
@@ -2949,18 +3032,7 @@ async function handleMessage(env, origin, msg, ctx) {
       '🔎 <b>پیدا کردن آلبوم عکس</b>\nلینک پست فیلم رو از ناتی‌بلاگ بفرست:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>',
       cancelKeyboard());
   }
-  if (text === '/auto') {
-    const cur = await loadSession(env, userId);
-    if (cur && cur.step !== 'nb_link') {
-      return send(env, chatId,
-        '⚠️ الان یه ساخت پست دیگه در جریانه. اگه ساخت خودکار از ناتی‌بلاگ رو شروع کنی، اون ساخت نیمه‌کاره پاک می‌شه. مطمئنی؟',
-        { inline_keyboard: [
-          [btn('✅ آره، ساخت خودکار رو شروع کن', 'nb_new_force', 'danger')],
-          [btn('🏠 پنل', 'panel')],
-        ] });
-    }
-    return promptNbLink(env, userId, chatId);
-  }
+  if (text === '/auto') return nbHint(env, chatId);
   if (text === '/backup') return sendBackupFile(env, origin, ctx, chatId);
   if (text === '/restore') return showRestoreMenu(env, chatId, origin);
   if (text === '/cancel') {
@@ -2976,8 +3048,8 @@ async function handleMessage(env, origin, msg, ctx) {
 
   const sess = await loadSession(env, userId);
   if (!sess) {
-    // Plain NaughtyBlog link with no active session -> auto intake.
-    if (isNaughtyBlogUrl(text)) return startNbIntake(env, origin, userId, chatId, text);
+    // Plain NaughtyBlog link: stage 1 is gone, explain downloader flow.
+    if (isNaughtyBlogUrl(text)) return nbHint(env, chatId);
     return showPanel(env, chatId);
   }
   sess.chatId = chatId;
@@ -2987,10 +3059,8 @@ async function handleMessage(env, origin, msg, ctx) {
       await send(env, chatId, 'ℹ️ همین فیلم الان در حال ساخته؛ از پیش‌نمایش ادامه بده 👇');
       return updateEditPreviewCaption(env, origin, userId, sess);
     }
-    // nb_link step: proceed. Any other active session: confirm replace
-    // (startNbIntake stores the pending link + warn button).
-    return startNbIntake(env, origin, userId, chatId, text,
-      { force: sess.step === 'nb_link' });
+    // Different film's NB link mid-session: never clobber; explain flow.
+    return nbHint(env, chatId);
   }
   if (sess.step === 'bk_end' || sess.step === 'rs_target') {
     return handleBackupMessage(env, origin, ctx, msg, sess);
@@ -3101,9 +3171,7 @@ async function handleMessage(env, origin, msg, ctx) {
       return startProcessing(env, origin, userId, sess);
 
     case 'nb_link':
-      return ask(env, sess,
-        '⚠️ لینک ناتی‌بلاگ معتبر بفرست؛ مثلاً:\n<code>https://www.naughtyblog.st/evil-angel-...</code>',
-        cancelKeyboard());
+      return nbHint(env, chatId);
 
     // ---- Phase 2 field edits: apply, sync meta, back to edit preview ----
     case 'edit_cover': {
@@ -3252,8 +3320,9 @@ export async function handleUpdate(update, env, origin, ctx) {
 }
 
 // Runner extraction callback: raw NaughtyBlog page text (or failure
-// diag). Parses here, upserts meta, and if Carter's intake session is
-// still waiting on this exact job, renders the editable preview.
+// diag). Parses here, upserts meta, then fills/presents the matching
+// downloader draft preview (links already there) — Carter never
+// re-sends anything. Legacy nb_extracting sessions still resolve.
 async function handleNbExtractDone(env, body) {
   const job = await loadNbJob(env, String(body.film_key || ''));
   if (!job || job.jobId !== body.job_id) {
@@ -3322,6 +3391,34 @@ async function handleNbExtractDone(env, body) {
       await renderEditPreview(env, origin, job.userId, next, { forceNew: true })
         .catch(() => {});
     }
+    // Downloader draft already arrived (links waiting): show the empty
+    // editable preview + captcha diag + retry in that same preview.
+    const failDraft = job.draftJobId
+      ? await loadDraft(env, job.draftJobId).catch(() => null) : null;
+    if (failDraft && failDraft.status !== 'published' && !failDraft.meta) {
+      failDraft.metaStatus = 'failed';
+      failDraft.metaError = diag.join(' | ').slice(0, 500);
+      await saveDraft(env, failDraft);
+      let updated = false;
+      for (const admin of admins(env)) {
+        const cur = await loadSession(env, admin).catch(() => null);
+        if (cur?.draftJobId !== failDraft.jobId || cur.step !== 'edit_preview') continue;
+        cur.auto = cur.auto || {};
+        cur.auto.extractFailed = true;
+        cur.auto.extractPending = false;
+        cur.auto.extractDiag = failDraft.metaError;
+        await saveSession(env, admin, cur);
+        await send(env, admin,
+          '❌ اطلاعات فیلم از ناتی‌بلاگ خونده نشد؛ سایت کپچای «من ربات نیستم» گذاشته.\n🔍 تشخیص:\n' +
+          diag.map((x) => `• <code>${escapeHtml(x)}</code>`).join('\n') +
+          '\nلینک‌ها سر جاشونن؛ فیلدها رو دستی کامل کن یا دکمه‌ی تلاش دوباره زیر پیش‌نمایش رو بزن 👇')
+          .catch(() => {});
+        await renderEditPreview(env, origin, admin, cur, { forceNew: true })
+          .catch(() => {});
+        updated = true;
+      }
+      if (!updated) await presentDraft(env, origin, failDraft).catch(() => {});
+    }
     return Response.json({ ok: true, extracted: false });
   }
   const { rec } = await upsertMeta(env, {
@@ -3345,10 +3442,32 @@ async function handleNbExtractDone(env, body) {
         `⚠️ این مشخصات از ناتی‌بلاگ پیدا نشد: <b>${escapeHtml(missingText(effective.missing))}</b>\nبا دکمه‌های زیر پیش‌نمایش می‌تونی خودت کاملشون کنی 👇`).catch(() => {});
     }
     await renderEditPreview(env, origin, job.userId, next, { forceNew: true });
-  } else if (job.purpose === 'intake' && job.chatId) {
-    await send(env, job.chatId,
-      '✅ اطلاعات فیلم از ناتی‌بلاگ خونده شد، ولی ساخت خودکار دیگه فعال نبود؛ لینک رو دوباره بفرست تا پیش‌نمایش بیاد.',
-      panelKeyboard()).catch(() => {});
+  }
+  // Meta landed after the links (or after a captcha retry): fill the
+  // same preview/draft — empty fields only, Carter's edits preserved —
+  // or present the complete preview if it is not open yet.
+  const draft = job.draftJobId
+    ? await loadDraft(env, job.draftJobId).catch(() => null) : null;
+  if (draft && draft.status !== 'published') {
+    if (!draft.meta) draft.meta = rec.meta;
+    draft.metaStatus = 'ok';
+    draft.metaError = '';
+    if (!draft.title && rec.meta?.title) draft.title = rec.meta.title;
+    await saveDraft(env, draft);
+    let filled = false;
+    for (const admin of admins(env)) {
+      const cur = await loadSession(env, admin).catch(() => null);
+      if (cur?.draftJobId !== draft.jobId || cur.step !== 'edit_preview') continue;
+      fillSessionFromMeta(cur, rec.meta);
+      await saveSession(env, admin, cur);
+      await send(env, admin,
+        '✅ اطلاعات و کاور فیلم از ناتی‌بلاگ رسید و توی پیش‌نمایش نشست؛ ویرایش/سانسور کن و «✅ ثبت» رو بزن 👇')
+        .catch(() => {});
+      await renderEditPreview(env, origin, admin, cur, { forceNew: true })
+        .catch(() => {});
+      filled = true;
+    }
+    if (!filled) await presentDraft(env, origin, draft).catch(() => {});
   }
   return Response.json({ ok: true, extracted: true });
 }
@@ -3511,7 +3630,7 @@ export default {
       if (url.pathname === '/health') return new Response('ok');
       if (url.pathname === '/setup') return await handleSetup(request, env, origin);
       if (url.pathname === '/internal/draft' && request.method === 'POST') {
-        return await handleInternalDraft(request, env);
+        return await handleInternalDraft(request, env, origin);
       }
       if (url.pathname === '/internal/extract' && request.method === 'POST') {
         return await handleInternalExtract(request, env, origin);
