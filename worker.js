@@ -1,5 +1,5 @@
 // ربات پست‌ساز جانفدا | Janfada Post-Maker Bot
-// Cloudflare Worker (webhook + KV session) + GitHub Actions (metadata/album lookup)
+// Cloudflare Worker (webhook + D1 storage) + GitHub Actions (metadata/album lookup)
 //
 // Worker Variables (Text):
 //   ADMIN_IDS    Comma-separated admin numeric Telegram IDs
@@ -13,12 +13,281 @@
 //   GH_TOKEN        GitHub fine-grained token (Actions: R/W, Contents: R/W)
 //   RUNNER_KEY      Random string shared with GitHub Actions (runner -> worker callback)
 //   AUTO_KEY        Shared secret for Janfada automation internal endpoints
-// KV binding:
-//   POSTBOT_KV      Session storage (TTL 24h)
+// Storage bindings:
+//   POSTBOT_DB      D1 primary store (kv_store table; see storage section)
+//   POSTBOT_KV      Legacy KV, read-only lazy-migration fallback only
+//   KV_FALLBACK_AT  Optional epoch-ms override for the KV reset instant
 
 const GH_API = 'https://api.github.com';
 const DISPATCH_EVENT = 'janfada_post_job';
 const SESSION_TTL = 24 * 3600;
+// ---------------------------------------------------------------- storage
+// D1 is the primary store (binding POSTBOT_DB, table kv_store — see
+// migrations/0001_d1_kv_store.sql). It keeps the exact KV key/value
+// contract, so queue/watermark/backup/captcha behavior is unchanged.
+// Legacy KV (POSTBOT_KV) is a READ-ONLY fallback: after the KV daily
+// limit reset it lazily migrates old records into D1 on first read
+// (one KV get per key, one KV list per prefix, all marker-guarded in
+// kv_migration). Nothing is ever written to KV again. Before the reset
+// instant KV is not touched at all — the bot runs on (possibly empty)
+// D1, shows an empty queue and never surfaces a KV-limit error.
+// Without POSTBOT_DB (rollback / unit tests) storage is plain KV,
+// exactly as before the migration.
+export const KV_FALLBACK_AT = Date.UTC(2026, 11, 20, 0, 0, 0); // 03:30 Tehran
+const LEGACY_TTL_SEC = [
+  ['sess:', 24 * 3600], ['nbjob:', 24 * 3600],
+  ['draft:', 7 * 24 * 3600], ['meta:', 7 * 24 * 3600],
+  ['coverjob:', 7 * 24 * 3600], ['chanid:', 365 * 24 * 3600],
+];
+const LEGACY_LIST_PREFIXES = ['draft:', 'meta:', 'nbjob:', 'bk:post:'];
+const D1_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS kv_store (
+     key TEXT PRIMARY KEY, value TEXT NOT NULL,
+     expires_at INTEGER, updated_at INTEGER NOT NULL,
+     status TEXT GENERATED ALWAYS AS (json_extract(value, '$.status')) VIRTUAL,
+     publish_state TEXT GENERATED ALWAYS AS (json_extract(value, '$.publishState')) VIRTUAL,
+     scheduled_at INTEGER GENERATED ALWAYS AS (json_extract(value, '$.scheduledAt')) VIRTUAL,
+     created_at INTEGER GENERATED ALWAYS AS (json_extract(value, '$.createdAt')) VIRTUAL)`,
+  `CREATE INDEX IF NOT EXISTS idx_kv_expires ON kv_store (expires_at)
+     WHERE expires_at IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_kv_due ON kv_store (publish_state, scheduled_at)
+     WHERE publish_state = 'scheduled'`,
+  `CREATE INDEX IF NOT EXISTS idx_kv_status_created ON kv_store (status, created_at)`,
+  `CREATE TABLE IF NOT EXISTS kv_migration (
+     key TEXT PRIMARY KEY, state TEXT NOT NULL, done_at INTEGER NOT NULL)`,
+];
+const prefixUpper = (p) => (p ? p.slice(0, -1) + String.fromCharCode(p.charCodeAt(p.length - 1) + 1) : '\uffff');
+const legacyTtlMs = (key) => {
+  for (const [p, sec] of LEGACY_TTL_SEC) if (key.startsWith(p)) return sec * 1000;
+  return null;
+};
+// Union-merge for index singletons that may exist in BOTH stores (new
+// entries written to D1 before the KV reset + old entries still in KV).
+function mergeIndexValue(key, d1Raw, kvRaw) {
+  try {
+    if (key === 'queue:index') {
+      const d1 = d1Raw ? JSON.parse(d1Raw) : null;
+      const kv = kvRaw ? JSON.parse(kvRaw) : null;
+      const byId = new Map();
+      for (const e of kv?.entries || []) byId.set(e.id, e);
+      for (const e of d1?.entries || []) byId.set(e.id, e); // D1 wins
+      return JSON.stringify({ updatedAt: Date.now(), entries: [...byId.values()] });
+    }
+    if (key === 'bk:index') {
+      const ids = new Set([
+        ...(d1Raw ? JSON.parse(d1Raw) : []),
+        ...(kvRaw ? JSON.parse(kvRaw) : []),
+      ].map(Number));
+      return JSON.stringify([...ids].sort((a, b) => a - b));
+    }
+  } catch { /* fall through to D1 value */ }
+  return d1Raw;
+}
+const MERGE_KEYS = new Set(['queue:index', 'bk:index']);
+
+function makeD1Store(env) {
+  const db = env.POSTBOT_DB;
+  const kv = env.POSTBOT_KV || null;
+  const fallbackAt = Number(env.KV_FALLBACK_AT) || KV_FALLBACK_AT;
+  const kvAllowed = () => !!kv && Date.now() >= fallbackAt;
+  let schemaReady = null;
+  const ensure = () => (schemaReady ??= db.batch(D1_SCHEMA.map((s) => db.prepare(s)))
+    .catch((e) => { schemaReady = null; throw e; }));
+  const first = async (sql, ...binds) => {
+    await ensure();
+    return db.prepare(sql).bind(...binds).first();
+  };
+  const all = async (sql, ...binds) => {
+    await ensure();
+    const r = await db.prepare(sql).bind(...binds).all();
+    return r.results || [];
+  };
+  const run = async (sql, ...binds) => {
+    await ensure();
+    return db.prepare(sql).bind(...binds).run();
+  };
+  const mark = (key, state) => run(
+    `INSERT INTO kv_migration(key, state, done_at) VALUES(?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET state = excluded.state, done_at = excluded.done_at`,
+    key, state, Date.now());
+  const marker = async (key) => (await first(
+    'SELECT state FROM kv_migration WHERE key = ?', key))?.state || null;
+  const putRow = (key, value, expiresAt) => run(
+    `INSERT INTO kv_store(key, value, expires_at, updated_at) VALUES(?, ?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+       expires_at = excluded.expires_at, updated_at = excluded.updated_at`,
+    key, String(value), expiresAt ?? null, Date.now());
+
+  // One legacy KV read for a key D1 does not have yet. Marker-guarded:
+  // each key costs at most one KV get, ever. KV errors (still limited)
+  // leave no marker, so a later read retries; caller sees "absent".
+  async function migrateKey(key, d1Raw = null) {
+    if (!kvAllowed()) return d1Raw;
+    const merge = MERGE_KEYS.has(key);
+    const markKey = merge ? `merge:${key}` : key;
+    try {
+      if (await marker(markKey)) return d1Raw;
+      const kvRaw = await kv.get(key);
+      if (kvRaw == null) { await mark(markKey, merge ? 'merge_done' : 'absent'); return d1Raw; }
+      const value = merge ? mergeIndexValue(key, d1Raw, kvRaw) : kvRaw;
+      const ttl = legacyTtlMs(key);
+      await putRow(key, value, ttl ? Date.now() + ttl : null);
+      await mark(markKey, merge ? 'merge_done' : 'migrated');
+      return value;
+    } catch (e) {
+      console.error(`kv migrate ${key}: ${e.message}`);
+      return d1Raw;
+    }
+  }
+
+  // One legacy KV list per prefix (marker-guarded), values included, so
+  // no legacy record is left behind. Budget: 4 list calls total
+  // (+1 page per extra 1000 keys) and one get per legacy record.
+  const listAttemptAt = new Map();
+  async function migratePrefix(prefix) {
+    if (!kvAllowed() || !LEGACY_LIST_PREFIXES.includes(prefix)) return;
+    const markKey = `list:${prefix}`;
+    try {
+      if (await marker(markKey)) return;
+      if (Date.now() - (listAttemptAt.get(prefix) || 0) < 10 * 60 * 1000) return;
+      listAttemptAt.set(prefix, Date.now());
+      const names = [];
+      let cursor;
+      do {
+        const page = await kv.list({ prefix, limit: 1000, ...(cursor ? { cursor } : {}) });
+        for (const k of page.keys || []) names.push(k.name);
+        cursor = page.list_complete ? null : page.cursor;
+      } while (cursor && names.length < 10000);
+      const existing = new Set((await all(
+        'SELECT key FROM kv_store WHERE key >= ? AND key < ?',
+        prefix, prefixUpper(prefix))).map((r) => r.key));
+      const todo = names.filter((n) => !existing.has(n));
+      for (let i = 0; i < todo.length; i += 50) {
+        const chunk = todo.slice(i, i + 50);
+        const values = await Promise.all(chunk.map((n) => kv.get(n).catch(() => null)));
+        const stmts = [];
+        chunk.forEach((n, j) => {
+          if (values[j] == null) return;
+          const ttl = legacyTtlMs(n);
+          stmts.push(db.prepare(
+            `INSERT INTO kv_store(key, value, expires_at, updated_at) VALUES(?, ?, ?, ?)
+             ON CONFLICT(key) DO NOTHING`)
+            .bind(n, String(values[j]), ttl ? Date.now() + ttl : null, Date.now()));
+          stmts.push(db.prepare(
+            `INSERT INTO kv_migration(key, state, done_at) VALUES(?, 'migrated', ?)
+             ON CONFLICT(key) DO NOTHING`).bind(n, Date.now()));
+        });
+        if (stmts.length) { await ensure(); await db.batch(stmts); }
+      }
+      await mark(markKey, 'list_done');
+    } catch (e) {
+      console.error(`kv migrate list ${prefix}: ${e.message}`);
+    }
+  }
+
+  const store = {
+    isD1: true,
+    async get(key) {
+      const row = await first(
+        'SELECT value, expires_at FROM kv_store WHERE key = ?', key);
+      if (row && (row.expires_at == null || row.expires_at > Date.now())) {
+        // Index singletons may still need their one-time KV union-merge.
+        if (MERGE_KEYS.has(key) && kvAllowed()) return migrateKey(key, row.value);
+        return row.value;
+      }
+      if (row) { // expired: drop it, never resurrect the KV copy
+        await run('DELETE FROM kv_store WHERE key = ?', key).catch(() => {});
+        await mark(key, 'deleted').catch(() => {});
+        return null;
+      }
+      return migrateKey(key, null);
+    },
+    // Batch read (one SQL query) + lazy legacy fallback for misses.
+    async getMany(keys) {
+      const out = new Map();
+      const uniq = [...new Set(keys)];
+      for (let i = 0; i < uniq.length; i += 90) {
+        const chunk = uniq.slice(i, i + 90);
+        const rows = await all(
+          `SELECT key, value, expires_at FROM kv_store
+           WHERE key IN (${chunk.map(() => '?').join(',')})`, ...chunk);
+        for (const r of rows) {
+          if (r.expires_at == null || r.expires_at > Date.now()) out.set(r.key, r.value);
+        }
+      }
+      for (const k of uniq) {
+        if (!out.has(k)) {
+          const v = await store.get(k).catch(() => null);
+          if (v != null) out.set(k, v);
+        }
+      }
+      return out;
+    },
+    async put(key, value, opts = {}) {
+      const expiresAt = opts.expirationTtl
+        ? Date.now() + opts.expirationTtl * 1000
+        : opts.expiration ? opts.expiration * 1000 : null;
+      await putRow(key, value, expiresAt);
+    },
+    async delete(key) {
+      await run('DELETE FROM kv_store WHERE key = ?', key);
+      // Tombstone: a legacy KV copy must never come back.
+      await mark(key, 'deleted').catch(() => {});
+    },
+    async list({ prefix = '', limit = 1000, cursor = null } = {}) {
+      await migratePrefix(prefix);
+      const lim = Math.min(Math.max(1, limit || 1000), 1000);
+      const rows = await all(
+        `SELECT key FROM kv_store
+         WHERE key >= ? AND key < ? AND (? IS NULL OR key > ?)
+           AND (expires_at IS NULL OR expires_at > ?)
+         ORDER BY key LIMIT ?`,
+        prefix, prefixUpper(prefix), cursor, cursor, Date.now(), lim + 1);
+      const page = rows.slice(0, lim);
+      return {
+        keys: page.map((r) => ({ name: r.key })),
+        list_complete: rows.length <= lim,
+        ...(rows.length > lim ? { cursor: page.at(-1).key } : {}),
+      };
+    },
+    // One-time legacy sweep (first cron minute after the KV reset):
+    // migrates every list prefix + index singletons in one go.
+    async migrateLegacy() {
+      if (!kvAllowed()) return { skipped: 'kv_not_yet' };
+      try {
+        if (await marker('sweep:all')) return { skipped: 'done' };
+        for (const p of LEGACY_LIST_PREFIXES) await migratePrefix(p);
+        await migrateKey('queue:index', (await first(
+          "SELECT value FROM kv_store WHERE key = 'queue:index'"))?.value ?? null);
+        await migrateKey('bk:index', (await first(
+          "SELECT value FROM kv_store WHERE key = 'bk:index'"))?.value ?? null);
+        // Only seal the sweep when every prefix list actually finished.
+        const states = await all(
+          "SELECT key FROM kv_migration WHERE key LIKE 'list:%'");
+        if (states.length >= LEGACY_LIST_PREFIXES.length) {
+          await mark('sweep:all', 'sweep_done');
+          return { done: true };
+        }
+        return { done: false };
+      } catch (e) {
+        console.error(`kv migrate sweep: ${e.message}`);
+        return { done: false, error: e.message };
+      }
+    },
+    async cleanupExpired() {
+      await run('DELETE FROM kv_store WHERE expires_at IS NOT NULL AND expires_at <= ?',
+        Date.now());
+    },
+  };
+  return store;
+}
+const d1StoreCache = new WeakMap();
+export function storageFor(env) {
+  if (!env?.POSTBOT_DB) return env?.POSTBOT_KV;
+  let s = d1StoreCache.get(env.POSTBOT_DB);
+  if (!s) { s = makeD1Store(env); d1StoreCache.set(env.POSTBOT_DB, s); }
+  return s;
+}
 export const CAPTION_LIMIT = 1024; // photo caption cap
 export const TEXT_LIMIT = 4096;    // text-only post cap
 
@@ -689,14 +958,14 @@ const NB_JOB_FRESH_MS = 10 * 60 * 1000;
 async function loadNbJob(env, filmKey) {
   if (!filmKey) return null;
   try {
-    const raw = await env.POSTBOT_KV.get(nbJobKey(filmKey));
+    const raw = await storageFor(env).get(nbJobKey(filmKey));
     return raw ? JSON.parse(raw) : null;
   } catch { return null; }
 }
 
 async function saveNbJob(env, job) {
   job.updatedAt = Date.now();
-  await env.POSTBOT_KV.put(nbJobKey(job.filmKey), JSON.stringify(job),
+  await storageFor(env).put(nbJobKey(job.filmKey), JSON.stringify(job),
     { expirationTtl: 24 * 3600 });
 }
 
@@ -821,19 +1090,19 @@ async function tgUpload(env, method, form) {
 // ---------------------------------------------------------------- session
 const sessKey = (userId) => `sess:${userId}`;
 async function loadSession(env, userId) {
-  const raw = await env.POSTBOT_KV.get(sessKey(userId));
+  const raw = await storageFor(env).get(sessKey(userId));
   return raw ? JSON.parse(raw) : null;
 }
 const sessionWriteCache = new Map();
 async function saveSession(env, userId, sess) {
   const raw = JSON.stringify(sess);
-  if (sessionWriteCache.get(String(userId))?.kv === env.POSTBOT_KV && sessionWriteCache.get(String(userId))?.raw === raw) return;
-  await env.POSTBOT_KV.put(sessKey(userId), raw, { expirationTtl: SESSION_TTL });
-  sessionWriteCache.set(String(userId), { kv: env.POSTBOT_KV, raw });
+  if (sessionWriteCache.get(String(userId))?.kv === storageFor(env) && sessionWriteCache.get(String(userId))?.raw === raw) return;
+  await storageFor(env).put(sessKey(userId), raw, { expirationTtl: SESSION_TTL });
+  sessionWriteCache.set(String(userId), { kv: storageFor(env), raw });
 }
 async function clearSession(env, userId) {
   sessionWriteCache.delete(String(userId));
-  await env.POSTBOT_KV.delete(sessKey(userId));
+  await storageFor(env).delete(sessKey(userId));
 }
 
 function admins(env) {
@@ -1113,7 +1382,7 @@ async function startCoverMaker(env, origin, userId, chatId, url) {
   }
   const jobId = Date.now().toString(36);
   const job = { id: jobId, url, ...parsed, userId: String(userId), chatId: String(chatId), createdAt: Date.now() };
-  await env.POSTBOT_KV.put(coverJobKey(jobId), JSON.stringify(job), { expirationTtl: 7 * 24 * 3600 });
+  await storageFor(env).put(coverJobKey(jobId), JSON.stringify(job), { expirationTtl: 7 * 24 * 3600 });
   const sess = { step: 'cover_making', chatId, data: freshData(), coverJobId: jobId };
   await saveSession(env, userId, sess);
   const res = await dispatchCoverMaker(env, origin, {
@@ -1134,11 +1403,11 @@ async function startCoverMaker(env, origin, userId, chatId, url) {
 const WATCH_KEY = 'cover:watch';
 const WATCH_INTERVAL = 6 * 3600 * 1000;
 async function loadWatches(env) {
-  const raw = await env.POSTBOT_KV.get(WATCH_KEY);
+  const raw = await storageFor(env).get(WATCH_KEY);
   return raw ? JSON.parse(raw) : [];
 }
 async function saveWatches(env, list) {
-  await env.POSTBOT_KV.put(WATCH_KEY, JSON.stringify(list));
+  await storageFor(env).put(WATCH_KEY, JSON.stringify(list));
 }
 export async function driveCoverWatches(env, origin) {
   const list = await loadWatches(env);
@@ -1239,14 +1508,14 @@ export const COMMANDS = [
 export const COMMANDS_VERSION = 'v7-queue';
 const commandsEnsuredFor = new WeakSet();
 export async function ensureCommands(env) {
-  if (commandsEnsuredFor.has(env.POSTBOT_KV)) return false;
+  if (commandsEnsuredFor.has(storageFor(env))) return false;
   const key = `cmds:${COMMANDS_VERSION}`;
   try {
-    if (await env.POSTBOT_KV.get(key)) { commandsEnsuredFor.add(env.POSTBOT_KV); return false; }
+    if (await storageFor(env).get(key)) { commandsEnsuredFor.add(storageFor(env)); return false; }
     await tg(env, 'setMyCommands', { commands: COMMANDS });
     await tg(env, 'setChatMenuButton', { menu_button: { type: 'commands' } }).catch(() => {});
-    await env.POSTBOT_KV.put(key, '1');
-    commandsEnsuredFor.add(env.POSTBOT_KV);
+    await storageFor(env).put(key, '1');
+    commandsEnsuredFor.add(storageFor(env));
     return true;
   } catch (e) { console.error(`ensureCommands: ${e.message}`); return false; }
 }
@@ -1532,24 +1801,24 @@ export function restorePayload(snap, target) {
 // ---- KV index / snapshots
 async function loadIndex(env) {
   try {
-    const raw = await env.POSTBOT_KV.get('bk:index');
+    const raw = await storageFor(env).get('bk:index');
     const ids = raw ? JSON.parse(raw) : [];
     return Array.isArray(ids) ? ids.map(Number).sort((a, b) => a - b) : [];
   } catch { return []; }
 }
 async function saveIndex(env, ids) {
   const clean = [...new Set(ids.map(Number))].sort((a, b) => a - b);
-  await env.POSTBOT_KV.put('bk:index', JSON.stringify(clean));
+  await storageFor(env).put('bk:index', JSON.stringify(clean));
   return clean;
 }
 // KV is eventually consistent; rebuild/merge the index from stored keys so
 // no captured post is ever lost from the list.
 async function mergedIndex(env) {
   let ids = await loadIndex(env);
-  if (typeof env.POSTBOT_KV.list === 'function') {
+  if (typeof storageFor(env).list === 'function') {
     let cursor;
     do {
-      const page = await env.POSTBOT_KV.list({ prefix: 'bk:post:', limit: 1000, ...(cursor ? { cursor } : {}) });
+      const page = await storageFor(env).list({ prefix: 'bk:post:', limit: 1000, ...(cursor ? { cursor } : {}) });
       for (const k of page.keys || []) {
         const id = Number(k.name.slice('bk:post:'.length));
         if (id) ids.push(id);
@@ -1562,7 +1831,7 @@ async function mergedIndex(env) {
 }
 async function storeSnapshot(env, snap, updateIndex = true) {
   if (!snap?.id) return;
-  await env.POSTBOT_KV.put(`bk:post:${snap.id}`, JSON.stringify(snap));
+  await storageFor(env).put(`bk:post:${snap.id}`, JSON.stringify(snap));
   if (updateIndex) {
     const ids = await loadIndex(env);
     if (!ids.includes(snap.id)) await saveIndex(env, [...ids, snap.id]);
@@ -1582,7 +1851,7 @@ const webhookEnsured = new Set();
 async function ensureWebhook(env, origin) {
   if (!origin || !env.WEBHOOK_SECRET || webhookEnsured.has(origin)) return;
   const key = `bk:wh:v2:${origin}`;
-  if (await env.POSTBOT_KV.get(key)) { webhookEnsured.add(origin); return; }
+  if (await storageFor(env).get(key)) { webhookEnsured.add(origin); return; }
   try {
     await tg(env, 'setWebhook', {
       url: `${origin}/webhook`, secret_token: env.WEBHOOK_SECRET,
@@ -1590,24 +1859,24 @@ async function ensureWebhook(env, origin) {
     });
     await tg(env, 'setMyCommands', { commands: COMMANDS });
     await tg(env, 'setChatMenuButton', { menu_button: { type: 'commands' } }).catch(() => {});
-    await env.POSTBOT_KV.put(key, '1');
+    await storageFor(env).put(key, '1');
     webhookEnsured.add(origin);
   } catch (e) { console.error(`ensureWebhook: ${e.message}`); }
 }
 
 // ---- job plumbing (self-chaining invocations, nonce = single chain)
 const loadJob = async (env, kind) => {
-  const raw = await env.POSTBOT_KV.get(`${kind}:job`);
+  const raw = await storageFor(env).get(`${kind}:job`);
   return raw ? JSON.parse(raw) : null;
 };
-const saveJob = (env, kind, job) => env.POSTBOT_KV.put(`${kind}:job`, JSON.stringify(job));
+const saveJob = (env, kind, job) => storageFor(env).put(`${kind}:job`, JSON.stringify(job));
 
 // ---- daily automatic backup state (bk:daily)
 const loadDaily = async (env) => {
-  const raw = await env.POSTBOT_KV.get('bk:daily');
+  const raw = await storageFor(env).get('bk:daily');
   return raw ? JSON.parse(raw) : null;
 };
-const saveDaily = (env, rec) => env.POSTBOT_KV.put('bk:daily', JSON.stringify(rec));
+const saveDaily = (env, rec) => storageFor(env).put('bk:daily', JSON.stringify(rec));
 export function tehranTime(ts) {
   if (!ts) return '—';
   return new Intl.DateTimeFormat('fa-IR', {
@@ -1637,8 +1906,18 @@ function kickJob(env, origin, kind, nonce, ctx) {
 
 // Per-minute cron driver: advance any running backup/restore job one batch.
 export async function driveJobs(env, now = Date.now()) {
-  // KV free tier: list is capped at 1,000/day. Load the queue ONCE via
-  // the single-key index and share it across all minute drivers.
+  // D1 storage: one-time legacy KV sweep on the first cron minute after
+  // the KV limit reset (no-op before it, marker-sealed after), plus an
+  // hourly expired-row cleanup. Queue loads once via the single-key
+  // index + one batch SQL read, shared across all minute drivers.
+  const store = storageFor(env);
+  if (typeof store.migrateLegacy === 'function') {
+    await store.migrateLegacy().catch(() => {});
+  }
+  if (new Date(now).getUTCMinutes() === 0
+      && typeof store.cleanupExpired === 'function') {
+    await store.cleanupExpired().catch(() => {});
+  }
   const drafts = await listQueueDrafts(env).catch(() => []);
   await driveCoverPending(env, now, drafts).catch((e) => console.error(`cover pending: ${e.message}`));
   await driveQueue(env, now, drafts).catch((e) => console.error(`queue publish: ${e.message}`));
@@ -1769,7 +2048,7 @@ export async function runBackfillBatch(env) {
     }
     const snap = snapshotFromMessage(fwd, id);
     if (snap) {
-      await env.POSTBOT_KV.put(`bk:post:${id}`, JSON.stringify(snap));
+      await storageFor(env).put(`bk:post:${id}`, JSON.stringify(snap));
       known.add(id); job.found++; job.consecutiveMiss = 0;
     } else {
       job.missed++; job.consecutiveMiss = 0; // exists but unsupported type
@@ -1873,7 +2152,7 @@ export async function runRestoreBatch(env) {
   let sent = 0;
   while (sent < RS_BATCH && job.nextIdx < job.ids.length) {
     const id = job.ids[job.nextIdx];
-    const raw = await env.POSTBOT_KV.get(`bk:post:${id}`);
+    const raw = await storageFor(env).get(`bk:post:${id}`);
     const snap = raw ? JSON.parse(raw) : null;
     if (!snap) {
       job.failed.push(id);
@@ -1904,7 +2183,7 @@ export async function runRestoreBatch(env) {
     }
     job.nextIdx++; sent++;
     await saveJob(env, 'rs', job);
-    await env.POSTBOT_KV.put(`rs:done:${job.target}`, JSON.stringify({
+    await storageFor(env).put(`rs:done:${job.target}`, JSON.stringify({
       upTo: id, restoredUpTo: job.restoredUpTo, done: job.done,
       failed: job.failed, updatedAt: Date.now(),
     }));
@@ -1935,7 +2214,7 @@ export const draftKey = (jobId) => `draft:${jobId}`;
 const DRAFT_TTL = 7 * 24 * 3600;
 
 async function loadDraft(env, jobId) {
-  const raw = await env.POSTBOT_KV.get(draftKey(jobId));
+  const raw = await storageFor(env).get(draftKey(jobId));
   return raw ? JSON.parse(raw) : null;
 }
 // Single-key queue index. KV list() free cap is 1,000/day, so the
@@ -1949,10 +2228,10 @@ const queueEntryOf = (d) => ({
 });
 async function rebuildQueueIndex(env) {
   const entries = [];
-  if (env.POSTBOT_KV.list) {
+  if (storageFor(env).list) {
     let cursor;
     for (let page = 0; page < 10; page++) {
-      const res = await env.POSTBOT_KV.list({ prefix: 'draft:', ...(cursor ? { cursor } : {}) });
+      const res = await storageFor(env).list({ prefix: 'draft:', ...(cursor ? { cursor } : {}) });
       for (const k of res.keys || []) {
         const d = await loadDraft(env, k.name.slice('draft:'.length)).catch(() => null);
         if (d) entries.push(queueEntryOf(d));
@@ -1962,21 +2241,21 @@ async function rebuildQueueIndex(env) {
     }
   }
   const rec = { updatedAt: Date.now(), entries };
-  await env.POSTBOT_KV.put(QUEUE_INDEX_KEY, JSON.stringify(rec)).catch(() => {});
-  queueIndexCache = { kv: env.POSTBOT_KV, at: Date.now(), entries };
+  await storageFor(env).put(QUEUE_INDEX_KEY, JSON.stringify(rec)).catch(() => {});
+  queueIndexCache = { kv: storageFor(env), at: Date.now(), entries };
   return entries;
 }
 async function loadQueueIndex(env) {
   let rec = null;
   try {
-    const raw = await env.POSTBOT_KV.get(QUEUE_INDEX_KEY);
+    const raw = await storageFor(env).get(QUEUE_INDEX_KEY);
     rec = raw ? JSON.parse(raw) : null;
   } catch { /* rebuild below */ }
   if (!rec || !Array.isArray(rec.entries)
       || Date.now() - (rec.updatedAt || 0) > QUEUE_INDEX_REBUILD_MS) {
     return rebuildQueueIndex(env);
   }
-  queueIndexCache = { kv: env.POSTBOT_KV, at: Date.now(), entries: rec.entries };
+  queueIndexCache = { kv: storageFor(env), at: Date.now(), entries: rec.entries };
   return rec.entries;
 }
 async function touchQueueIndex(env, draft) {
@@ -1990,16 +2269,16 @@ async function touchQueueIndex(env, draft) {
   const next = i >= 0
     ? entries.map((e, j) => (j === i ? entry : e))
     : [...entries, entry];
-  await env.POSTBOT_KV.put(QUEUE_INDEX_KEY,
+  await storageFor(env).put(QUEUE_INDEX_KEY,
     JSON.stringify({ updatedAt: Date.now(), entries: next }));
-  queueIndexCache = { kv: env.POSTBOT_KV, at: Date.now(), entries: next };
+  queueIndexCache = { kv: storageFor(env), at: Date.now(), entries: next };
 }
 const draftWriteCache = new Map();
 async function saveDraft(env, draft) {
   const raw = JSON.stringify(draft);
-  if (!(draftWriteCache.get(draft.jobId)?.kv === env.POSTBOT_KV && draftWriteCache.get(draft.jobId)?.raw === raw)) {
-    await env.POSTBOT_KV.put(draftKey(draft.jobId), raw, { expirationTtl: DRAFT_TTL });
-    draftWriteCache.set(draft.jobId, { kv: env.POSTBOT_KV, raw });
+  if (!(draftWriteCache.get(draft.jobId)?.kv === storageFor(env) && draftWriteCache.get(draft.jobId)?.raw === raw)) {
+    await storageFor(env).put(draftKey(draft.jobId), raw, { expirationTtl: DRAFT_TTL });
+    draftWriteCache.set(draft.jobId, { kv: storageFor(env), raw });
   }
   await touchQueueIndex(env, draft).catch(() => {});
 }
@@ -2371,14 +2650,14 @@ const META_TTL = 7 * 24 * 3600;
 async function loadMetaRec(env, filmKey) {
   if (!filmKey) return null;
   try {
-    const raw = await env.POSTBOT_KV.get(metaKey(filmKey));
+    const raw = await storageFor(env).get(metaKey(filmKey));
     return raw ? JSON.parse(raw) : null;
   } catch { return null; }
 }
 
 async function saveMetaRec(env, rec) {
   rec.updatedAt = Date.now();
-  await env.POSTBOT_KV.put(metaKey(rec.filmKey), JSON.stringify(rec), { expirationTtl: META_TTL });
+  await storageFor(env).put(metaKey(rec.filmKey), JSON.stringify(rec), { expirationTtl: META_TTL });
 }
 
 const META_SCALARS = ['studio', 'series', 'title', 'date', 'coverUrl', 'coverFileId',
@@ -3049,9 +3328,9 @@ async function retryNbExtract(env, origin, userId, chatId, sess) {
 
 // Ready metas that could belong to a links-only draft (ambiguous merge).
 async function listReadyMetas(env, excludeDraftJobId) {
-  if (!env.POSTBOT_KV.list) return [];
+  if (!storageFor(env).list) return [];
   try {
-    const { keys } = await env.POSTBOT_KV.list({ prefix: 'meta:' });
+    const { keys } = await storageFor(env).list({ prefix: 'meta:' });
     const recs = [];
     for (const k of keys.slice(0, 50)) {
       const rec = await loadMetaRec(env, k.name.slice('meta:'.length));
@@ -3144,8 +3423,12 @@ export async function sendBackupFile(env, origin, ctx, chatId) {
   const scanStatus = await ensureBackgroundScan(env, origin, ctx, chatId).catch(() => 'unknown');
   const ids = await mergedIndex(env);
   const posts = [];
+  const store = storageFor(env);
   for (let i = 0; i < ids.length; i += 50) {
-    const raws = await Promise.all(ids.slice(i, i + 50).map((id) => env.POSTBOT_KV.get(`bk:post:${id}`)));
+    const chunk = ids.slice(i, i + 50);
+    const raws = typeof store.getMany === 'function'
+      ? [...(await store.getMany(chunk.map((id) => `bk:post:${id}`))).values()]
+      : await Promise.all(chunk.map((id) => store.get(`bk:post:${id}`)));
     for (const raw of raws) { try { if (raw) posts.push(JSON.parse(raw)); } catch { /* skip */ } }
   }
   const job = await loadJob(env, 'bk');
@@ -3196,7 +3479,7 @@ export async function importBackupData(env, data) {
       mediaGroupId: String(p.mediaGroupId || ''),
     };
     if (!snap.media && !snap.text && !snap.caption) continue;
-    await env.POSTBOT_KV.put(`bk:post:${id}`, JSON.stringify(snap));
+    await storageFor(env).put(`bk:post:${id}`, JSON.stringify(snap));
     known.add(id); imported++;
   }
   const all = await saveIndex(env, [...known]);
@@ -3279,11 +3562,11 @@ async function startRestore(env, origin, ctx, chatId, target, resume) {
   let todo = ids;
   let prevDone = 0;
   if (resume) {
-    const raw = await env.POSTBOT_KV.get(`rs:done:${target}`);
+    const raw = await storageFor(env).get(`rs:done:${target}`);
     const rec = raw ? JSON.parse(raw) : null;
     if (rec?.upTo) { todo = ids.filter((id) => id > rec.upTo); prevDone = rec.done || 0; }
   } else {
-    await env.POSTBOT_KV.delete(`rs:done:${target}`);
+    await storageFor(env).delete(`rs:done:${target}`);
   }
   if (!todo.length) {
     return send(env, chatId, '✅ همه پست‌های بکاپ قبلاً به این کانال منتقل شدن؛ چیزی برای انتقال نمونده.',
@@ -3408,7 +3691,7 @@ async function handleBackupMessage(env, origin, ctx, msg, sess) {
         'ربات رو توی کانال جدید ادمین کن (ارسال پیام روشن) و دوباره آیدی رو بفرست.',
         { inline_keyboard: [[btn('🔙 منوی بازیابی', 'rs_menu')]] });
     }
-    const raw = await env.POSTBOT_KV.get(`rs:done:${targetId}`);
+    const raw = await storageFor(env).get(`rs:done:${targetId}`);
     const rec = raw ? JSON.parse(raw) : null;
     if (rec?.upTo) {
       sess.data.rsTarget = targetId;
@@ -3466,29 +3749,42 @@ function tehranDayLabel(ts, now = Date.now()) {
 let queueSettingsCache = null;
 async function loadQueueSettings(env) {
   let raw = null;
-  try { raw = await env.POSTBOT_KV.get(QUEUE_SETTINGS_KEY); } catch { /* defaults */ }
+  try { raw = await storageFor(env).get(QUEUE_SETTINGS_KEY); } catch { /* defaults */ }
   const s = raw ? JSON.parse(raw) : {};
   const value = {
     intervalMin: QUEUE_INTERVALS.includes(s.intervalMin) ? s.intervalMin : 60,
     paused: !!s.paused,
     startAt: Number.isFinite(s.startAt) && s.startAt > 0 ? s.startAt : null,
   };
-  queueSettingsCache = { kv: env.POSTBOT_KV, at: Date.now(), value };
+  queueSettingsCache = { kv: storageFor(env), at: Date.now(), value };
   return value;
 }
 async function saveQueueSettings(env, settings) {
-  queueSettingsCache = { kv: env.POSTBOT_KV, at: Date.now(), value: settings };
-  await env.POSTBOT_KV.put(QUEUE_SETTINGS_KEY,
+  queueSettingsCache = { kv: storageFor(env), at: Date.now(), value: settings };
+  await storageFor(env).put(QUEUE_SETTINGS_KEY,
     JSON.stringify({ ...settings, updatedAt: Date.now() }));
 }
 
 export async function listQueueDrafts(env, { includePublished = false } = {}) {
   const entries = await loadQueueIndex(env);
   const wanted = entries.filter((e) => includePublished || e.status !== 'published');
-  const drafts = (await Promise.all(
-    wanted.map((e) => loadDraft(env, e.id).catch(() => null)),
-  )).filter((d) => d && (includePublished || d.status !== 'published'));
-  return drafts.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  let drafts;
+  const store = storageFor(env);
+  if (typeof store.getMany === 'function') {
+    // D1: one indexed SQL query for the whole queue (legacy drafts
+    // lazily migrate on miss), instead of one read per draft.
+    const raws = await store.getMany(wanted.map((e) => draftKey(e.id)));
+    drafts = wanted.map((e) => {
+      try { const r = raws.get(draftKey(e.id)); return r ? JSON.parse(r) : null; }
+      catch { return null; }
+    });
+  } else {
+    drafts = await Promise.all(
+      wanted.map((e) => loadDraft(env, e.id).catch(() => null)));
+  }
+  return drafts
+    .filter((d) => d && (includePublished || d.status !== 'published'))
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
 }
 export function queueStateOf(draft, now = Date.now()) {
   if (draft.waitingMagnet || draft.status === 'waiting_magnet') {
@@ -4306,7 +4602,7 @@ async function handleCallback(env, origin, cq, ctx) {
 
   const watchMatch = data.match(/^cover_watch_(\w+)$/);
   if (watchMatch) {
-    const raw = await env.POSTBOT_KV.get(coverJobKey(watchMatch[1]));
+    const raw = await storageFor(env).get(coverJobKey(watchMatch[1]));
     if (!raw) return send(env, chatId, '⚠️ این درخواست قدیمی شده؛ دوباره /cover رو بزن.', await panelKeyboardFor(env));
     const job = JSON.parse(raw);
     const list = await loadWatches(env);
@@ -4990,7 +5286,7 @@ export function channelIdMessage(chat) {
 async function notifyChannelId(env, chat) {
   if (!chat || chat.type !== 'channel' || chat.id == null) return;
   const key = `chanid:${chat.id}`;
-  if (await env.POSTBOT_KV.get(key)) return;
+  if (await storageFor(env).get(key)) return;
   let sent = false;
   for (const adminId of admins(env)) {
     try {
@@ -5000,7 +5296,7 @@ async function notifyChannelId(env, chat) {
       console.error(`channel id DM to ${adminId} failed: ${e.message}`);
     }
   }
-  if (sent) await env.POSTBOT_KV.put(key, '1', { expirationTtl: 365 * 24 * 3600 });
+  if (sent) await storageFor(env).put(key, '1', { expirationTtl: 365 * 24 * 3600 });
 }
 
 export async function handleUpdate(update, env, origin, ctx) {
@@ -5252,12 +5548,12 @@ export async function handleRunnerDone(request, env) {
   const body = await request.json().catch(() => ({}));
   if (body.kind === 'nb_extract') return handleNbExtractDone(env, body);
   if (body.kind === 'cover_meta' && body.job_id) {
-    const raw = await env.POSTBOT_KV.get(coverJobKey(body.job_id));
+    const raw = await storageFor(env).get(coverJobKey(body.job_id));
     const job = raw ? JSON.parse(raw) : { id: body.job_id };
     if (body.studio) job.studio = body.studio;
     if (body.title) job.title = body.title;
     if (Array.isArray(body.stars)) job.stars = body.stars;
-    await env.POSTBOT_KV.put(coverJobKey(body.job_id), JSON.stringify(job), { expirationTtl: 7 * 24 * 3600 });
+    await storageFor(env).put(coverJobKey(body.job_id), JSON.stringify(job), { expirationTtl: 7 * 24 * 3600 });
     return Response.json({ ok: true });
   }
   if (body.kind === 'cover_found' && body.job_id) {
@@ -5488,8 +5784,8 @@ async function driveNbJobs(env, now = Date.now()) {
   // Rescue only; normal extraction dispatches immediately. Scanning
   // nbjob:* every minute burned the KV list quota, so scan every 10m.
   if (new Date(now).getUTCMinutes() % 10 !== 0) return;
-  if (!env.POSTBOT_KV.list) return;
-  const { keys } = await env.POSTBOT_KV.list({ prefix: 'nbjob:' });
+  if (!storageFor(env).list) return;
+  const { keys } = await storageFor(env).list({ prefix: 'nbjob:' });
   for (const k of keys.slice(0, 20)) {
     const job = await loadNbJob(env, k.name.slice('nbjob:'.length)).catch(() => null);
     if (!job || job.status !== 'pending' || job.dispatchedAt) continue;
@@ -5545,7 +5841,11 @@ export default {
         if (!env.AUTO_KEY || request.headers.get('x-auto-key') !== env.AUTO_KEY) {
           return Response.json({ ok: false, error: 'forbidden' }, { status: 403 });
         }
-        return Response.json({ ok: true, admins: admins(env).length });
+        return Response.json({
+          ok: true, admins: admins(env).length,
+          storage: env.POSTBOT_DB ? 'd1' : 'kv',
+          kv_fallback_at: Number(env.KV_FALLBACK_AT) || KV_FALLBACK_AT,
+        });
       }
       if (url.pathname === '/internal/job' && request.method === 'POST') {
         return await handleInternalJob(request, env, origin, ctx);

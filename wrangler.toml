@@ -3,7 +3,14 @@ main = "worker.js"
 compatibility_date = "2025-01-01"
 workers_dev = true
 
-# Session storage (free tier)
+# Primary storage: D1 (kv_store table, migrations/0001_d1_kv_store.sql)
+[[d1_databases]]
+binding = "POSTBOT_DB"
+database_name = "janfada-post-bot-db"
+database_id = "f3aa8182-17f5-48df-bc81-785b566fbe35"
+
+# Legacy KV: read-only lazy-migration fallback after the daily-limit
+# reset (2026-12-20T00:00:00Z). Never written to again.
 [[kv_namespaces]]
 binding = "POSTBOT_KV"
 id = "4b54d0cfe9b34e4b817cc4878956ce3a"
@@ -14,9 +21,10 @@ CHANNEL_ID = "-1005947719477"
 GH_REPO = "rdanger7-prog/janfada-post-bot"
 BOT_USERNAME = "Janfadapostxxxbot"
 WORKER_URL = "https://janfada-post-bot.r-danger7.workers.dev"
+KV_FALLBACK_AT = "1797724800000"
 
 # Secrets (set in Cloudflare dashboard, never in code/chat):
-#   BOT_TOKEN, WEBHOOK_SECRET, GH_TOKEN, RUNNER_KEY
+#   BOT_TOKEN, WEBHOOK_SECRET, GH_TOKEN, RUNNER_KEY, AUTO_KEY
 
 # Daily automatic channel backup: 00:00 UTC = 03:30 Asia/Tehran
 [triggers]
