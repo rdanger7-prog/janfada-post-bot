@@ -790,7 +790,7 @@ test('cover: panel has blue /cover button, four sites listed', () => {
 
 test('menu: COMMANDS has cover exactly once (blue menu button list)', () => {
   const names = COMMANDS.map((c) => c.command);
-  assert.deepEqual(names, ['start', 'cover', 'queue', 'brain', 'backup', 'restore', 'help', 'cancel']);
+  assert.deepEqual(names, ['start', 'cover', 'queue', 'magnet', 'brain', 'backup', 'restore', 'help', 'cancel']);
   assert.equal(names.filter((n) => n === 'cover').length, 1);
   assert.ok(COMMANDS.find((c) => c.command === 'cover').description.includes('پیدا کردن آلبوم عکس'));
   assert.ok(COMMANDS_VERSION.length > 0);
@@ -814,7 +814,7 @@ test('menu: ensureCommands sets commands+menu button once per version (KV flag)'
   assert.equal(calls.length, 2);
   assert.ok(calls[0].url.endsWith('/setMyCommands'));
   assert.deepEqual(calls[0].body.commands.map((c) => c.command),
-    ['start', 'cover', 'queue', 'brain', 'backup', 'restore', 'help', 'cancel']);
+    ['start', 'cover', 'queue', 'magnet', 'brain', 'backup', 'restore', 'help', 'cancel']);
   assert.ok(calls[1].url.endsWith('/setChatMenuButton'));
   assert.deepEqual(calls[1].body.menu_button, { type: 'commands' });
 });
@@ -1825,22 +1825,27 @@ test('phase3 queue: counts, sorting oldest-first, Persian states, summary', asyn
     assert.match(queueStateOf(getDraft(env, 'qsched')).label,
       new RegExp(`زمان‌بندی‌شده ساعت ${tehranHHMM(now + 3600000)} تهران`));
     await handleUpdate(msg({ text: '/start' }), env, ORIGIN);
-    assert.ok(lastKb(calls).some((b) => b.text === '🗓 صف انتشار (5)'),
-      'panel counter from KV');
+    assert.ok(lastKb(calls).some((b) => b.text === '🗓 صف انتشار (4)'),
+      'publish counter excludes waiting-magnet');
+    assert.ok(lastKb(calls).some((b) => b.text === '🧲 صف انتظار مگنت (1)'),
+      'separate magnet queue button on panel');
     await handleUpdate(cb('queue_list'), env, ORIGIN);
     const text = sentTexts(calls);
-    assert.match(text, /آماده انتشار \(منتظر تأیید تو\): <b>1<\/b> · 🧲 منتظر مگنت: <b>1<\/b>/);
+    assert.match(text, /آماده انتشار \(منتظر تأیید تو\): <b>1<\/b>/);
     assert.match(text, /زمان‌بندی‌شده: <b>1<\/b>/);
     assert.match(text, /منتظر اطلاعات: <b>2<\/b>/);
     const itemBtns = lastKb(calls).filter((b) => b.callback_data.startsWith('queue_open:'));
     assert.deepEqual(itemBtns.map((b) => b.callback_data),
       ['queue_open:qold', 'queue_open:qsched', 'queue_open:qcaptcha',
-        'queue_open:qreading', 'queue_open:qmagnet']);
+        'queue_open:qreading'], 'waiting-magnet not mixed into publish queue');
     assert.match(itemBtns[0].text, /Brazzers • Queue Film — منتظر تأیید/);
     assert.match(itemBtns[2].text, /فیلم بدون اطلاعات/);
     assert.match(itemBtns[2].text, /منتظر اطلاعات \(کپچا\)/);
     assert.match(itemBtns[3].text, /در حال خواندن اطلاعات/);
-    assert.match(itemBtns[4].text, /EvilAngel • Magnet Film — منتظر مگنت/);
+    await handleUpdate(cb('magnet_list'), env, ORIGIN);
+    const magnetBtns = lastKb(calls).filter((b) => b.callback_data.startsWith('queue_open:'));
+    assert.deepEqual(magnetBtns.map((b) => b.callback_data), ['queue_open:qmagnet']);
+    assert.match(magnetBtns[0].text, /EvilAngel/, 'no sub-series -> studio fallback label');
   } finally { restore(); }
 });
 
@@ -2202,7 +2207,7 @@ test('phase3 waiting_magnet: internal model, queue display, links fill later', a
     let draft = getDraft(env, 'qmag');
     assert.equal(draft.waitingMagnet, true);
     assert.equal(queueStateOf(draft).key, 'waiting_magnet');
-    assert.match(sentTexts(calls), /منتظر مگنت/);
+    assert.match(sentTexts(calls), /صف انتظار مگنت/);
     assert.equal(env._store.get(`sess:${U}`), undefined,
       'no preview auto-open while waiting for magnet');
     // Magnet downloaded: real links for same job fill the item.
