@@ -1,0 +1,43 @@
+name: Janfada RSS sample validation
+on:
+  push:
+    branches: ['test/janfada-rss-480-20261220']
+    paths: ['.github/workflows/janfada-rss-480.yml']
+permissions: {}
+jobs:
+  rss:
+    if: github.run_number == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Check RSS item without downloading media
+        run: |
+          python3 - <<'PY'
+          import json, urllib.request, urllib.error, urllib.parse, xml.etree.ElementTree as ET
+          class StopRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          report=dict(status=None,confirmed=False)
+          try:
+              request=urllib.request.Request('https://xxxclub.to/feed/480p.SD.xml',headers={'Accept':'application/rss+xml, application/xml, text/xml'})
+              with urllib.request.build_opener(StopRedirect()).open(request,timeout=15) as r:
+                  report.update(status=r.status,type=r.headers.get_content_type(),challenge=r.headers.get('cf-mitigated')=='challenge')
+                  data=r.read(1500001)
+                  if len(data)>1500000 or b'<!DOCTYPE' in data.upper(): raise ValueError()
+                  items=ET.fromstring(data).findall('./channel/item')
+                  report.update(items=len(items),links=0,titles=0,matches=0)
+                  for item in items:
+                      title=' '.join(item.findtext('title','').lower().split())
+                      link=item.findtext('link','').strip()
+                      magnet=link.lower().startswith('magnet:?')
+                      report['links']+=int(magnet)
+                      if title!='pornworld 26 12 20 aleksa mink xxx 480p mp4-xxx [xc]': continue
+                      report['titles']+=1
+                      ids=urllib.parse.parse_qs(urllib.parse.urlsplit(link).query).get('xt',[])
+                      if magnet and [v.lower() for v in ids]==['urn:btih:fd06660a0d61112dbca306c19bc373447a546068']: report['matches']+=1
+                  report['confirmed']=report['matches']==report['titles']==1
+          except urllib.error.HTTPError as e:
+              report.update(status=e.code,challenge=e.headers.get('cf-mitigated')=='challenge')
+          except Exception as e: report['error']=type(e).__name__
+          print('RSS_RESULT',json.dumps(report))
+          raise SystemExit(0 if report['confirmed'] else 1)
+          PY
