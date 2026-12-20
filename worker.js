@@ -496,6 +496,7 @@ export function editPreviewKeyboard(data = {}, hasLinks = false, opts = {}) {
     inline_keyboard: [
       ...(opts.retry ? [[btn('🔁 تلاش دوباره خواندن ناتی‌بلاگ', 'nb_retry', 'primary')]] : []),
       [btn('🖼 تعویض کاور', 'edit_cover', 'primary')],
+      ...(opts.draftJobId&&!opts.waitingMagnet?[[btn('🔎 آلبوم و جست‌وجوی کاور','album8:'+opts.draftJobId,'primary')]]:[]),
       [btn('🏢 شرکت', 'edit_studio')],
       [btn('🎬 عنوان', 'edit_title')],
       [btn('⭐ بازیگرها', 'edit_stars')],
@@ -1530,6 +1531,7 @@ export async function driveCoverWatches(env, origin) {
       kind: 'cover_maker', watch: '1', job_id: w.id, user_id: w.userId,
       chat_id: w.chatId, url: w.url, slug: w.slug,
       studio_slug: w.studioSlug, studio: w.studio, rest: w.rest,
+      ...(w.film?{film:w.film,queue_id:w.queueId}:{}),
     }).catch((e) => console.error(`cover watch dispatch: ${e.message}`));
   }
   if (changed) await saveWatches(env, list);
@@ -4053,6 +4055,37 @@ export function queueCounts(drafts, now = Date.now()) {
   return c;
 }
 
+function albumFields8(d, edits={}) {
+  const m=d.meta||{}, v=d.pendingPublish?.data||d.publishData?.data||{};
+  const tidy=x=>String(x||'').trim().replace(/\s+/g,' ');
+  const raw=[edits.stars,v.stars,m.stars].find(x=>Array.isArray(x)&&x.length)||[];
+  const stars=[...new Set(raw.map(tidy).filter(Boolean))];
+  const series=tidy(edits.series||v.series||m.series),sub=tidy(d.brainSub);
+  const studio=tidy(edits.studio||v.studio||m.studio||d.brainCompany);
+  const same=(a,b)=>a.toLowerCase().replace(/[^a-z0-9]/g,'')===b.toLowerCase().replace(/[^a-z0-9]/g,'');
+  let label=sub||series||studio;
+  if(series&&sub&&!same(series,sub)&&(edits.series||v.series)&&!same(studio,sub))label=series;
+  if(!sub)label=label.replace(/([a-z0-9])([A-Z])/g,'$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g,'$1 $2');
+  return {label,studio,title:tidy(edits.title||v.title||m.title||d.title),stars};
+}
+function albumLabel8(d){
+  const f=albumFields8(d);
+  return [f.label||'بدون مجموعه',f.stars.join(' & ')||f.title||'بدون اطلاعات'].join(' • ');
+}
+function albumMenu8(f,raw,id){
+  const link=(text,url)=>({text,url});
+  const q=encodeURIComponent([f.title,...f.stars,f.label].filter(Boolean).join(' ').slice(0,320));
+  const rows=[[link('Google Images','https://www.google.com/search?tbm=isch&q='+q),link('Yandex','https://yandex.com/images/search?text='+q),link('Bing','https://www.bing.com/images/search?q='+q)]];
+  if(raw&&raw.length<500&&isPublicFetchUrl(raw)){
+    const u=new URL(raw);
+    if(u.protocol==='https:'&&!u.search&&!u.hash&&!/(^|\.)(telegram\.org|t\.me|workers\.dev)$/i.test(u.hostname)&&!/\/(bot\d+|file\/bot|internal\/)/i.test(u.pathname)){
+      const p=encodeURIComponent(raw);
+      rows.push([link('🔍 Lens','https://lens.google.com/uploadbyurl?url='+p),link('🔍 Yandex','https://yandex.com/images/search?rpt=imageview&url='+p),link('🔍 Bing','https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:'+p)]);
+    }
+  }
+  return {inline_keyboard:[...rows,[btn('↩️ باز کردن پست','queue_open:'+id)]]};
+}
+
 function queueItemTitle(draft) {
   const studio = draft.meta?.studio || draft.publishData?.data?.studio || '';
   const title = draft.meta?.title || draft.publishData?.data?.title || draft.title || '';
@@ -4119,7 +4152,8 @@ async function showQueue(env, chatId, note = '', ui = null) {
     lines.push('', 'قدیمی‌تر اول 👇 روی هر فیلم بزن تا پیش‌نمایشش باز بشه:');
   }
   const rows = drafts.slice(0, 30).map((d) => {
-    const text = `${queueItemTitle(d)} — ${queueStateOf(d).label}`;
+    const state=queueStateOf(d);
+    const text=(state.key==='waiting_approval'?'':state.key==='scheduled'?'🗓 '+tehranHHMM(d.scheduledAt)+' · ':state.label+' · ')+albumLabel8(d);
     return [btn(text.length > 64 ? text.slice(0, 63) + '…' : text,
       `queue_open:${d.jobId}`,
       queueStateOf(d).key === 'publish_error' ? 'danger' : undefined)];
@@ -5476,6 +5510,29 @@ async function handleCallback(env, origin, cq, ctx) {
   const ui = uiOf(cq);
   await tg(env, 'answerCallbackQuery', { callback_query_id: cq.id }).catch(() => {});
 
+  const lookup8=data.match(/^album8:([A-Za-z0-9_-]{1,48})$/);
+  if(lookup8){
+    const id=lookup8[1],d=await loadDraft(env,id);
+    if(!d||d.status==='published'||isWaitingMagnet(d))return send(env,chatId,'این پست در صف انتشار نیست.');
+    const sess=await loadSession(env,userId);
+    const f=albumFields8(d,sess?.draftJobId===id?sess.data||{}:{});
+    if(!f.title||!f.stars.length)return send(env,chatId,'اول عنوان و نام بازیگرها را در پیش‌نمایش کامل کن.');
+    const menu=albumMenu8(f,d.meta?.coverUrl,id);
+    const store=storageFor(env),lock='album8:'+id,now=Date.now();
+    let notice='جست‌وجو به‌تازگی درخواست شده. نتیجه در همین گفتگو می‌آید.';
+    if(now-Number(await store.get(lock)||0)>60000){
+      const jobId=crypto.randomUUID().replace(/-/g,'');
+      const url=isNaughtyBlogUrl(d.nbUrl||'')?d.nbUrl:'';
+      const parsed=parseNaughtySlug(url)||{slug:''};
+      const film={title:f.title,stars:f.stars,studio:f.studio||f.label,series:f.label};
+      const job={...parsed,id:jobId,url,studio:film.studio,stars:film.stars,title:film.title,film,queueId:id,userId:String(userId),chatId:String(chatId),createdAt:now};
+      await store.put(coverJobKey(jobId),JSON.stringify(job),{expirationTtl:604800});
+      const r=await dispatchCoverMaker(env,origin,{kind:'cover_maker',job_id:jobId,user_id:job.userId,chat_id:job.chatId,url,slug:parsed.slug||'',studio:film.studio,film,queue_id:id}).catch(()=>null);
+      if(r?.ok){await store.put(lock,String(now),{expirationTtl:120});notice='جست‌وجوی چهار سایت شروع شد. لینک آلبوم‌های احتمالی جداگانه می‌آید.';}
+      else notice='جست‌وجوی خودکار شروع نشد. می‌تونی از دکمه‌های زیر استفاده کنی.';
+    }
+    return send(env,chatId,'🔎 <b>'+escapeHtml(f.label)+' • '+escapeHtml(f.stars.join(' & '))+'</b>\n'+escapeHtml(f.title)+'\n\n'+notice+'\nردیف اول جست‌وجوی عنوان و بازیگرهاست.'+(menu.inline_keyboard.length===3?'\nبا لمس 🔍 آدرس عمومی عکس مرجع به همان موتور داده می‌شود.':'\nلینک عمومی قابل استفاده برای عکس مرجع موجود نیست.')+'\nعکس بدون برهنگی را خودت بررسی کن و با «تعویض کاور» روی همین پست بگذار.',menu);
+  }
   const choice7=data.match(/^rss_ok:([0-9a-f]{32})$/);
   if(choice7){
     const saved=JSON.parse(await storageFor(env).get('rss7:pick:'+choice7[1])||'null');
