@@ -439,6 +439,17 @@ def album_matches(url, html, film):
         return False
     studio = _flat(film["studio"])
     title_words = [w for w in slugify(film["title"]).split("-") if len(w) > 3]
+    series = _flat(film.get('series') or '')
+    if film.get('series') and models:
+        full = _flat(film['title'])
+        if len(full) >= 8 and full in hay:
+            return True
+        distinctive = {w for w in title_words if w not in ('with', 'from', 'that', 'this', 'your', 'they', 'their')}
+        if distinctive:
+            return (sum(w in hay for w in distinctive) >= min(2, len(distinctive))
+                    and ((studio and studio in hay) or (series and series in hay)
+                         or all(m in hay for m in models)))
+        return bool(series and series in hay and all(m in hay for m in models))
     if studio and studio in hay:
         return True
     hits = sum(1 for w in title_words if w in hay)
@@ -943,37 +954,60 @@ def fetch_naughtyblog(url, slug="", session=None):
 
 
 def search_all(film, session=None):
+    from concurrent.futures import ThreadPoolExecutor
+    from urllib.parse import urlparse
     q_model = quote_plus(film["stars"][0]) if film["stars"] else quote_plus(film["title"])
     q_full = quote_plus((film["studio"] + " " + " ".join(film["stars"]) + " " + film["title"]).strip())
-    results = {}
-    results["sweet-pornstars.com"] = search_sweet(film, session)
-    # auntmia: search answered via worker but its only 'related' link
-    # was /u/auth.php junk (now rejected); model pages are the other
-    # entry point — gallery links parsed from both.
-    model_slug = slugify(film["stars"][0]) if film["stars"] else ""
-    results["auntmia.com"] = search_generic("auntmia.com", [
-        f"https://www.auntmia.com/search/?q={q_model}",
-        f"https://www.auntmia.com/models/{model_slug}/" if model_slug else "https://www.auntmia.com/",
-        f"https://www.auntmia.com/pornstars/{model_slug}/" if model_slug else "https://www.auntmia.com/",
-        f"https://www.auntmia.com/?q={q_full}",
-    ], film, session)
-    # babesandgirls: canonical host is www; galleries live at root slugs,
-    # /models index exists. Search patterns are best-effort; 404s are
-    # reported honestly in the diagnostic.
-    results["babesandgirls.com"] = search_generic("babesandgirls.com", [
-        f"https://www.babesandgirls.com/search?q={q_model}",
-        f"https://www.babesandgirls.com/?q={q_model}",
-        f"https://www.babesandgirls.com/models/{slugify(film['stars'][0])}" if film["stars"] else "https://www.babesandgirls.com/models",
-    ], film, session)
-    # pornpics: /?q= search 404s live; /channels/<studio>/ answered
-    # 200 real page. Channel + pornstar pages first, gallery links
-    # parsed from them; search kept as last resort.
-    results["pornpics.com"] = search_generic("pornpics.com", [
-        f"https://www.pornpics.com/channels/{slugify(film['studio'])}/",
-        f"https://www.pornpics.com/pornstars/{model_slug}/" if model_slug else "https://www.pornpics.com/",
-        f"https://www.pornpics.com/?q={q_model}",
-    ], film, session)
-    return results
+    model_slug = slugify(film['stars'][0]) if film['stars'] else ''
+    sources = {
+        'sweet-pornstars.com': [],
+        'auntmia.com': [
+            f"https://www.auntmia.com/search/?q={q_model}",
+            f"https://www.auntmia.com/models/{model_slug}/" if model_slug else "https://www.auntmia.com/",
+            f"https://www.auntmia.com/pornstars/{model_slug}/" if model_slug else "https://www.auntmia.com/",
+            f"https://www.auntmia.com/?q={q_full}",
+        ],
+        'babesandgirls.com': [
+            f"https://www.babesandgirls.com/search?q={q_model}",
+            f"https://www.babesandgirls.com/?q={q_model}",
+            f"https://www.babesandgirls.com/models/{slugify(film['stars'][0])}" if film["stars"] else "https://www.babesandgirls.com/models",
+        ],
+        'pornpics.com': [
+            f"https://www.pornpics.com/channels/{slugify(film['studio'])}/",
+            f"https://www.pornpics.com/pornstars/{model_slug}/" if model_slug else "https://www.pornpics.com/",
+            f"https://www.pornpics.com/?q={q_model}",
+        ],
+    }
+
+    def lookup(site):
+        client = None
+        try:
+            client = make_session() if session is None else session
+            if site == 'sweet-pornstars.com':
+                result = search_sweet(film, client)
+            else:
+                result = search_generic(site, sources[site], film, client)
+            state, url, images, note = result
+            if state == 'found':
+                parsed = urlparse(url)
+                host = (parsed.hostname or '').lower()
+                if (parsed.scheme != 'https' or parsed.username or parsed.password
+                        or not (host == site or host.endswith('.' + site))):
+                    return ('notfound', '', [], 'Unverified album domain')
+            return result
+        except Exception as exc:
+            return ('error', '', [], type(exc).__name__)
+        finally:
+            if session is None and client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+    if session is not None:
+        return {site: lookup(site) for site in SITES}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return dict(zip(SITES, pool.map(lookup, SITES)))
 
 
 def diag_text(results, nb_lines=None):
@@ -1250,9 +1284,11 @@ def album_links_message(studio, title, stars, results):
             found += 1
             href = esc_html(url).replace('"', "&quot;")
             count = f" ({len(imgs)} عکس)" if imgs else ""
-            lines.append(f"✅ {site}: عکس هست{count}")
+            lines.append(f"✅ {site}: آلبوم احتمالی{count}")
             lines.append(f'🔗 <a href="{href}">باز کردن صفحه آلبوم</a>')
-        elif st in ("blocked", "error"):
+        elif st == 'error':
+            lines.append(f'⚠️ {site} — خطای جست‌وجو')
+        elif st == 'blocked':
             lines.append(f"⛔ {site}: مسدود")
         else:
             lines.append(f"➖ {site}: پیدا نشد")
@@ -1260,8 +1296,7 @@ def album_links_message(studio, title, stars, results):
     if found:
         lines.append(f"در {found} از {len(SITES)} سایت آلبوم پیدا شد؛ لینک رو باز کن و عکس دلخواهت رو دانلود کن 👆")
     else:
-        lines.append("آلبوم این فیلم هنوز توی هیچ‌کدوم از ۴ سایت نیومده؛ احتمالاً با تأخیر میاد. "
-                     "اگه خواستی زیر نظرش بگیرم تا به محض اومدن لینکش رو بفرستم 👇")
+        lines.append('آلبوم قابل تأیید پیدا نشد. برای بررسی دوباره، زیر نظر بگیر را بزن.')
     return "\n".join(lines), found
 
 
@@ -1274,11 +1309,16 @@ def run_cover_maker(payload):
     WORKER_BASE = payload.get("base") or ""
     session = make_session()
     try:
-        # 1) Film info: every NaughtyBlog domain variant, title from
+        # Prefer the edited queue snapshot. Legacy /cover uses title from
         # og:title/<title>/h1, image og/twitter/JSON-LD/article img;
         # known-studio slug fallback. Title never = slug rest.
-        film, image_url, nb_lines = fetch_naughtyblog(
-            payload["url"], payload.get("slug") or "", session)
+        supplied = payload.get('film')
+        if isinstance(supplied, dict) and supplied.get('title') and supplied.get('stars'):
+            film = dict(supplied)
+            image_url, nb_lines = '', ['Queue metadata']
+        else:
+            film, image_url, nb_lines = fetch_naughtyblog(
+                payload['url'], payload.get('slug') or '', session)
         if not film["studio"] and payload.get("studio"):
             film["studio"] = payload["studio"]
         studio, stars, title = film["studio"], film["stars"], film["title"]
@@ -1289,7 +1329,7 @@ def run_cover_maker(payload):
                                 "studio": studio, "title": title, "stars": stars})
 
         # 2) Search the four gallery sites.
-        results = search_all(film, session)
+        results = search_all(film)
         diag = diag_text(results, nb_lines)
         print(diag)
         text, found = album_links_message(studio, title, stars, results)
@@ -1300,6 +1340,9 @@ def run_cover_maker(payload):
         if not found and not watch:
             rows.append([{"text": "👀 زیر نظر بگیر؛ آلبوم اومد خبرم کن",
                           "callback_data": f"cover_watch_{job_id}", "style": "primary"}])
+        qid = str(payload.get('queue_id', ''))
+        if re.fullmatch(r'[A-Za-z0-9_-]{1,48}', qid):
+            rows.append([{'text': '↩️ باز کردن همان پست', 'callback_data': 'queue_open:' + qid}])
         rows.append([{"text": "🏠 پنل", "callback_data": "panel"}])
         tg_api(token, "sendMessage", data={
             "chat_id": chat_id, "parse_mode": "HTML", "text": text,
