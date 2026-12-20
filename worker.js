@@ -505,7 +505,8 @@ export function editPreviewKeyboard(data = {}, hasLinks = false, opts = {}) {
       [watermarkToggleButton(data)],
       [btn('📌 پی‌نوشت', 'edit_note')],
       ...(opts.waitingMagnet
-        ? [[btn('🧲 دادن مگنت', `brain_magnet:${opts.draftJobId}`, 'success')],
+        ? [[btn('⚡ دریافت مگنت فوری', `rss_now:${opts.draftJobId}`, 'primary')],
+           [btn('🧲 دادن مگنت', `brain_magnet:${opts.draftJobId}`, 'success')],
            [btn('🗑 حذف از صف انتظار مگنت', `magnet_del_one:${opts.draftJobId}`, 'danger')]]
         : [[btn('✅ ثبت', 'edit_submit', 'success')]]),
       ...(opts.scheduledAt ? [[
@@ -5475,6 +5476,26 @@ async function handleCallback(env, origin, cq, ctx) {
   const ui = uiOf(cq);
   await tg(env, 'answerCallbackQuery', { callback_query_id: cq.id }).catch(() => {});
 
+  const instant=data.match(/^rss_now:([A-Za-z0-9_-]{1,40})$/);
+  if(instant){
+    const id=instant[1],d=await loadDraft(env,id);
+    if(!isWaitingMagnet(d)||d.magnetGivenAt)return send(env,chatId,'این پست دیگر منتظر مگنت نیست.');
+    const store=storageFor(env),secret=JSON.parse(await store.get('rss6:instant')||'null');
+    if(!secret)return send(env,chatId,'اتصال گوگل هنوز آماده نیست.');
+    const ts=Date.now();
+    if(ts-Number(await store.get('rss6:last:'+id)||0)<20000)return send(env,chatId,'جست‌وجوی این پست همین الان درخواست شده.');
+    await store.put('rss6:last:'+id,String(ts),{expirationTtl:120});
+    const sig=await rssSign6(secret,id+'.'+ts);
+    const label=escapeHtml(magnetItemLabel(d).slice(0,100));
+    await send(env,chatId,'🔎 در حال جست‌وجوی مگنت ۴۸۰ برای '+label);
+    let msg='ارتباط با گوگل تأیید نشد. بررسی ساعتی ادامه دارد.';
+    try{
+      const res=await fetch('https://script.google.com/macros/s/AKfycbxqHzA1Lxe62_23Z0iuXiJcEa41T7Vm1US6tvLi23O-2gmO3u3f81bWsIvmKcm2VfSq/exec',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({id,ts,sig}),redirect:'follow'});
+      const x=await res.json();
+      if(res.ok&&Number.isInteger(x.total))msg=x.accepted?'✅ مگنت به دانلودر تحویل شد.':x.previous?'✅ قبلاً به دانلودر تحویل شده.':x.failed?'⚠️ تحویل تأیید نشد. وضعیت دانلودر را بررسی کن.':x.ambiguous?'چند نتیجه پیدا شد. انتخاب خودکار انجام نشد.':!x.total?'پست دیگر در صف نیست.':'فعلاً مگنت مطمئن پیدا نشد. در نوبت ساعتی بعد دوباره بررسی می‌شود.';
+    }catch{}
+    return send(env,chatId,label+'\n'+msg);
+  }
   if (data === 'help') return showText(env, chatId, HELP, await panelKeyboardFor(env), ui);
   if (data === 'nb_add') {
     const sess = { step: 'nb_add', chatId, data: freshData() };
@@ -6982,20 +7003,36 @@ export default {
 };
 
 // Phase 5. Only queue matches can reach intake. No publish action.
+function rssFields6(d){
+  const m=draftDataSnapshot(d), title=String(d.title||'').split(/\s+[-–—]\s+/);
+  const cast=m.stars?.length?m.stars:d.meta?.stars?.length?d.meta.stars:title.length>1?title[0].split(/\s*(?:&|,|\band\b)\s*/i):[];
+  const site=String(d.brainSub||m.series||m.studio||d.brainCompany||'').replace(/[^a-zA-Z0-9]/g,'');
+  const stars=cast.map(x=>String(x).trim()).filter(Boolean);
+  const name=title.length>1?title.slice(1).join(' - '):m.title||d.title||'';
+  return {site,stars,name,date:parseDate(m.date||d.meta?.date)};
+}
 function rssMatches5(d, rows) {
-  if(!d?.waitingMagnet || d.status!=='waiting_magnet' || d.magnetGivenAt || !d.filmKey || !d.nbUrl || d.metaStatus!=='ok' || d.publishState || d.links?.video) return [];
-  const m=draftDataSnapshot(d);
-  const norm=s=>String(s||'').normalize('NFKD').toLowerCase().replace(/[^a-z0-9]/g,'');
-  const site=norm(d.brainSub||m.series||m.studio||d.brainCompany);
-  const date=parseDate(m.date);
-  const stars=Array.isArray(m.stars)?m.stars.map(norm):[];
-  if(!site || !date || !stars.length || stars.some(s=>s.length<3)) return [];
-  return rows.filter(r=>{
+  if(!d?.waitingMagnet || d.status!=='waiting_magnet' || d.magnetGivenAt || !d.filmKey || !d.nbUrl || d.publishState || d.links?.video) return [];
+  const norm=s=>brainNormName(String(s||'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'')).replace(/ /g,'');
+  const f=rssFields6(d), site=norm(f.site), stars=f.stars.map(norm), title=norm(f.name);
+  if(!site||!stars.length||stars.some(s=>s.length<3))return [];
+  const hits=[],exact=[];
+  for(const r of rows){
     const a=r.title.match(/^(\S+) (\d\d \d\d \d\d) (.+?) XXX 480p MP4-XXX(?: \[XC\])?$/i);
-    if(!a || norm(a[1])!==site || parseDate(a[2])!==date) return false;
-    const cast=a[3].split(/\s+/).map(norm);
-    return stars.every(s=>cast.some((_,i)=>cast.slice(i).some((_,j)=>cast.slice(i,i+j+1).join('')===s)));
-  });
+    if(!a||norm(a[1])!==site||!parseDate(a[2]))continue;
+    const words=a[3].split(/\s+/).map(norm);
+    if(!stars.every(s=>words.some((_,i)=>words.slice(i).some((_,j)=>words.slice(i,i+j+1).join('')===s))))continue;
+    const full=title.length>=8&&norm(a[3]).endsWith(title)&&!stars.includes(title);
+    if(full)exact.push(r);
+    if(f.date&&parseDate(a[2])===f.date)hits.push(r);
+  }
+  return exact.length?exact:hits;
+}
+async function rssSign6(key,message){
+  const enc=new TextEncoder();
+  const k=await crypto.subtle.importKey('raw',enc.encode(key),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  const buf=await crypto.subtle.sign('HMAC',k,enc.encode(message));
+  return Array.from(new Uint8Array(buf),n=>n.toString(16).padStart(2,'0')).join('');
 }
 async function rss5(request,env){
   const deny=()=>new Response('Forbidden',{status:403});
@@ -7005,18 +7042,38 @@ async function rss5(request,env){
   if(Array.from(new Uint8Array(digest),n=>n.toString(16).padStart(2,'0')).join('')!=='ef16ebfb0dd8aae131505c609dac27d744bcc838afb3ea98111daf7076497e29') return deny();
   const body=await request.json();
   const rows=body.rows;
-  if(!Array.isArray(rows)||rows.length>150||rows.some(r=>typeof r.title!=='string'||r.title.length>400||!(/^[a-f0-9]{40}$/).test(r.hash))) return new Response('Invalid',{status:400});
+  if(!Array.isArray(rows)||rows.length>300||rows.some(r=>typeof r.title!=='string'||r.title.length>400||!(/^[a-f0-9]{40}$/).test(r.hash))) return new Response('Invalid',{status:400});
   const db=env.POSTBOT_DB, uid=admins(env)[0];
   const stats={ok:true,preview:body.preview!==false,rows:rows.length,enabled:!!(await loadBrain(env)).state.enabled,waiting:0,matched:0,accepted:0,previous:0,failed:0};
   if(!db||!uid||!env.AUTO_KEY) return Response.json({...stats,ok:false});
   const dis=await loadBrainDismissed(env);
   const queue=(await listQueueDrafts(env)).filter(d=>d.waitingMagnet&&!d.magnetGivenAt&&!dis.filmKeys.has(d.filmKey)&&!dis.slugs.has(slugFromNbUrl(d.nbUrl||'')));
   stats.waiting=queue.length;
+  const target=String(body.id||'');
+  if(body.op==='plan'){
+    const store=storageFor(env);
+    const signingKey=JSON.stringify(await rssSign6(key,'instant-v1'));
+    if(await store.get('rss6:instant')!==signingKey)await store.put('rss6:instant',signingKey);
+    const items=[];
+    if(stats.enabled||target){
+      const taken=new Set((await db.prepare("SELECT film FROM rss5_jobs WHERE state='accepted'").all()).results.map(x=>x.film));
+      for(const d of queue){
+        if(target&&d.jobId!==target)continue;
+        const f=rssFields6(d);
+        const q=f.site&&f.stars[0]?(f.site+' '+f.stars[0]).slice(0,120):'';
+        items.push({id:d.jobId,q,done:taken.has(d.filmKey)});
+      }
+    }
+    return Response.json({ok:true,enabled:stats.enabled,items});
+  }
+  stats.ambiguous=0;
   const sets=queue.map(d=>rssMatches5(d,rows));
   for(const [i,set] of sets.entries()){
-    if(set.length!==1||sets.filter(ss=>ss.some(x=>x.hash===set[0].hash)).length!==1) continue;
+    if(target&&queue[i].jobId!==target)continue;
+    if(!set.length)continue;
+    if(set.length!==1||sets.filter(ss=>ss.some(x=>x.hash===set[0].hash)).length!==1){stats.ambiguous++;continue;}
     stats.matched++;
-    if(stats.preview||!stats.enabled||stats.accepted+stats.failed>=5) continue;
+    if(stats.preview||(!stats.enabled&&!target)) continue;
     const d=await loadDraft(env,queue[i].jobId);
     const r=set[0];
     if(d?.filmKey!==queue[i].filmKey||rssMatches5(d,rows).length!==1||!rssMatches5(d,rows).includes(r)) continue;
@@ -7030,9 +7087,11 @@ async function rss5(request,env){
     try {
       const current=await loadDraft(env,d.jobId);
       if(!rssMatches5(current,rows).includes(r)) throw Error('changed');
-      const m=draftDataSnapshot(current);
+      const m=draftDataSnapshot(current),fields=rssFields6(current);
+      if(!m.stars?.length)m.stars=fields.stars;
+      if(!current.meta?.title)m.title=fields.name;
       const magnet='magnet:?xt=urn:btih:'+r.hash+'&dn='+encodeURIComponent(r.title)+'&tr=udp%3A%2F%2Ftracker.torrent.eu.org%3A451%2Fannounce&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce';
-      const payload={nb_url:d.nbUrl,film_key:d.filmKey,magnet,direct_url:'',user_id:String(uid),title:m.title||d.title||'',filename:filmFilename(m.stars,m.title||d.title||'',d.meta?.underCoverLine||''),metadata:current.meta};
+      const payload={nb_url:d.nbUrl,film_key:d.filmKey,magnet,direct_url:'',user_id:String(uid),title:m.title||d.title||'',filename:filmFilename(m.stars,m.title||d.title||'',d.meta?.underCoverLine||''),metadata:current.meta||{stars:fields.stars,title:fields.name,series:fields.site,date:parseDate(r.title.split(' ').slice(1,4).join(' '))}};
       const init={method:'POST',redirect:'manual',headers:{'content-type':'application/json','x-auto-key':env.AUTO_KEY},body:JSON.stringify(payload)};
       const res=env.DOWNLOADER?await env.DOWNLOADER.fetch('https://internal/internal/intake',init):await fetch((env.DOWNLOADER_URL||'https://tg-dl-bot.r-danger7.workers.dev')+'/internal/intake',init);
       const ack=await res.json();
