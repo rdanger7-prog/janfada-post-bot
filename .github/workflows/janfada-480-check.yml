@@ -1,0 +1,52 @@
+name: Janfada 480 metadata check
+on:
+  push:
+    branches: ['test/janfada-480-check-20261220']
+    paths: ['.github/workflows/janfada-480-check.yml']
+permissions: {}
+jobs:
+  sample:
+    if: github.run_number == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Validate sample metadata without downloading media
+        run: |
+          python3 - <<'PY'
+          import html.parser, json, re, urllib.request, urllib.error, urllib.parse
+          class StopRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args): return None
+          class Page(html.parser.HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.title=[]; self.words=[]; self.links=[]; self.in_title=False
+              def handle_starttag(self, tag, attrs):
+                  if tag=='h1': self.in_title=True
+                  if tag=='a':
+                      href=(dict(attrs).get('href') or '').strip()
+                      if href.lower().startswith('magnet:?'): self.links.append(href)
+              def handle_endtag(self, tag):
+                  if tag=='h1': self.in_title=False
+              def handle_data(self, data):
+                  if self.in_title: self.title.append(data)
+                  self.words.append(data)
+          report={'status':None,'confirmed':False}
+          try:
+              opener=urllib.request.build_opener(StopRedirect())
+              with opener.open('https://xxxclub.to/torrents/details/~7555158176129201643',timeout=15) as r:
+                  report.update(status=r.status,html=r.headers.get_content_type()=='text/html')
+                  if report['html'] and r.status==200:
+                      page=Page(); page.feed(r.read(1500000).decode('utf8','replace')); page.close()
+                      title=' '.join(' '.join(page.title).lower().split()); body=' '.join(' '.join(page.words).lower().split())
+                      ids=[v.lower() for link in page.links for v in urllib.parse.parse_qs(urllib.parse.urlsplit(link).query).get('xt',[])]
+                      report.update(links=len(page.links),valid=len(ids)==1 and bool(re.fullmatch('urn:btih:[a-f0-9]{40}',ids[0])),
+                          same_id=ids==['urn:btih:fd06660a0d61112dbca306c19bc373447a546068'],
+                          title='pornworld 26 12 20 aleksa mink xxx 480p' in title,
+                          size='291.52 mb' in body,category='480p/sd' in body)
+                      report['confirmed']=report['links']==1 and all(report[k] for k in ['valid','same_id','title','size','category'])
+          except urllib.error.HTTPError as e:
+              report.update(status=e.code,challenge=e.headers.get('cf-mitigated')=='challenge')
+          except Exception as e: report['error']=type(e).__name__
+          print('CHECK_RESULT',json.dumps(report))
+          raise SystemExit(0 if report['confirmed'] else 1)
+          PY
