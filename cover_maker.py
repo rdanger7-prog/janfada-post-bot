@@ -647,83 +647,47 @@ def search_sweet_jina(film, session, detail):
 
 
 def search_sweet(film, session=None):
-    """1) direct album URL variants 2) model page link scan 3) site
-    search 4) r.jina.ai reader-proxy phase when challenged (both
-    runner and Worker paths get the 1KB challenge). Every attempt is
-    logged into the note as evidence."""
-    detail = []
-    last_status = 0
-    challenged = False
-    for url in sweet_candidates(film):
-        status, imgs, d = try_album(url, session, film)
-        detail.append("مستقیم " + d)
-        last_status = status
-        if "چالش" in d:
-            challenged = True
-        if status == 200 and len(imgs) >= 2:
-            return ("found", url, imgs, f"HTTP 200، {len(imgs)} عکس\n" + "\n".join(detail))
-    if challenged:
-        found = search_sweet_jina(film, session, detail)
-        if found:
-            return found
-    studio_flat = slugify(film["studio"]).replace("-", "")
-    needles = [studio_flat, slugify(film["studio"]),
-               slugify(film["title"])[:24]] + \
-              [w for w in slugify(film["title"]).split("-") if len(w) > 3]
-    for star in film["stars"]:
-        m = slugify(star)
-        if not m:
-            continue
-        r = fetch2(f"https://sweet-pornstars.com/{m}/", session)
-        last_status = r["status"]
+    """Discover actual album links first. Never score a guessed URL as evidence."""
+    from urllib.parse import urlparse
+    base = "https://sweet-pornstars.com/"
+    title = film["title"].strip()
+    stars = [s for s in film["stars"] if _flat(s)]
+    terms = [title, " ".join(stars)] + stars[:2]
+    pages = [base + "?s=" + quote_plus(q) for q in dict.fromkeys(terms) if q]
+    pages += [base + slugify(s) + "/" for s in stars[:2]]
+    seen, notes = set(), []
+    def valid(url):
+        u = urlparse(url)
+        return (u.scheme == "https" and u.netloc in ("sweet-pornstars.com", "www.sweet-pornstars.com")
+                and not u.query and not u.fragment and len(u.path.strip("/").split("/")) == 2)
+    for page in pages:
+        r = fetch2(page, session)
+        if r["status"] in (403, 429, 503) or is_challenge(r["text"]):
+            return "blocked", "", [], "Search unavailable"
         if r["status"] != 200:
-            detail.append(f"صفحه مدل /{m}/ → {r['status'] or r['err']}"
-                          + (f" [{'، '.join(r['attempts'])}]" if r.get("attempts") else ""))
+            notes.append(str(r["status"]))
             continue
-        links = [l for l in album_links(r["text"], r["final"], needles)
-                 if f"/{m}/" in l.lower() and l.rstrip("/").lower() != r["final"].rstrip("/").lower()]
-        detail.append(f"صفحه مدل /{m}/ → 200 ({_page_note(r)})، "
-                      f"{len(links)} لینک مرتبط")
-        for link in links[:5]:
-            st, imgs, d = try_album(link, session, film)
-            detail.append("از مدل " + d)
-            if st == 200 and len(imgs) >= 2:
-                return ("found", link, imgs,
-                        f"از صفحه مدل، {len(imgs)} عکس\n" + "\n".join(detail))
-    if film["stars"]:
-        q = quote_plus(film["stars"][0])
-        r = fetch2(f"https://sweet-pornstars.com/?s={q}", session)
-        detail.append(f"جستجو ?s={q} → {r['status'] or r['err']}"
-                      + (f" ({_page_note(r)})" if r["status"] == 200 else ""))
-        if r["status"] == 200:
-            links = album_links(r["text"], r["final"], needles)
-            detail.append(f"جستجو {len(links)} لینک مرتبط داد")
-            for link in links[:3]:
-                st, imgs, d = try_album(link, session, film)
-                detail.append("از جستجو " + d)
-                if st == 200 and len(imgs) >= 2:
-                    return ("found", link, imgs,
-                            f"از جستجوی سایت، {len(imgs)} عکس\n" + "\n".join(detail))
-            if not challenged:  # last resort: reader proxy
-                found = search_sweet_jina(film, session, detail)
-                if found:
-                    return found
-            return ("notfound", "", [],
-                    "پیدا نشد\n" + "\n".join(detail))
-        if not challenged:
-            found = search_sweet_jina(film, session, detail)
-            if found:
-                return found
-        st = r["status"]
-        return ("blocked" if st in (403, 429, 503)
-                else "notfound" if st == 404 else "error", "", [],
-                f"HTTP {st}\n" + "\n".join(detail))
-    if not challenged:
-        found = search_sweet_jina(film, session, detail)
-        if found:
-            return found
-    return ("notfound" if last_status == 404 else "blocked" if last_status in (403, 429, 503) else "error",
-            "", [], f"آدرس مستقیم آلبوم HTTP {last_status}\n" + "\n".join(detail))
+        links = album_links(r["text"], r["final"], [slugify(title)] + [slugify(s) for s in stars])
+        for url in sorted(links, key=lambda x: _flat(title) not in _flat(x))[:6]:
+            if url in seen or not valid(url):
+                continue
+            seen.add(url)
+            a = fetch2(url, session)
+            html, final = a["text"], a["final"]
+            if a["status"] != 200 or not valid(final) or is_challenge(html):
+                continue
+            heading = page_title(html) + " " + " ".join(re.findall(r"<h1\b[^>]*>(.*?)</h1>", html, re.I | re.S))
+            if re.search(r"\b404\b|not found|page missing|nothing found|error404", heading + html[:1200], re.I):
+                continue
+            evidence = _flat(unescape(re.sub(r"<[^>]*>", " ", heading)))
+            if not title or not _flat(title) or _flat(title) not in evidence:
+                continue
+            if stars and not any(_flat(s) in evidence + _flat(final) for s in stars):
+                continue
+            imgs = filter_album_images(extract_images(html, final), film)
+            if len(set(imgs)) >= 2:
+                return "found", final, imgs, "Verified search result"
+    return ("error" if notes and len(notes) == len(pages) else "notfound"), "", [], "No verified album"
 
 
 def search_generic(site, search_urls, film, session=None):
