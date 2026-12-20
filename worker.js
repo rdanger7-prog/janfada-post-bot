@@ -528,7 +528,7 @@ export function editPreviewKeyboard(data = {}, hasLinks = false, opts = {}) {
 // searches FOUR gallery sites and replies album-page links only (NO cover
 // photos composed/sent; Carter downloads himself). Runner does fetching;
 // Worker dispatches + handles watch.
-export const COVER_SITES = ['sweet-pornstars.com', 'auntmia.com', 'babesandgirls.com', 'pornpics.com'];
+export const COVER_SITES = ['sweet-pornstars.com', 'auntmia.com', 'babesandgirls.com', 'pornpics.com', 'porn-w.org', 'pornpic.com', 'thenude.com'];
 const KNOWN_STUDIOS = [
   'fake-college', 'fake-taxi', 'fake-hostel', 'fake-driving-school', 'fake-agent',
   'only-tarts', 'onlytarts', 'brazzers', 'team-skeet', 'new-sensations',
@@ -1505,7 +1505,7 @@ async function startCoverMaker(env, origin, userId, chatId, url, ui = null) {
       `❌ پیدا کردن آلبوم شروع نشد.\n🔍 خطا: <code>${escapeHtml(res.error)}</code>`, await panelKeyboardFor(env), ui);
   }
   return showText(env, chatId,
-    `🔎 <b>پیدا کردن آلبوم عکس</b> شروع شد\n🏢 استودیو (از لینک): <code>${escapeHtml(parsed.studio || 'نامشخص')}</code>\n🎬 <code>${escapeHtml(parsed.restText)}</code>\n\nدارم توی ۴ سایت گالری دنبال آلبوم فیلم می‌گردم:\n${COVER_SITES.map((x) => '• ' + x).join('\n')}\n\nچند لحظه صبر کن؛ لینک آلبوم هر سایت رو می‌فرستم 👀`,
+    `🔎 <b>پیدا کردن آلبوم عکس</b> شروع شد\n🏢 استودیو (از لینک): <code>${escapeHtml(parsed.studio || 'نامشخص')}</code>\n🎬 <code>${escapeHtml(parsed.restText)}</code>\n\nدارم توی ۷ منبع عکس دنبال آلبوم فیلم می‌گردم:\n${COVER_SITES.map((x) => '• ' + x).join('\n')}\n\nچند لحظه صبر کن؛ لینک آلبوم هر سایت رو می‌فرستم 👀`,
     cancelKeyboard(), ui);
 }
 
@@ -1626,7 +1626,7 @@ const HELP =
   '🧲 «صف انتظار مگنت»: فیلم‌هایی که مغز پیدا کرده و مگنت ندارن اونجان؛ مگنت رو از همون‌جا بده، دانلود که تموم شد فیلم خودش میاد توی «صف انتشار». به‌دردنخورها رو هم می‌تونی تیک بزنی و یکجا حذف کنی.\n' +
   '🗓 «صف انتشار»: فیلم‌های آماده‌ی تأیید، زمان‌بندی‌شده و منتظر اطلاعات اونجان؛ از اونجا بازشون کن، ویرایش کن و با «✅ ثبت» یا همین حالا منتشر کن یا بذار تو صف زمان‌بندی (پیش‌فرض هر ۱ ساعت). تنظیمات فاصله/ساعت شروع/توقف صف هم توی خود صفه.\n' +
   '🧠 «مغز خودکار»: هر ۱ ساعت ناتی‌بلاگ رو برای شرکت‌های لیستت چک می‌کنه و فیلم جدید رو توی «صف انتظار مگنت» می‌نشونه و بهت خبر می‌ده؛ از اون صف بازش کن، «🧲 دادن مگنت» رو بزن و مگنت رو همین‌جا بفرست. روشن/خاموش، سقف منتظر مگنت و کم/زیاد کردن شرکت و زیرمجموعه توی خود مغزه.\n' +
-  '🔎 «پیدا کردن آلبوم عکس» (/cover): لینک ناتی‌بلاگ فیلم رو بفرست؛ ربات توی ۴ سایت گالری دنبال آلبومش می‌گرده و لینک صفحه آلبوم رو می‌فرسته تا خودت دانلود کنی.\n' +
+  '🔎 «پیدا کردن آلبوم عکس» (/cover): لینک ناتی‌بلاگ فیلم رو بفرست؛ ربات توی ۷ منبع عکس دنبال آلبومش می‌گرده و لینک صفحه آلبوم رو می‌فرسته تا خودت دانلود کنی.\n' +
   '💾 «بکاپ گرفتن»: فایل بکاپ همه پست‌های ذخیره‌شده کانال اصلی رو همون لحظه برات می‌فرسته.\n' +
   '♻️ «بازیابی کانال»: اگه کانال اصلی مسدود شد، همه پست‌ها به همون ترتیب میرن توی کانال جدید.';
 
@@ -5528,7 +5528,7 @@ async function handleCallback(env, origin, cq, ctx) {
       const job={...parsed,id:jobId,url,studio:film.studio,stars:film.stars,title:film.title,film,queueId:id,userId:String(userId),chatId:String(chatId),createdAt:now};
       await store.put(coverJobKey(jobId),JSON.stringify(job),{expirationTtl:604800});
       const r=await dispatchCoverMaker(env,origin,{kind:'cover_maker',job_id:jobId,user_id:job.userId,chat_id:job.chatId,url,slug:parsed.slug||'',studio:film.studio,film,queue_id:id}).catch(()=>null);
-      if(r?.ok){await store.put(lock,String(now),{expirationTtl:120});notice='جست‌وجوی چهار سایت شروع شد. لینک آلبوم‌های احتمالی جداگانه می‌آید.';}
+      if(r?.ok){await store.put(lock,String(now),{expirationTtl:120});notice='جست‌وجوی هفت منبع شروع شد. لینک آلبوم‌های احتمالی جداگانه می‌آید.';}
       else notice='جست‌وجوی خودکار شروع نشد. می‌تونی از دکمه‌های زیر استفاده کنی.';
     }
     return send(env,chatId,'🔎 <b>'+escapeHtml(f.label)+' • '+escapeHtml(f.stars.join(' & '))+'</b>\n'+escapeHtml(f.title)+'\n\n'+notice+'\nردیف اول جست‌وجوی عنوان و بازیگرهاست.'+(menu.inline_keyboard.length===3?'\nبا لمس 🔍 آدرس عمومی عکس مرجع به همان موتور داده می‌شود.':'\nلینک عمومی قابل استفاده برای عکس مرجع موجود نیست.')+'\nعکس بدون برهنگی را خودت بررسی کن و با «تعویض کاور» روی همین پست بگذار.',menu);
@@ -5602,7 +5602,7 @@ async function handleCallback(env, origin, cq, ctx) {
     const sess = { step: 'cover_link', chatId, data: freshData() };
     await saveSession(env, userId, sess);
     return ask(env, sess,
-      '🔎 <b>پیدا کردن آلبوم عکس</b>\nلینک پست فیلم رو از ناتی‌بلاگ بفرست:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>\n\nربات توی ۴ سایت گالری (sweet-pornstars، auntmia، babesandgirls، pornpics) دنبال آلبوم فیلم می‌گرده و لینک صفحه آلبوم رو می‌فرسته؛ عکس نمی‌فرسته، خودت دانلود می‌کنی.',
+      '🔎 <b>پیدا کردن آلبوم عکس</b>\nلینک پست فیلم رو از ناتی‌بلاگ بفرست:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>\n\nربات توی ۷ منبع عکس (sweet-pornstars، auntmia، babesandgirls، pornpics، Porn-W، PornPic، TheNude) دنبال آلبوم فیلم می‌گرده و لینک صفحه آلبوم رو می‌فرسته؛ عکس نمی‌فرسته، خودت دانلود می‌کنی.',
       cancelKeyboard());
   }
 
@@ -5662,7 +5662,7 @@ async function handleCallback(env, origin, cq, ctx) {
       await saveWatches(env, list);
     }
     return showText(env, chatId,
-      '👀 چشم؛ این فیلم رو زیر نظر گرفتم. هر ۶ ساعت هر ۴ سایت رو چک می‌کنم و به محض اومدن آلبوم، لینکش رو همین‌جا برات می‌فرستم.',
+      '👀 چشم؛ این فیلم رو زیر نظر گرفتم. هر ۶ ساعت هر ۷ منبع رو چک می‌کنم و به محض اومدن آلبوم، لینکش رو همین‌جا برات می‌فرستم.',
       await panelKeyboardFor(env), ui);
   }
 
@@ -6241,7 +6241,7 @@ async function handleMessage(env, origin, msg, ctx) {
       return startCoverMaker(env, origin, userId, chatId, text);
     }
     case 'cover_making':
-      return ask(env, sess, '⏳ در حال جستجوی آلبوم توی ۴ سایت؛ چند لحظه صبر کن 👀', cancelKeyboard());
+      return ask(env, sess, '⏳ در حال جستجوی آلبوم توی ۷ منبع؛ چند لحظه صبر کن 👀', cancelKeyboard());
 
     case 'cover': {
       const photo = msg.photo?.[msg.photo.length - 1];
