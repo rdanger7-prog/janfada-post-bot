@@ -6933,6 +6933,7 @@ export default {
     const url = new URL(request.url);
     const origin = url.origin;
     try {
+      if (url.pathname === '/internal/rss5') return await rss5(request,env);
       if (url.pathname === '/health') return new Response('ok');
       if (url.pathname === '/setup') return await handleSetup(request, env, origin);
       if (url.pathname === '/internal/draft' && request.method === 'POST') {
@@ -6979,3 +6980,66 @@ export default {
     }
   },
 };
+
+// Phase 5. Only queue matches can reach intake. No publish action.
+function rssMatches5(d, rows) {
+  if(!d?.waitingMagnet || d.status!=='waiting_magnet' || d.magnetGivenAt || !d.filmKey || !d.nbUrl || d.metaStatus!=='ok' || d.publishState || d.links?.video) return [];
+  const m=draftDataSnapshot(d);
+  const norm=s=>String(s||'').normalize('NFKD').toLowerCase().replace(/[^a-z0-9]/g,'');
+  const site=norm(d.brainSub||m.series||m.studio||d.brainCompany);
+  const date=parseDate(m.date);
+  const stars=Array.isArray(m.stars)?m.stars.map(norm):[];
+  if(!site || !date || !stars.length || stars.some(s=>s.length<3)) return [];
+  return rows.filter(r=>{
+    const a=r.title.match(/^(\S+) (\d\d \d\d \d\d) (.+?) XXX 480p MP4-XXX(?: \[XC\])?$/i);
+    if(!a || norm(a[1])!==site || parseDate(a[2])!==date) return false;
+    const cast=a[3].split(/\s+/).map(norm);
+    return stars.every(s=>cast.some((_,i)=>cast.slice(i).some((_,j)=>cast.slice(i,i+j+1).join('')===s)));
+  });
+}
+async function rss5(request,env){
+  const deny=()=>new Response('Forbidden',{status:403});
+  const key=request.headers.get('X-RSS-Access')||'';
+  if(request.method!=='POST'||key.length!==72) return deny();
+  const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(key));
+  if(Array.from(new Uint8Array(digest),n=>n.toString(16).padStart(2,'0')).join('')!=='ef16ebfb0dd8aae131505c609dac27d744bcc838afb3ea98111daf7076497e29') return deny();
+  const body=await request.json();
+  const rows=body.rows;
+  if(!Array.isArray(rows)||rows.length>150||rows.some(r=>typeof r.title!=='string'||r.title.length>400||!(/^[a-f0-9]{40}$/).test(r.hash))) return new Response('Invalid',{status:400});
+  const db=env.POSTBOT_DB, uid=admins(env)[0];
+  const stats={ok:true,preview:body.preview!==false,rows:rows.length,enabled:!!(await loadBrain(env)).state.enabled,waiting:0,matched:0,accepted:0,previous:0,failed:0};
+  if(!db||!uid||!env.AUTO_KEY) return Response.json({...stats,ok:false});
+  const dis=await loadBrainDismissed(env);
+  const queue=(await listQueueDrafts(env)).filter(d=>d.waitingMagnet&&!d.magnetGivenAt&&!dis.filmKeys.has(d.filmKey)&&!dis.slugs.has(slugFromNbUrl(d.nbUrl||'')));
+  stats.waiting=queue.length;
+  const sets=queue.map(d=>rssMatches5(d,rows));
+  for(const [i,set] of sets.entries()){
+    if(set.length!==1||sets.filter(ss=>ss.some(x=>x.hash===set[0].hash)).length!==1) continue;
+    stats.matched++;
+    if(stats.preview||!stats.enabled||stats.accepted+stats.failed>=5) continue;
+    const d=await loadDraft(env,queue[i].jobId);
+    const r=set[0];
+    if(d?.filmKey!==queue[i].filmKey||rssMatches5(d,rows).length!==1||!rssMatches5(d,rows).includes(r)) continue;
+    await db.prepare('CREATE TABLE IF NOT EXISTS rss5_jobs (film TEXT PRIMARY KEY, hash TEXT UNIQUE, state TEXT, stamp INTEGER)').run();
+    const claim=await db.prepare('INSERT OR IGNORE INTO rss5_jobs VALUES (?,?,?,?)').bind(d.filmKey,r.hash,'sending',Date.now()).run();
+    if(!claim.meta.changes){
+      const existing=await db.prepare('SELECT state FROM rss5_jobs WHERE film=? OR hash=?').bind(d.filmKey,r.hash).first();
+      if(existing?.state==='accepted') stats.previous++; else stats.failed++;
+      continue;
+    }
+    try {
+      const current=await loadDraft(env,d.jobId);
+      if(!rssMatches5(current,rows).includes(r)) throw Error('changed');
+      const m=draftDataSnapshot(current);
+      const magnet='magnet:?xt=urn:btih:'+r.hash+'&dn='+encodeURIComponent(r.title)+'&tr=udp%3A%2F%2Ftracker.torrent.eu.org%3A451%2Fannounce&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce';
+      const payload={nb_url:d.nbUrl,film_key:d.filmKey,magnet,direct_url:'',user_id:String(uid),title:m.title||d.title||'',filename:filmFilename(m.stars,m.title||d.title||'',d.meta?.underCoverLine||''),metadata:current.meta};
+      const init={method:'POST',redirect:'manual',headers:{'content-type':'application/json','x-auto-key':env.AUTO_KEY},body:JSON.stringify(payload)};
+      const res=env.DOWNLOADER?await env.DOWNLOADER.fetch('https://internal/internal/intake',init):await fetch((env.DOWNLOADER_URL||'https://tg-dl-bot.r-danger7.workers.dev')+'/internal/intake',init);
+      const ack=await res.json();
+      if(!res.ok||!ack.ok||!ack.job_id){stats.intakeStatus=res.status;throw Error('intake');}
+      await db.prepare('UPDATE rss5_jobs SET state=? WHERE film=?').bind('accepted',d.filmKey).run();
+      stats.accepted++;
+    } catch(e) {stats.issue=e.name;stats.failed++;await db.prepare('UPDATE rss5_jobs SET state=? WHERE film=?').bind('review',d.filmKey).run();}
+  }
+  return Response.json(stats);
+}
