@@ -3,7 +3,7 @@
 
 Carter sends a NaughtyBlog link in the bot; the Worker dispatches here.
 We parse studio/models/title (page title first, slug fallback) and search
-FOUR gallery sites for the film album. Carter 2026-12-19 simplified this:
+seven gallery sources for the film album. Carter 2026-12-19 simplified this:
 NO cover photos are composed or sent anymore — one message reports per
 site found (with clickable album-page link) / not found / blocked, and
 Carter opens the album and downloads photos himself.
@@ -41,9 +41,9 @@ TIMEOUT = 25
 COVER_W, COVER_H = 1280, 720
 MAX_OPTIONS = 4
 # Carter 2026-12-19 FINAL: reverse image engines removed entirely
-# (useless + slow). Only the 4 gallery sites, sweet first.
+# (useless + slow). Gallery indexes, sweet first.
 SITES = ["sweet-pornstars.com", "auntmia.com",
-         "babesandgirls.com", "pornpics.com"]
+         "babesandgirls.com", "pornpics.com", "porn-w.org", "pornpic.com", "thenude.com"]
 GALLERY_HOSTS = ("sweet-pornstars.com", "auntmia.com",
                  "babesandgirls.com", "pornpics.com")
 
@@ -698,7 +698,7 @@ def search_generic(site, search_urls, film, session=None):
     detail, last = [], "بدون نتیجه"
     blocked = 0
     seen_links = set()
-    for surl in search_urls:
+    for surl in dict.fromkeys(search_urls):
         r = fetch2(surl, session)
         if r["status"] != 200:
             detail.append(f"{_short(surl)} → {r['status'] or r['err']}"
@@ -917,6 +917,102 @@ def fetch_naughtyblog(url, slug="", session=None):
 
 
 
+def search_photo_index(site, film):
+    """Use public indexes. Only return a verified photo page on the requested host."""
+    from urllib.parse import urlparse, parse_qs
+    title = _flat(film.get('title') or '')
+    stars = [s for s in film.get('stars', []) if _flat(s)]
+    if not title or not stars:
+        return ('notfound', '', [], 'Missing title or cast')
+    q = quote_plus(' '.join(re.findall(r'[A-Za-z0-9]+', film['title'])))
+    seen, notes = set(), []
+
+    def safe(url):
+        u = urlparse(url)
+        return u.scheme == 'https' and u.netloc in (site, 'www.' + site)
+
+    def load(url):
+        if not safe(url) or url in seen or len(seen) >= 12:
+            return ''
+        seen.add(url)
+        try:
+            res = requests.get(url, timeout=(4, 9), allow_redirects=False)
+        except requests.RequestException:
+            notes.append('error')
+            return ''
+        if res.status_code in (403, 429, 503):
+            notes.append('blocked')
+            return ''
+        if res.status_code != 200:
+            notes.append('notfound' if res.status_code == 404 else 'error')
+            return ''
+        html = res.text
+        if re.search(r'404|not found|access denied|just a moment', page_title(html), re.I):
+            notes.append('notfound')
+            return ''
+        notes.append('ok')
+        return html
+
+    def anchors(html, base):
+        for href, text in re.findall(r'<a\b[^>]*?\bhref=["\']([^"\']+)["\'][^>]*>(.*?)</a>', html, re.I | re.S):
+            url = urljoin(base, unescape(href)).replace(' ', '%20')
+            if safe(url):
+                yield url, _flat(unescape(re.sub(r'<[^>]+>', ' ', text)))
+
+    if site == 'porn-w.org':
+        base = 'https://www.porn-w.org/'
+        pages = [base + 'search.php?keywords=' + q + '&terms=all&fid%5B%5D=7&sr=topics',
+                 base + 'viewforum.php?f=7', base + 'viewforum.php?f=7&start=50']
+    elif site == 'pornpic.com':
+        pages = ['https://pornpic.com/search?q=' + quote_plus(x) + '&type=1' for x in [film['title']] + stars[:2]]
+        pages.append('https://pornpic.com/recent')
+    else:
+        pages = []
+        for star in stars[:2]:
+            url = 'https://www.thenude.com/index.php?page=search&action=searchModels&__form_name=navbar-search&m_aka=on&m_name=' + quote_plus(star)
+            for profile, name in anchors(load(url), url):
+                if re.fullmatch(r'/[^/]+_\d+\.htm', urlparse(profile).path) and profile not in pages:
+                    pages.append(profile)
+        pages = pages[:6]
+    for index in pages:
+        if 'blocked' in notes:
+            break
+        html = load(index)
+        for url, label in anchors(html, index):
+            u = urlparse(url)
+            if site == 'porn-w.org':
+                args = parse_qs(u.query)
+                topic = args.get('t', [''])[0]
+                if u.path != '/viewtopic.php' or args.get('f') != ['7'] or not topic.isdigit() or title not in label:
+                    continue
+                url = base + 'viewtopic.php?f=7&t=' + topic
+            else:
+                prefix = '/gallery/' if site == 'pornpic.com' else '/cover/'
+                if not u.path.startswith(prefix) or title not in _flat(u.path) + label:
+                    continue
+                url = u._replace(query='', fragment='').geturl()
+            body = load(url)
+            if not body:
+                continue
+            heading = _flat(page_title(body) + ' ' + ' '.join(re.findall(r'<h[12]\b[^>]*>(.*?)</h[12]>', body, re.I | re.S)))
+            if title not in heading or not all(_flat(star) in heading + _flat(u.path) for star in stars):
+                continue
+            if site == 'porn-w.org':
+                text = ' '.join(unescape(re.sub(r'<[^>]+>', ' ', body)).split())
+                count = re.search(r'\b(\d{1,4})\s*(?:pics|photos|pictures|images)\b', text, re.I)
+                if not count:
+                    continue
+                images = list(dict.fromkeys(x for x, _ in re.findall(r'href=["\'](https://(?:www\.)?imagetwist\.com/\w+/[^"\']+\.(jpe?g|png|webp))["\']', body, re.I)))
+                note = count.group(1)
+            else:
+                images = filter_album_images(extract_images(body, url), film)
+                note = 'Verified title and cast'
+            if len(set(images)) >= 2:
+                return ('found', url, images, note)
+    status = 'blocked' if 'blocked' in notes else 'error' if 'error' in notes else 'notfound'
+    return (status, '', [], 'No verified photo page')
+
+
 def search_all(film, session=None):
     from concurrent.futures import ThreadPoolExecutor
     from urllib.parse import urlparse
@@ -937,6 +1033,9 @@ def search_all(film, session=None):
             f"https://www.babesandgirls.com/models/{slugify(film['stars'][0])}" if film["stars"] else "https://www.babesandgirls.com/models",
         ],
         'pornpics.com': [
+            'https://www.pornpics.com/recent/',
+            'https://www.pornpics.com/?q=' + quote_plus(film['title'].lower()),
+            'https://www.pornpics.com/channels/' + slugify(re.sub(r'([a-z])([A-Z])', r'\1 \2', film.get('series') or film['studio'])) + '/',
             f"https://www.pornpics.com/channels/{slugify(film['studio'])}/",
             f"https://www.pornpics.com/pornstars/{model_slug}/" if model_slug else "https://www.pornpics.com/",
             f"https://www.pornpics.com/?q={q_model}",
@@ -947,7 +1046,9 @@ def search_all(film, session=None):
         client = None
         try:
             client = make_session() if session is None else session
-            if site == 'sweet-pornstars.com':
+            if site in ('porn-w.org', 'pornpic.com', 'thenude.com'):
+                result = search_photo_index(site, film)
+            elif site == 'sweet-pornstars.com':
                 result = search_sweet(film, client)
             else:
                 result = search_generic(site, sources[site], film, client)
@@ -970,7 +1071,7 @@ def search_all(film, session=None):
 
     if session is not None:
         return {site: lookup(site) for site in SITES}
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=len(SITES)) as pool:
         return dict(zip(SITES, pool.map(lookup, SITES)))
 
 
@@ -1248,6 +1349,8 @@ def album_links_message(studio, title, stars, results):
             found += 1
             href = esc_html(url).replace('"', "&quot;")
             count = f" ({len(imgs)} عکس)" if imgs else ""
+            if site == 'porn-w.org' and str(_note).isdigit():
+                count = f" ({len(imgs)} پیش‌نمایش، {int(_note)} عکس طبق توضیحات پست)"
             lines.append(f"✅ {site}: آلبوم احتمالی{count}")
             lines.append(f'🔗 <a href="{href}">باز کردن صفحه آلبوم</a>')
         elif st == 'error':
@@ -1292,7 +1395,7 @@ def run_cover_maker(payload):
         report_worker(payload, {"kind": "cover_meta", "job_id": job_id,
                                 "studio": studio, "title": title, "stars": stars})
 
-        # 2) Search the four gallery sites.
+        # 2) Search the gallery sites.
         results = search_all(film)
         diag = diag_text(results, nb_lines)
         print(diag)
