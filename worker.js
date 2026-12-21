@@ -384,6 +384,8 @@ export function buildCaption(data) {
   }
   const tags = [data.studio, data.series, ...stars].map(hashtag).filter(Boolean);
   if (tags.length) blocks.push(tags.join(' '));
+  if(data.layout===1)return [data.date,[data.series||data.studio,data.title].filter(Boolean).join(' • '),stars.join(' & '),data.note].filter(Boolean).map(x=>escapeHtml(String(x))).join('\n')+'\n\n🆔 @Janfadaxxx';
+  if(data.layout===2){const n=blocks.findIndex(x=>x.startsWith('⭐'));if(n>=0)blocks.unshift(blocks.splice(n,1)[0]);}
   const caption = blocks.length ? blocks.join('\n\n') : '😈 جانفدا | Janfada';
   // Carter 2026-12-18: every caption ends with the backup channel id line.
   return caption.includes('@Janfadaxxx') ? caption : `${caption}\n\n🆔 @Janfadaxxx`;
@@ -418,6 +420,7 @@ const cancelRow = () => [btn('❌ لغو', 'cancel', 'danger')];
 export function panelKeyboard(queueCount = 0, brainOn = true, magnetCount = 0) {
   return {
     inline_keyboard: [
+      [btn('🎛 اتاق فرمان','ops:home','primary'),btn('🔍 جست‌وجو','ops:find')],
       [btn('➕ ساخت پست جدید', 'new', 'primary'),
        btn('➕ ساخت پست از ناتی‌بلاگ', 'nb_add', 'primary')],
       [btn(`🧲 صف انتظار مگنت (${magnetCount})`, 'magnet_list', 'primary')],
@@ -479,6 +482,7 @@ export function newReleaseKeyboard(on = true) {
 export function previewKeyboard(opts = {}) {
   return {
     inline_keyboard: [
+      [btn('🧪 ارسال آزمایشی','ops:test'),btn('🛡 بررسی کاور','ops:review')],
       [watermarkToggleButton(opts.data || {})],
       [btn('📢 انتشار در کانال', 'publish', 'success')],
       ...(opts.backToQueue ? [[btn('🗓 برگشت به صف انتشار', 'queue_list')]] : []),
@@ -495,6 +499,8 @@ export function editPreviewKeyboard(data = {}, hasLinks = false, opts = {}) {
   return {
     inline_keyboard: [
       ...(opts.retry ? [[btn('🔁 تلاش دوباره خواندن ناتی‌بلاگ', 'nb_retry', 'primary')]] : []),
+      [btn('🎨 قالب '+(['کلاسیک','خلاصه','ستاره‌ها'][data.layout||0]),'layout_next')],
+      [btn('🧪 ارسال آزمایشی','ops:test'),btn('🛡 بررسی کاور','ops:review')],
       [btn('🖼 تعویض کاور', 'edit_cover', 'primary')],
       ...(opts.draftJobId&&!opts.waitingMagnet?[[btn('🔎 آلبوم و جست‌وجوی کاور','album8:'+opts.draftJobId,'primary')]]:[]),
       [btn('🏢 شرکت', 'edit_studio')],
@@ -1290,6 +1296,7 @@ function draftDataSnapshot(draft) {
     title: meta.title || draft?.title || '', stars: meta.stars || [],
     date: meta.date || '', coverUrl: meta.coverUrl || '',
     coverFileId: meta.coverFileId || '', newRelease: meta.newRelease !== false,
+    layout:meta.layout,
     note: meta.note || '', spoiler: !!meta.spoiler,
     watermark: meta.watermark !== false, wmPos: meta.wmPos || 'tl',
     screenshots: draft?.links?.screenshot || '', teaser: draft?.links?.teaser || '',
@@ -1875,6 +1882,7 @@ export function snapshotFromMessage(msg, sourceId) {
   return {
     v: 1,
     id: Number(sourceId ?? msg.message_id),
+    views: Number.isFinite(msg.views)?msg.views:null,
     date: msg.forward_date || msg.date || 0,
     text,
     entities: msg.entities || [],
@@ -1994,7 +2002,7 @@ async function captureChannelPost(env, msg) {
 const webhookEnsured = new Set();
 async function ensureWebhook(env, origin) {
   if (!origin || !env.WEBHOOK_SECRET || webhookEnsured.has(origin)) return;
-  const key = `bk:wh:v2:${origin}`;
+  const key = `bk:wh:v3:${origin}`;
   if (await storageFor(env).get(key)) { webhookEnsured.add(origin); return; }
   try {
     await tg(env, 'setWebhook', {
@@ -2974,6 +2982,7 @@ async function syncMetaFromSession(env, userId, sess) {
         ...rec.meta,
         studio: d.studio, series: d.series, title: d.title, stars: d.stars,
         date: d.date, coverUrl: d.coverUrl || '', coverFileId: d.coverFileId || '',
+        layout:d.layout||0,
         note: d.note || '', newRelease: d.newRelease !== false,
         spoiler: !!d.spoiler, watermark: d.watermark !== false,
         wmPos: d.wmPos || 'tl',
@@ -2992,6 +3001,7 @@ async function syncMetaFromSession(env, userId, sess) {
         ...(draft.meta || {}),
         studio: d.studio, series: d.series, title: d.title, stars: d.stars,
         date: d.date, coverUrl: d.coverUrl || '', coverFileId: d.coverFileId || '',
+        layout:d.layout||0,
         note: d.note || '', newRelease: d.newRelease !== false,
         spoiler: !!d.spoiler, watermark: d.watermark !== false,
         wmPos: d.wmPos || 'tl',
@@ -3049,6 +3059,7 @@ function previewOpts(sess) {
 
 async function renderEditPreview(env, origin, userId, sess, opts = {}) {
   const d = sess.data;
+  if(d.layout==null&&d.studio)d.layout=await opGet(env,'style:'+opNorm(d.studio),0);
   sess.step = 'edit_preview';
   sess.editFlow = true;
   sess.caption = buildCaption(d);
@@ -3256,6 +3267,7 @@ async function scheduleDraft(env, draft, userId, chatId, ui = null) {
       scheduledAts: drafts.filter((x) => x.jobId !== fresh.jobId
         && x.publishState === 'scheduled').map((x) => x.scheduledAt),
     });
+    slot=await opLimit(env,slot,drafts.filter(x=>x.jobId!==fresh.jobId&&x.publishState==='scheduled').map(x=>x.scheduledAt));
     fresh.scheduledAt = slot;
   }
   fresh.publishState = 'scheduled';
@@ -3382,6 +3394,8 @@ async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts
     return false;
   }
   try {
+    const warning=await opCheck(env,d,photoId);
+    if(warning){await releaseLock();await send(env,chatId,'⛔ '+warning,{inline_keyboard:[[btn('🛡 بررسی کاور','ops:review'),btn('تعویض کاور','edit_cover')]]});return false;}
     const buttons = channelButtons(d);
     const msg = photoId
       ? await tg(env, 'sendPhoto', {
@@ -3391,6 +3405,7 @@ async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts
       : await tg(env, 'sendMessage', {
           chat_id: env.CHANNEL_ID, text: caption, parse_mode: 'HTML', reply_markup: buttons,
         });
+    await opRecord(env,d,msg).catch(()=>console.error('post index'));
     await storeSnapshot(env, snapshotFromMessage(
       { ...msg, reply_markup: buttons, has_media_spoiler: spoiler }, msg.message_id,
     )).catch((e) => console.error(`backup snapshot: ${e.message}`));
@@ -3480,6 +3495,7 @@ async function nbHint(env, chatId, ui = null) {
 // and a manually replaced cover are never overwritten).
 function fillSessionFromMeta(sess, meta) {
   const d = sess.data;
+  if(meta.layout!=null)d.layout=meta.layout;
   if (!d.studio && meta.studio) d.studio = meta.studio;
   if (!d.series && meta.series) d.series = meta.series;
   if (!d.title && meta.title) d.title = meta.title;
@@ -4292,6 +4308,7 @@ async function rescheduleQueue(env, now = Date.now()) {
     ? settings.startAt : now + step;
   const moved = [];
   for (const d of scheduled) {
+    slot=await opLimit(env,slot,moved.map(x=>x.scheduledAt));
     d.scheduledAt = slot;
     await saveDraft(env, d);
     moved.push({ jobId: d.jobId, title: queueItemTitle(d), scheduledAt: slot });
@@ -4436,6 +4453,8 @@ export async function publishQueuedDraft(env, draft, now = Date.now(), opts = {}
       fresh.coverPhotoId = photoId;
       fresh.coverPhotoKey = coverSourceKey(data);
     }
+    const warning=await opCheck(env,data,photoId);
+    if(warning){fresh.publishState='error';fresh.publishError=warning;fresh.pendingPublish=null;fresh.scheduledAt=null;await saveDraft(env,fresh);await send(env,opts.chatId||admins(env)[0],'⛔ '+warning,{inline_keyboard:[[btn('بازبینی پست','queue_open:'+fresh.jobId)]]});return {error:warning}}
     fresh.publishState = 'publishing';
     fresh.publishingAt = now;
     fresh.publishData = { ...payload, data, caption, photoId };
@@ -4451,6 +4470,7 @@ export async function publishQueuedDraft(env, draft, now = Date.now(), opts = {}
           chat_id: env.CHANNEL_ID, text: caption, parse_mode: 'HTML',
           reply_markup: buttons,
         });
+      await opRecord(env,data,msg).catch(()=>console.error('post index'));
       await storeSnapshot(env, snapshotFromMessage(
         { ...msg, reply_markup: buttons, has_media_spoiler: !!payload.spoiler },
         msg.message_id,
@@ -4514,6 +4534,7 @@ export async function driveQueue(env, now = Date.now(), sharedDrafts = null) {
     .sort((a, b) => a.scheduledAt - b.scheduledAt
       || (a.createdAt || 0) - (b.createdAt || 0));
   if (!due.length) return { skipped: 'none_due' };
+  if(await opLimit(env,now,[])>now)return {skipped:'daily_cap'};
   return publishQueuedDraft(env, due[0], now);
 }
 
@@ -5509,6 +5530,8 @@ async function handleCallback(env, origin, cq, ctx) {
   const data = cq.data || '';
   const ui = uiOf(cq);
   await tg(env, 'answerCallbackQuery', { callback_query_id: cq.id }).catch(() => {});
+  if(data==='panel'||data==='cancel')await storageFor(env).delete('ops:input:'+userId).catch(()=>{});
+  if(data.startsWith('ops:'))return opScreen(env,origin,cq,ui,ctx);
 
   const lookup8=data.match(/^album8:([A-Za-z0-9_-]{1,48})$/);
   if(lookup8){
@@ -5758,6 +5781,12 @@ async function handleCallback(env, origin, cq, ctx) {
       return goEditStep('edit_note',
         `📌 پی‌نوشت رو بفرست؛ برای پاک کردنش «-» بفرست.\nالان: <code>${escapeHtml(d.note || '—')}</code>`);
 
+    case 'layout_next': {
+      d.layout=((d.layout||0)+1)%3;
+      if(d.studio)await opSet(env,'style:'+opNorm(d.studio),d.layout);
+      await syncMetaFromSession(env,userId,sess);
+      return updateEditPreviewCaption(env,origin,userId,sess,ui);
+    }
     case 'edit_new':
       d.newRelease = !(d.newRelease !== false);
       await syncMetaFromSession(env, userId, sess);
@@ -6136,8 +6165,10 @@ async function handleMessage(env, origin, msg, ctx) {
   const userId = msg.from.id;
   const chatId = msg.chat.id;
   const text = (msg.text || '').trim();
+  if(msg.chat.type==='private'&&!text.startsWith('/')&&await opInput(env,userId,chatId,text))return;
 
   if (text === '/start' || text === '/panel' || text === '/admin') {
+    await storageFor(env).delete('ops:input:'+userId).catch(()=>{});
     await clearSession(env, userId);
     return showPanel(env, chatId);
   }
@@ -6450,7 +6481,7 @@ async function handleMessage(env, origin, msg, ctx) {
   }
 }
 
-export const ALLOWED_UPDATES = ['message', 'callback_query', 'my_chat_member', 'channel_post', 'edited_channel_post'];
+export const ALLOWED_UPDATES = ['message', 'callback_query', 'my_chat_member', 'channel_post', 'edited_channel_post','message_reaction_count'];
 
 // Private channels have no @username, so CHANNEL_ID must be the numeric
 // -100... chat id. When the bot is added as admin to a channel (or sees a
@@ -6480,6 +6511,8 @@ async function notifyChannelId(env, chat) {
 }
 
 export async function handleUpdate(update, env, origin, ctx) {
+  const react=update.message_reaction_count;
+  if(react&&String(react.chat.id)===mainChatId(env))return opSet(env,'react:'+react.message_id,react.reactions.reduce((s,r)=>s+r.total_count,0));
   if (update.my_chat_member) {
     const mcm = update.my_chat_member;
     if (mcm.new_chat_member?.status === 'administrator') {
@@ -6817,6 +6850,9 @@ export async function handleRunnerDone(request, env) {
   }
 
   if (!body.file_id) return Response.json({ ok: false, error: 'no_file_id' }, { status: 400 });
+  const verdict=['checked','risk'].includes(body.review)?body.review:'unknown';
+  await opSet(env,'cover:'+await opHash(body.file_id),verdict,14*86400);
+  if(verdict==='risk'&&body.chat_id)await send(env,body.chat_id,opVerdict.risk).catch(()=>{});
   let pending = null;
   if (draft && draft.status !== 'published') {
     const data = draftDataSnapshot(draft);
@@ -7011,6 +7047,10 @@ async function driveNbJobs(env, now = Date.now()) {
 export default {
   // Daily automatic channel backup: 00:00 UTC = 03:30 Asia/Tehran.
   async scheduled(event, env, ctx) {
+    if(event.cron===DAILY_CRON){
+      ctx.waitUntil((async()=>{const {state,companies}=await loadBrain(env);await opSet(env,'backup:'+tehranDayKey(Date.now()),{companies,enabled:state.enabled,settings:await loadQueueSettings(env),cap:await opGet(env,'cap',0),date:Date.now()},30*86400)})());
+      ctx.waitUntil(opAudit(env).catch(()=>console.error('link audit')));
+    }
     if (event.cron !== DAILY_CRON) {
       ctx.waitUntil(Promise.all([
         driveJobs(env).catch((e) => console.error(`driveJobs: ${e.message}`)),
@@ -7121,6 +7161,7 @@ async function rss5(request,env){
   const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(key));
   if(Array.from(new Uint8Array(digest),n=>n.toString(16).padStart(2,'0')).join('')!=='ef16ebfb0dd8aae131505c609dac27d744bcc838afb3ea98111daf7076497e29') return deny();
   const body=await request.json();
+  await opSet(env,'rss',{time:Date.now(),count:body.rows?.length||0}).catch(()=>{});
   return processRss7(env,body,key);
 }
 async function processRss7(env,body,key,confirmedFilm=null){
@@ -7192,4 +7233,152 @@ async function processRss7(env,body,key,confirmedFilm=null){
     } catch(e) {stats.issue=e.name;stats.failed++;await db.prepare('UPDATE rss5_jobs SET state=? WHERE film=?').bind('review',d.filmKey).run();}
   }
   return Response.json(stats);
+}
+
+
+// Operations • data stays in the existing post database.
+const opNorm=x=>String(x||'').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,'');
+async function opGet(env,k,f=null){const raw=await storageFor(env).get('ops:'+k);return raw?JSON.parse(raw):f}
+const opSet=(env,k,v,sec)=>storageFor(env).put('ops:'+k,JSON.stringify(v),sec?{expirationTtl:sec}:{});
+const opBack=()=>[btn('🎛 اتاق فرمان','ops:home'),btn('🏠 پنل','panel')];
+const opAt=t=>t?tehranTime(t):'ثبت نشده';
+async function opHash(s){const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s));return [...new Uint8Array(bytes)].slice(0,16).map(n=>n.toString(16).padStart(2,'0')).join('')}
+async function opCover(env,id){if(!id)return 'text';const h=await opHash(id);return await opGet(env,'cover:'+h,'unknown')}
+const opVerdict={risk:'🔴 احتمال برهنگی بالا. کاور را عوض کن.',checked:'🟢 مدل موردی تشخیص نداد. بررسی چشمی هم انجام بده.',unknown:'🟡 نتیجهٔ مدل موجود نیست. بازبینی دستی لازمه.',manual:'✅ تأیید دستی مدیر',text:'پست متنی'};
+async function opIds(d){
+ const ids=(d.downloads||[]).map(x=>x.fileUrl||x.url).filter(Boolean);
+ if(d.title&&(d.series||d.studio))ids.push('title:'+opNorm(d.series||d.studio)+':'+opNorm(d.title)+':'+(d.stars||[]).map(opNorm).sort().join(','));
+ return Promise.all([...new Set(ids)].map(x=>opHash(x)));
+}
+async function opCheck(env,d,id){
+ const review=await opCover(env,id);
+ if(['risk','unknown'].includes(review))return opVerdict[review]+' از پیش‌نمایش، بررسی کاور رو بزن.';
+ for(const k of await opIds(d)){const prev=await opGet(env,'sent:'+k);if(prev)return 'این فایل یا عنوان با همین بازیگرها قبلاً در پست '+prev+' منتشر شده.'}
+ const file=(d.downloads||[])[0]?.fileUrl||(d.downloads||[])[0]?.url;
+ if(file&&env.POSTBOT_DB){const row=await env.POSTBOT_DB.prepare("SELECT json_extract(value,'$.id') AS id FROM kv_store WHERE key GLOB 'bk:post:*' AND EXISTS (SELECT 1 FROM json_tree(kv_store.value,'$.buttons') j WHERE j.key='url' AND j.value=?) LIMIT 1").bind(file).first();if(row)return 'این فایل در آرشیو پست '+row.id+' وجود دارد.'}
+ return '';
+}
+async function opRecord(env,d,msg){
+ const id=msg.message_id;
+ await Promise.all([...(await opIds(d)).map(k=>opSet(env,'sent:'+k,id)),opSet(env,'pub:'+id,{id,day:tehranDayKey(Date.now()),title:d.title,studio:d.studio,stars:d.stars})]);
+}
+async function opLimit(env,t,others){
+ const cap=await opGet(env,'cap',0);if(!cap)return t;
+ const used={};for(const ts of others.filter(Boolean)){let k=tehranDayKey(ts);used[k]=(used[k]||0)+1}
+ const day=tehranDayKey(Date.now());
+ if(env.POSTBOT_DB)used[day]=(used[day]||0)+Number((await env.POSTBOT_DB.prepare("SELECT count(*) n FROM kv_store WHERE key GLOB 'ops:pub:*' AND json_extract(value,'$.day')=?").bind(day).first()).n);
+ while((used[tehranDayKey(t)]||0)>=cap)t+=86400000;
+ return t;
+}
+async function opArchive(env,q='',limit=10,offset=0){
+ if(!env.POSTBOT_DB)return [];
+ const sql="SELECT value FROM kv_store WHERE key GLOB 'bk:post:*' AND instr(lower(COALESCE(json_extract(value,'$.caption'),'')||' '||COALESCE(json_extract(value,'$.text'),'')),lower(?))>0 ORDER BY CAST(substr(key,9) AS INTEGER) DESC LIMIT ? OFFSET ?";
+ return (await env.POSTBOT_DB.prepare(sql).bind(q,limit,offset).all()).results.map(x=>JSON.parse(x.value));
+}
+const opLabel=p=>String(p.caption||p.text||'').split('\n').filter(Boolean).join(' ').slice(0,100);
+async function opSearch(env,chat,q,page=0){
+ const ds=(await listQueueDrafts(env)).filter(d=>{const x=draftDataSnapshot(d);return opNorm([x.title,x.studio,x.series,...(x.stars||[])].join(' ')).includes(opNorm(q))});
+ const rows=ds.slice(page*8,page*8+8).map(d=>[btn('🗓 '+magnetItemLabel(d).slice(0,52),'queue_open:'+d.jobId)]);
+ const posts=await opArchive(env,q,9,page*8);
+ for(const p of posts.slice(0,8))rows.push([btn('#'+p.id+' '+opLabel(p).slice(0,46),'ops:post:'+p.id)]);
+ if(posts.length>8||ds.length>(page+1)*8)rows.push([btn('بعدی','ops:next:'+(page+1))]);
+ return send(env,chat,rows.length?'🔍 '+escapeHtml(q):'موردی پیدا نشد.',{inline_keyboard:[...rows,opBack()]});
+}
+async function opInput(env,user,chat,text){
+ const k='input:'+user,p=await opGet(env,k);if(!p)return false;
+ const clear=()=>storageFor(env).delete('ops:'+k);
+ const say=async t=>{await send(env,chat,t,{inline_keyboard:[opBack()]});return true};
+ if(!text){await clear();return false;}
+ if(p==='find'){await clear();const q=text.slice(0,100);await opSet(env,'query:'+user,q,900);await opSearch(env,chat,q);return true}
+ if(String(user)!==admins(env)[0])return false;
+ const num=text.replace(/[۰-۹]/g,c=>String('۰۱۲۳۴۵۶۷۸۹'.indexOf(c)));
+ if(p==='cap'){
+ if(!/^\d{1,3}$/.test(num))return say('یک عدد بین صفر و ۹۹۹ بفرست.');
+ await opSet(env,'cap',+num);await clear();await rescheduleQueue(env);return say(+num?'سقف روزانه زمان‌بندی '+num:'سقف روزانه برداشته شد.')}
+ if(p==='sandbox'){
+ if(!/^-100\d{6,16}$/.test(num))return say('آیدی عددی کانال خصوصی رو بفرست.');
+ const [target,main]=await Promise.all([num,env.CHANNEL_ID].map(chat_id=>tg(env,'getChat',{chat_id}).catch(()=>null)));
+ if(!main||!target||target.type!=='channel'||target.username||target.active_usernames?.length||target.id===main.id)return say('کانال خصوصی جداگانه رو بررسی کن. ربات باید اونجا ادمین باشه.');
+ await clear();await opSet(env,'sandbox',num);return say('مقصد آزمایش ثبت شد • '+escapeHtml(target.title))}
+ if(p.id){
+ const post=await opPost(env,p.id),b=post?.buttons?.flat()[p.i];
+ if(!b||b.url!==p.old)return say('پست تغییر کرده. دوباره بازش کن.');
+ let u;try{u=new URL(text)}catch{return say('آدرس معتبر HTTPS بفرست.')}
+ if(u.protocol!=='https:'||u.username||u.password||text.length>1500)return say('آدرس معتبر HTTPS بفرست.');
+ b.url=u.href;
+ await tg(env,'editMessageReplyMarkup',{chat_id:env.CHANNEL_ID,message_id:p.id,reply_markup:{inline_keyboard:post.buttons}});
+ await storeSnapshot(env,post,false);await storageFor(env).delete('ops:broken:'+p.id);await clear();return say('لینک همان دکمه در کانال و بکاپ به‌روز شد.')}
+ return false;
+}
+const opPost=async(env,id)=>JSON.parse(await storageFor(env).get('bk:post:'+id)||'null');
+
+async function opProbe(link){
+ let u;try{u=new URL(link)}catch{return '❌'}
+ if(u.protocol!=='https:')return '⚠️';
+ if(u.hostname==='t.me')return u.searchParams.has('start')?'🤖':'🔗';
+ if(!['dl.janfadaxxx.fun','janfadaxxx.r-danger7.workers.dev','tg-dl-bot.r-danger7.workers.dev'].includes(u.host)||u.username||u.password)return '❔';
+ try{const r=await fetch(u,{method:'HEAD',redirect:'manual',signal:AbortSignal.timeout(4500)});return [404,410].includes(r.status)?'❌':r.ok?'✅':'❔'}catch{return '❔'}
+}
+async function opAudit(env){
+ const offset=await opGet(env,'offset',0),posts=await opArchive(env,'',5,offset);
+ for(const p of posts){const urls=(p.buttons||[]).flat().slice(0,6);const checks=await Promise.all(urls.map(b=>opProbe(b.url)));
+ if(checks.includes('❌')&&!(await opGet(env,'broken:'+p.id))){await send(env,admins(env)[0],'⚠️ لینک خراب در پست '+p.id,{inline_keyboard:[[btn('بررسی و تعمیر','ops:post:'+p.id)]]});await opSet(env,'broken:'+p.id,1,86400)}}
+ await opSet(env,'offset',posts.length===5?offset+5:0);
+}
+async function opScreen(env,origin,cq,ui,ctx){
+ const user=cq.from.id,chat=cq.message?.chat?.id,owner=admins(env)[0]===String(user);
+ if(user!==chat||cq.message.chat.type!=='private')return;
+ const [,act,arg,idx]=cq.data.split(':'),id=Number(arg),store=storageFor(env);
+ const say=(text,rows=[])=>send(env,chat,text,{inline_keyboard:[...rows,opBack()]});
+ const prompt=async(p,t)=>{await opSet(env,'input:'+user,p,300);return say(t)};
+ if(act==='home'||act==='find')await store.delete('ops:input:'+user);
+ if(act==='find')return prompt('find','عنوان، بازیگر یا نام شرکت رو تا پنج دقیقه بفرست.');
+ if(act==='next')return opSearch(env,chat,await opGet(env,'query:'+user,''),id);
+ if(act==='cap'&&owner)return prompt('cap','سقف پست زمان‌بندی‌شده در روز تهران؟ صفر یعنی نامحدود. صف تأییدشده بازچینی می‌شه.');
+ if(act==='sandbox'&&owner)return prompt('sandbox','آیدی عددی کانال خصوصی آزمایش رو بفرست. ارسال آزمایش فقط با دکمهٔ خودت انجام می‌شه.');
+ if(['test','review','approve'].includes(act)){
+ const s=await loadSession(env,user);if(!s?.data)return say('اول پیش‌نمایش یک فیلم رو باز کن.');
+ const d=s.data,dr=s.draftJobId?await loadDraft(env,s.draftJobId):null;
+ const photo=selectedCoverPhoto(d,dr,s)||originalCoverPhoto(d);
+ const result=await opCover(env,photo),hash=photo?await opHash(photo):'';
+ if(act==='approve'){
+ if(!photo||hash!==arg||result==='risk')return say('کاور تغییر کرده یا پرریسکه. دوباره بررسی کن.');
+ await opSet(env,'cover:'+hash,'manual',604800);return say('✅ تأیید کاور ثبت شد. انتشار همچنان با انتخاب خودته.')}
+ if(act==='review')return say(opVerdict[result],result==='unknown'?[[btn('عکس فعلی رو دیدم و تأیید می‌کنم','ops:approve:'+hash)]]:[]);
+ const target=await opGet(env,'sandbox');if(!target)return say('کانال آزمایش هنوز تنظیم نشده.',owner?[[btn('تنظیم کانال','ops:sandbox')]]:[]);
+ const [a,b]=await Promise.all([target,env.CHANNEL_ID].map(chat_id=>tg(env,'getChat',{chat_id}).catch(()=>null)));
+ if(!a||!b||a.type!=='channel'||a.id===b.id||a.username||a.active_usernames?.length)return say('ارسال آزمایشی متوقف شد. مقصد خصوصی جداگانه رو بررسی کن.');
+ if(result==='risk')return say(opVerdict.risk);
+ if(watermarkOn(d)&&photo&&!watermarkReady(d,dr,s))return say('واترمارک هنوز آماده نیست.');
+ const common={chat_id:target,parse_mode:'HTML',disable_notification:true,reply_markup:channelButtons(d)};
+ const msg=photo?await tg(env,'sendPhoto',{...common,photo,caption:buildCaption(d),has_spoiler:!!d.spoiler}):await tg(env,'sendMessage',{...common,text:buildCaption(d)});
+ return say('🧪 آزمایش ارسال شد • '+msg.message_id+' • '+opVerdict[result]);
+ }
+ if(act==='post'||act==='fix'){
+ const p=await opPost(env,id);if(!p)return say('این پست در بکاپ نیست.');const buttons=(p.buttons||[]).flat();
+ if(act==='fix'&&owner&&buttons[+idx])return prompt({id,i:+idx,old:buttons[+idx].url},'لینک HTTPS جایگزین برای '+escapeHtml(buttons[+idx].text)+' در پست '+id+' رو بفرست. با ارسال، همین دکمه در کانال ویرایش می‌شه.');
+ const status=await Promise.all(buttons.slice(0,12).map(b=>opProbe(b.url)));
+ const rows=status.map((v,i)=>[owner?btn(v+' '+buttons[i].text.slice(0,42)+' • تعویض','ops:fix:'+id+':'+i):{text:v+' '+buttons[i].text,url:buttons[i].url}]);
+ const target=mainChatId(env);if(/^(-100\d+|@\w+)$/.test(target))rows.unshift([{text:'باز کردن پست',url:'https://t.me/'+target.replace(/^-100/,'c/').replace(/^@/,'')+'/'+id}]);
+ return say('#'+id+' • '+escapeHtml(opLabel(p))+'\n🤖 لینک ربات • ❔ نامشخص • ❌ خراب • ✅ پاسخ موفق',rows);
+ }
+ if(act==='stats'){
+ const posts=await opArchive(env,'',50),list=await Promise.all(posts.map(async p=>({id:p.id,name:opLabel(p),count:await opGet(env,'react:'+p.id),views:p.views})));
+ return say('📊 آخرین '+posts.length+' پست، مرتب‌شده بر اساس واکنش‌ها\nخط تیره یعنی آماری دریافت نشده.' ,list.sort((a,b)=>(b.count??-1)-(a.count??-1)).slice(0,10).map(p=>[btn('❤️ '+(p.count??'—')+' 👁 '+(p.views??'—')+' • '+p.name.slice(0,32),'ops:post:'+p.id)]))}
+ if(act==='links'){const posts=await opArchive(env,'',10);return say('🔗 برای بررسی دکمه‌ها روی پست بزن. برای قدیمی‌ترها از جست‌وجو استفاده کن.',posts.map(p=>[btn('#'+p.id+' '+opLabel(p).slice(0,50),'ops:post:'+p.id)]))}
+ if(act==='health'){
+ const results=await Promise.all([tg(env,'getMe',{}).then(x=>x.is_bot).catch(()=>false),env.DOWNLOADER&&env.AUTO_KEY?env.DOWNLOADER.fetch('https://internal/internal/health',{headers:{'x-auto-key':env.AUTO_KEY}}).then(r=>r.ok).catch(()=>false):null,env.GH_TOKEN&&env.GH_REPO?fetch(GH_API+'/repos/'+env.GH_REPO+'/actions/runs?per_page=1',{headers:{Authorization:'Bearer '+env.GH_TOKEN,'User-Agent':'janfada-post-bot'}}).then(async r=>{if(!r.ok)return null;const run=(await r.json()).workflow_runs?.[0];return run?.conclusion||run?.status||null}).catch(()=>null):null]);
+ const mark=x=>x==null?'نامشخص':x===true?'✅':x===false?'⚠️':escapeHtml(x);
+ return say('کلودفلر و پایگاه داده ✅\nتلگرام '+mark(results[0])+'\nدانلودر '+mark(results[1])+'\nآخرین اجرای مخزن '+mark(results[2])+'\nآخرین RSS '+opAt((await opGet(env,'rss'))?.time))}
+ ctx.waitUntil(ensureWebhook(env,origin));
+ const [ds,{state},daily,rss,cap,settings]=await Promise.all([listQueueDrafts(env),loadBrain(env),loadDaily(env),opGet(env,'rss'),opGet(env,'cap',0),loadQueueSettings(env)]);
+ const normal=ds.filter(d=>!isWaitingMagnet(d)),c=queueCounts(normal);
+ const report=['🎛 <b>اتاق فرمان جانفدا</b>','🧲 مگنت '+(ds.length-normal.length)+' • منتظر تأیید '+c.approval,'🗓 زمان‌بندی '+c.scheduled+' • اطلاعات ناقص '+c.waitingInfo+' • خطا '+c.error,'🖼 بدون کاور '+normal.filter(d=>!originalCoverPhoto(draftDataSnapshot(d))).length,'تقویم '+(settings.paused?'متوقف':'فعال')+' • هر '+settings.intervalMin+' دقیقه • سقف '+(cap||'آزاد'),'استعلام '+opAt(state.lastCheckAt),'RSS '+opAt(rss?.time),'بکاپ موفق '+opAt(daily?.lastSuccessAt)];
+ const today=tehranDayKey(Date.now());
+ const count=env.POSTBOT_DB?await env.POSTBOT_DB.prepare("SELECT count(*) n FROM kv_store WHERE key GLOB 'ops:pub:*' AND json_extract(value,'$.day')=?").bind(today).first():null;
+ report.push('انتشار ثبت‌شده امروز '+(count?.n??'—'),'شناسایی در آخرین بررسی '+(state.lastFound??'—'));
+ if(state.enabled&&state.lastDispatchAt)report.push('نوبت بعدی از '+opAt(state.lastDispatchAt+BRAIN_CHECK_MS));
+ const rows=[[btn('🩺 سلامت','ops:health'),btn('📊 محبوبیت','ops:stats')],[btn('🔗 بررسی لینک','ops:links'),btn('🔍 جست‌وجو','ops:find')],[btn('📆 تقویم','queue_settings'),btn('💾 بکاپ','bk_menu')]];
+ if(owner)rows.push([btn('🧪 کانال آزمایش','ops:sandbox'),btn('سقف روزانه','ops:cap')]);
+ return showText(env,chat,report.join('\n'),{inline_keyboard:[...rows,[btn('🗓 صف','queue_list'),btn('🏠 پنل','panel')]]},ui);
 }
