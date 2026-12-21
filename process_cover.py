@@ -83,8 +83,40 @@ def process_cover(img, watermark, wm_pos: str = "tl"):
     return base.convert("RGB")
 
 
+def post_cover(url, **kwargs):
+    # Both callers supply immutable JPEG bytes so every upload starts at byte zero.
+    for attempt in range(6):
+        delay = 2 ** (attempt + 1)
+        try:
+            response = requests.post(url, timeout=(10, 60), **kwargs)
+        except requests.exceptions.SSLError:
+            raise RuntimeError("Telegram sendPhoto: TLS error") from None
+        except (requests.ConnectionError, requests.ConnectTimeout) as exc:
+            reason = type(exc).__name__
+            if attempt == 5:
+                raise RuntimeError(f"Telegram sendPhoto: {reason} after 6 attempts") from None
+        else:
+            status = response.status_code
+            if attempt == 5 or status not in (429, 500, 502, 503, 504):
+                return response
+            reason = f"HTTP {status}"
+            if status == 429:
+                try:
+                    delay = max(delay, int(response.json()["parameters"]["retry_after"]))
+                except (KeyError, TypeError, ValueError):
+                    pass
+                if delay > 120:
+                    return response
+        print(f"Telegram sendPhoto: {reason}, retry {attempt + 1}/5 in {delay}s")
+        time.sleep(delay)
+
+
 def tg_api(token: str, method: str, **kwargs):
-    r = requests.post(f"https://api.telegram.org/bot{token}/{method}", timeout=60, **kwargs)
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    if method == "sendPhoto":
+        r = post_cover(url, **kwargs)
+    else:
+        r = requests.post(url, timeout=60, **kwargs)
     j = r.json()
     if not j.get("ok"):
         raise RuntimeError(f"Telegram {method}: {j.get('description', r.status_code)}")
@@ -185,7 +217,7 @@ def run_job(payload: dict) -> None:
             msg = tg_api(
                 token, "sendPhoto",
                 data={"chat_id": chat_id, "disable_notification": "true"},
-                files={"photo": ("cover.jpg", buf, "image/jpeg")},
+                files={"photo": ("cover.jpg", buf.getvalue(), "image/jpeg")},
             )
             file_id = msg["photo"][-1]["file_id"]
             try:
@@ -227,7 +259,7 @@ def run_job(payload: dict) -> None:
         msg = tg_api(
             token, "sendPhoto",
             data=photo_data,
-            files={"photo": ("cover.jpg", buf, "image/jpeg")},
+            files={"photo": ("cover.jpg", buf.getvalue(), "image/jpeg")},
         )
         file_id = msg["photo"][-1]["file_id"]
         # Report back to the Worker FIRST, then attach the publish buttons.
