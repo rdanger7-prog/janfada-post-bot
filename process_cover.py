@@ -165,6 +165,21 @@ def load_cover(payload, token):
     raise RuntimeError("نه cover_file_id هست نه cover_url")
 
 
+def review_cover(image):
+    # Local inference. Never log the image or individual detections.
+    try:
+        import numpy as np
+        from nudenet import NudeDetector
+        frame = np.asarray(image.convert('RGB'))[:, :, ::-1].copy()
+        boxes = NudeDetector().detect(frame)
+        risky = {'FEMALE_BREAST_EXPOSED', 'FEMALE_GENITALIA_EXPOSED',
+                 'MALE_GENITALIA_EXPOSED', 'BUTTOCKS_EXPOSED', 'ANUS_EXPOSED'}
+        return 'risk' if any(r['class'] in risky and float(r['score']) >= 0.4 for r in boxes) else 'checked'
+    except Exception as exc:
+        print('Cover review unavailable:', type(exc).__name__)
+        return 'unknown'
+
+
 def run_job(payload: dict) -> None:
     token = os.environ["BOT_TOKEN"]
     chat_id = payload["chat_id"]
@@ -177,6 +192,7 @@ def run_job(payload: dict) -> None:
     try:
         cover, source_size = load_cover(payload, token)
         print(f"cover source {source_size} -> native size + watermark")
+        review = review_cover(cover)
         out = process_cover(cover, watermark=load_watermark(), wm_pos=wm_pos or "tl")
         buf = io.BytesIO()
         save_jpeg(out, buf)
@@ -194,7 +210,7 @@ def run_job(payload: dict) -> None:
                     json={"kind": "cover", "user_id": payload["user_id"],
                           "chat_id": chat_id,
                           "cover_job": payload.get("cover_job") or "",
-                          "file_id": file_id, "message_id": msg["message_id"],
+                          "review": review, "file_id": file_id, "message_id": msg["message_id"],
                           "source_size": source_size},
                     headers={"X-Runner-Key": os.environ.get("RUNNER_KEY", "")},
                     timeout=30,
@@ -238,7 +254,7 @@ def run_job(payload: dict) -> None:
                 json={"kind": "cover", "user_id": payload["user_id"],
                       "chat_id": chat_id,
                       "cover_job": payload.get("cover_job") or "",
-                      "file_id": file_id, "message_id": msg["message_id"],
+                      "review": review, "file_id": file_id, "message_id": msg["message_id"],
                       "source_size": source_size},
                 headers={"X-Runner-Key": os.environ.get("RUNNER_KEY", "")},
                 timeout=30,
