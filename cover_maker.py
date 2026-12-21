@@ -691,71 +691,87 @@ def search_sweet_jina(film, session, detail):
 
 
 def search_sweet(film, session=None):
-    """Discover actual album links first. Never score a guessed URL as evidence."""
-    from urllib.parse import urlparse
-    base = "https://sweet-pornstars.com/"
-    title = film["title"].strip()
-    stars = [s for s in film["stars"] if _flat(s)]
-    terms = [title, " ".join(stars)] + stars[:2]
-    pages = [base + "?s=" + quote_plus(q) for q in dict.fromkeys(terms) if q]
-    pages += [base + slugify(s) + "/" for s in stars[:2]]
-    seen, notes = set(), []
-    def valid(url):
-        u = urlparse(url)
-        return (u.scheme == "https" and u.netloc in ("sweet-pornstars.com", "www.sweet-pornstars.com")
-                and not u.query and not u.fragment and len(u.path.strip("/").split("/")) == 2)
-    for page in pages:
-        r = fetch2(page, session)
-        if r["status"] in (403, 429, 503) or is_challenge(r["text"]):
-            notes.append('blocked')
-            if r['status'] == 429:
-                break
-            continue
-        if r["status"] != 200:
-            notes.append(str(r["status"]))
-            continue
-        links = album_links(r["text"], r["final"], [slugify(title)] + [slugify(s) for s in stars])
-        for url in sorted(links, key=lambda x: _flat(title) not in _flat(x))[:6]:
-            if url in seen or not valid(url):
-                continue
-            seen.add(url)
-            status, final, imgs = public_album('sweet-pornstars.com', url, film)
-            if status in ('blocked', 'error'):
-                notes.append(status)
-            if status == 'found' and valid(final):
-                return 'found', final, imgs, 'Verified public album'
-    state = 'blocked' if 'blocked' in notes else 'error' if 'error' in notes or len(notes) == len(pages) else 'notfound'
-    return state, '', [], 'No verified album'
+    stars = [s for s in film['stars'] if _flat(s)]
+    base = 'https://sweet-pornstars.com/'
+    terms = [film['title'].strip(), ' '.join(stars)] + stars[:2]
+    pages = [base + '?s=' + quote_plus(q) for q in terms if q]
+    pages += [base + slugify(s) + '/' for s in stars[:2]]
+    return search_generic('sweet-pornstars.com', pages, film, session)
 
 
 def search_generic(site, search_urls, film, session=None):
-    seen, notes = set(), []
-    for surl in dict.fromkeys(search_urls):
-        r = fetch2(surl, session)
-        if r['status'] in (401, 403, 429, 503) or is_challenge(r['text']):
-            notes.append('blocked')
-            if r['status'] == 429:
+    from urllib.parse import urlparse
+    visited, blocked, failed, seen = 0, 0, 0, set()
+    restricted = None
+    sweet = site == 'sweet-pornstars.com'
+    for page in dict.fromkeys(search_urls):
+        r = fetch2(page, session)
+        status = r['status']
+        if status in (401, 403, 429) or (status in (200, 503) and is_challenge(r['text'])):
+            blocked += 1
+            if status == 429:
                 break
             continue
-        if r['status'] != 200 or not album_host(r['final'], site):
-            if r['status'] not in (404, 410):
-                notes.append('error')
+        if status != 200 or not album_host(r['final'], site) or is_junk_link(r['final']):
+            if status not in (404, 410):
+                failed += 1
             continue
+        visited += 1
         links = gallery_links(r['text'], r['final'], film)
+        if sweet:
+            needles = [slugify(x) for x in [film['title']] + list(film['stars'])]
+            links += album_links(r['text'], r['final'], needles)
+        # Prefer an exact film over unrelated releases from the same performer.
+        links = sorted(dict.fromkeys(links), key=lambda x: _flat(film['title']) not in _flat(x))
+        tried = 0
         for link in links:
             if link in seen or not album_host(link, site) or link.rstrip('/') == r['final'].rstrip('/'):
                 continue
-            seen.add(link)
-            status, final, images = public_album(site, link, film)
-            if status == 'found':
-                return status, final, images, 'Verified public album'
-            notes.append(status)
-            if len(seen) >= 10:
+            if is_listing_url(link) or is_junk_link(link):
+                continue
+            if sweet and len(urlparse(link).path.strip('/').split('/')) != 2:
+                continue
+            if tried >= 4 or len(seen) >= 16:
                 break
-        if len(seen) >= 10:
+            tried += 1
+            seen.add(link)
+            # Reuse the search context first. Check shareability separately.
+            album = fetch2(link, session)
+            code, html, final = album['status'], album['text'], album['final']
+            if code in (401, 403, 429) or (code in (200, 503) and is_challenge(html)):
+                blocked += 1
+                if code == 429:
+                    break
+                continue
+            if code != 200:
+                failed += int(code not in (404, 410))
+                continue
+            if not album_host(final, site) or is_junk_link(final) or is_listing_url(final):
+                continue
+            if re.search(r'\b404\b|not found|page missing|error404', page_title(html), re.I):
+                continue
+            if not album_matches(final, html, film):
+                continue
+            if sweet:
+                heading = page_title(html) + ' ' + ' '.join(re.findall(r'<h1\b[^>]*>(.*?)</h1>', html, re.I | re.S))
+                if not _flat(film['title']) or _flat(film['title']) not in _flat(unescape(re.sub(r'<[^>]*>', ' ', heading))):
+                    continue
+            images = list(dict.fromkeys(filter_album_images(extract_images(html, final), film)))
+            if len(images) < 2:
+                continue
+            state, public_url, public_images = public_album(site, final, film)
+            if state == 'found':
+                return 'found', public_url, public_images, 'Verified public album'
+            if state in ('blocked', 'error'):
+                restricted = ('restricted', '', [], 'Matched in search session, independent check: ' + state)
+        if len(seen) >= 16:
             break
-    state = 'blocked' if 'blocked' in notes else 'error' if 'error' in notes else 'notfound'
-    return state, '', [], 'Checked ' + str(len(seen)) + ' candidates'
+    if restricted:
+        return restricted
+    note = f'Search pages {visited}, albums tried {len(seen)}, denied {blocked}, failures {failed}'
+    if visited:
+        return ('partial' if blocked or failed else 'notfound'), '', [], note
+    return ('blocked' if blocked and not failed else 'error'), '', [], note
 
 
 def og_image(html):
@@ -1052,6 +1068,7 @@ def search_all(film, session=None):
             f"https://www.auntmia.com/?q={q_full}",
         ],
         'babesandgirls.com': [
+            'https://www.babesandgirls.com/search?q=' + quote_plus(film['title']),
             f"https://www.babesandgirls.com/search?q={q_model}",
             f"https://www.babesandgirls.com/?q={q_model}",
             f"https://www.babesandgirls.com/models/{slugify(film['stars'][0])}" if film["stars"] else "https://www.babesandgirls.com/models",
@@ -1100,8 +1117,8 @@ def search_all(film, session=None):
 
 
 def diag_text(results, nb_lines=None):
-    icon = {"found": "✅", "notfound": "➖", "blocked": "⛔", "error": "⚠️"}
-    label = {"found": "پیدا شد", "notfound": "پیدا نشد", "blocked": "مسدود", "error": "خطا"}
+    icon = {"partial": "◐", "restricted": "🔒", "found": "✅", "notfound": "➖", "blocked": "⛔", "error": "⚠️"}
+    label = {"partial": "بررسی ناقص", "restricted": "لینک محدود", "found": "پیدا شد", "notfound": "پیدا نشد", "blocked": "مسدود", "error": "خطا"}
     lines = [f"🔧 موتور fetch: {ENGINE} + worker-first برای گالری‌ها"]
     for l in (nb_lines or []):
         lines.append(f"   • {l}")
@@ -1381,6 +1398,10 @@ def album_links_message(studio, title, stars, results):
                 count = f" ({len(imgs)} پیش‌نمایش، {int(_note)} عکس طبق توضیحات پست)"
             lines.append(f"✅ {label} • آلبوم{count}")
             lines.append(f'🔗 <a href="{href}">باز کردن صفحه آلبوم</a>')
+        elif st == 'restricted':
+            lines.append(f'🔒 {label} — آلبوم پیدا شد ولی لینک مستقل باز نشد')
+        elif st == 'partial':
+            lines.append(f'◐ {label} — در صفحات قابل‌بررسی پیدا نشد')
         elif st == 'error':
             lines.append(f'⚠️ {label} — بررسی کامل نشد')
         elif st == 'blocked':
@@ -1391,7 +1412,7 @@ def album_links_message(studio, title, stars, results):
     if found:
         lines.append(f"در {found} از {len(SITES)} سایت آلبوم پیدا شد؛ لینک رو باز کن و عکس دلخواهت رو دانلود کن 👆")
     else:
-        lines.append('آلبوم قابل تأیید پیدا نشد. برای بررسی دوباره، زیر نظر بگیر را بزن.')
+        lines.append('لینک قابل تأیید پیدا نشد. برای بررسی دوباره، زیر نظر بگیر را بزن.')
     return "\n".join(lines), found
 
 
@@ -1437,6 +1458,8 @@ def run_cover_maker(payload):
             rows.append([{'text': '🔍 جست‌وجوی عنوان در Sweet Pornstars', 'url': 'https://sweet-pornstars.com/?s=' + query}])
             rows.append([{'text': '🔍 جست‌وجوی AuntMia', 'url': 'https://www.google.com/search?q=site%3Aauntmia.com+' + query},
                          {'text': '🔍 جست‌وجوی PornPics', 'url': 'https://www.google.com/search?q=site%3Apornpics.com+' + query}])
+            if results.get('babesandgirls.com', ('',))[0] != 'found':
+                rows.append([{'text': '🔍 جست‌وجوی BabesAndGirls', 'url': 'https://www.google.com/search?q=site%3Ababesandgirls.com+' + query}])
         if not found and not watch:
             rows.append([{"text": "👀 زیر نظر بگیر؛ آلبوم اومد خبرم کن",
                           "callback_data": f"cover_watch_{job_id}", "style": "primary"}])
