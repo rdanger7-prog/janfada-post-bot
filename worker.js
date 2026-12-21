@@ -5391,6 +5391,19 @@ async function handleBrainCallback(env, origin, cq) {
 // to the downloader internal intake (AUTO_KEY, service binding), which
 // starts the existing sequential NB download queue with default
 // options. The 4 links merge back into this waiting draft by film_key.
+function isIntakeMediaUrl(raw) {
+  // Validate only. Pass the original path, port and signed query to the runner.
+  if (!/^https?:\/\/[^/\s?#]+/i.test(raw) || /[\s\\\x00-\x1f\x7f]/.test(raw)) return false;
+  try {
+    const u = new URL(raw);
+    if (!u.hostname || u.username || u.password) return false;
+    if (u.protocol === 'https:') return true;
+    const name = u.hostname.replace(/\.$/, '');
+    return u.protocol === 'http:' && name.includes('.') && /^[a-z0-9.-]+$/.test(name)
+      && !/(?:^|\.)(?:localhost|local|internal|lan|home|arpa|\d+)$/.test(name);
+  } catch { return false; }
+}
+
 async function submitBrainMagnet(env, origin, userId, sess, text) {
   const draft = await loadDraft(env, sess.brainDraftJobId || sess.draftJobId)
     .catch(() => null);
@@ -5401,10 +5414,10 @@ async function submitBrainMagnet(env, origin, userId, sess, text) {
         [btn('🧲 صف انتظار مگنت', 'magnet_list')]] });
   }
   const magnet = (text.match(/magnet:\?[^\s]+/i) || [])[0] || '';
-  const direct = !magnet && isHttpsUrl(text.trim()) ? text.trim() : '';
+  const direct = !magnet && isIntakeMediaUrl(text.trim()) ? text.trim() : '';
   if (!magnet && !direct) {
     return ask(env, sess,
-      '⚠️ مگنت (<code>magnet:?...</code>) یا لینک مستقیم معتبر بفرست، یا برگرد به پیش‌نمایش 👇',
+      '⚠️ مگنت (<code>magnet:?...</code>) یا لینک مستقیم HTTP یا HTTPS بفرست، یا برگرد به پیش‌نمایش 👇',
       { inline_keyboard: [
         [btn('↩️ برگشت به پیش‌نمایش', 'edit_back', 'primary')],
         [btn('🧲 صف انتظار مگنت', 'magnet_list')],
@@ -5443,7 +5456,7 @@ async function submitBrainMagnet(env, origin, userId, sess, text) {
     }
   } catch (e) {
     return send(env, sess.chatId,
-      `❌ مگنت به دانلودر نرسید؛ فیلم منتظر مگنت سر جاش مونده، دوباره بفرست.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>`,
+      `❌ درخواست به دانلودر نرسید؛ فیلم منتظر مگنت سر جاش مونده، دوباره بفرست.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>`,
       { inline_keyboard: [
         [btn('🧲 دوباره دادن مگنت', `brain_magnet:${draft.jobId}`, 'primary')],
         [btn('🧲 صف انتظار مگنت', 'magnet_list')],
@@ -5454,7 +5467,7 @@ async function submitBrainMagnet(env, origin, userId, sess, text) {
   sess.step = 'edit_preview';
   await saveSession(env, userId, sess);
   return send(env, sess.chatId,
-    '✅ <b>مگنت رسید و دانلود شروع شد</b> 🚀\n'
+    (direct ? '✅ <b>لینک مستقیم به دانلودر رسید.</b> پس از دانلود، اسکرین‌شات و تیزر ساخته می‌شن.\n' : '✅ <b>مگنت رسید و دانلود شروع شد</b> 🚀\n')
     + (res.queue_position > 1
       ? `⏳ توی صف دانلود نفر <b>${res.queue_position}</b> هست؛ فیلم قبلی که تموم بشه خودش شروع می‌شه.\n` : '')
     + 'وضعیت دانلود توی ربات دانلودر میاد؛ چهار لینک که آماده شدن فیلم می‌ره توی صف انتشار و پیش‌نمایش کامل همین‌جا خودش میاد 👀',
