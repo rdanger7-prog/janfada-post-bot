@@ -168,6 +168,14 @@ def load_cover(payload, token):
 def review_cover(image):
     # Local inference. Never log the image or individual detections.
     try:
+        import importlib.util
+        if importlib.util.find_spec('nudenet') is None:
+            if os.environ.get('GITHUB_ACTIONS') != 'true':
+                return 'unknown'
+            import subprocess
+            subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '--only-binary=:all:',
+                            'nudenet==3.4.2'], check=True, timeout=100,
+                           env={k: os.environ[k] for k in ('PATH','HOME','LANG','TMPDIR') if k in os.environ})
         import numpy as np
         from nudenet import NudeDetector
         frame = np.asarray(image.convert('RGB'))[:, :, ::-1].copy()
