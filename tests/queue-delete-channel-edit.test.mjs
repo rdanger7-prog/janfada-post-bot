@@ -544,3 +544,100 @@ test('chan edit apply: unexpected exception still answers visibly', async () => 
     assert.ok(after.ce.lastError, 'exception recorded on session');
   } finally { restore(); }
 });
+
+// Reza live 2026-12-21 round 2 (post 26): cover sent, apply tapped
+// 3s later while watermark still processing -> apply was dropped,
+// watermark-ready render did nothing, channel unchanged, stray temp
+// photo left in DM. Stored apply choice must execute itself.
+test('chan edit apply during watermark: stored, auto-applies on ready', async () => {
+  const env = mockEnv(); const calls = []; const restore = mockFetch(calls);
+  try {
+    seedSnapshot(env, 26, { spoiler: true });
+    seedDraft(env, {
+      jobId: 'brain8181ecefb40f06a3', status: 'published',
+      publishState: 'published', channelMessageId: 26,
+      coverPhotoId: 'COVER_WM', coverPhotoKey: 'ORIG||tl',
+      publishData: {
+        data: { ...filmData, coverFileId: 'ORIG', coverUrl: '', spoiler: true },
+        caption: buildCaption(filmData), photoId: 'COVER_WM', spoiler: true,
+      },
+    });
+    await handleUpdate(cb('ce_start'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'https://t.me/c/5947719477/26' }), env, ORIGIN);
+    await handleUpdate(cb('ce_cover', true), env, ORIGIN);
+    await handleUpdate(msg({ photo: [{ file_id: 'small' }, { file_id: 'NEWCOVER' }] }),
+      env, ORIGIN);
+    let sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.ce.wmPending, true, 'watermark processing');
+    const jobId = sess.coverProcessing.id;
+    const before = calls.length;
+    await handleUpdate(cb('ce_apply', true), env, ORIGIN);
+    const applyCalls = calls.slice(before);
+    assert.equal(applyCalls.filter((c) => /editMessage(Media|Caption)/.test(c.url)
+      && String(c.body.chat_id) === MAIN).length, 0,
+      'no channel edit before watermark ready');
+    assert.match(allText(applyCalls), /انتخابت ثبت شد: اعمال ویرایش/,
+      'stored-choice notice visible');
+    sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.ce.pendingApply, true, 'apply intent stored');
+    assert.ok(sess.ce.lastApplyAt, 'apply attempt recorded');
+    // watermark runner finishes: temp photo + file_id callback
+    const { handleRunnerDone } = await import('../worker.js');
+    const res = await handleRunnerDone(new Request('https://x/runner/done', {
+      method: 'POST',
+      headers: { 'x-runner-key': 'r', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'cover', user_id: String(U), chat_id: String(CHAT),
+        cover_job: `manual.${jobId}`, file_id: 'NEW_WM',
+        message_id: 777, temp_message_id: 777,
+      }),
+    }), env);
+    assert.equal(res.status, 200);
+    const edit = calls.find((c) => c.url.endsWith('/editMessageMedia')
+      && String(c.body.chat_id) === MAIN && c.body.message_id === 26);
+    assert.ok(edit, 'auto-apply edited channel post 26 in place');
+    assert.equal(edit.body.media.media, 'NEW_WM', 'watermarked cover applied');
+    assert.equal(edit.body.media.has_spoiler, true, 'spoiler preserved on');
+    assert.ok(edit.body.reply_markup.inline_keyboard.length >= 3,
+      'glass buttons preserved');
+    assert.match(allText(calls), /اعمال شد/, 'confirmation shown');
+    const del = calls.find((c) => c.url.endsWith('/deleteMessage')
+      && String(c.body.chat_id) === String(CHAT) && c.body.message_id === 777);
+    assert.ok(del, 'temp runner photo deleted by worker');
+    assert.equal(env._store.get(`sess:${U}`), undefined, 'session cleared');
+    assert.equal(JSON.parse(env._store.get('bk:post:26')).media.fileId, 'NEW_WM',
+      'snapshot synced');
+    assert.equal(getDraft(env, 'brain8181ecefb40f06a3').publishData.photoId,
+      'NEW_WM', 'draft synced');
+  } finally { restore(); }
+});
+
+test('chan edit apply during watermark: failure surfaces, intent cleared', async () => {
+  const env = mockEnv(); const calls = []; const restore = mockFetch(calls);
+  try {
+    seedSnapshot(env, 26, { spoiler: true });
+    await handleUpdate(cb('ce_start'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'https://t.me/c/5947719477/26' }), env, ORIGIN);
+    await handleUpdate(cb('ce_cover', true), env, ORIGIN);
+    await handleUpdate(msg({ photo: [{ file_id: 'NEWCOVER' }] }), env, ORIGIN);
+    await handleUpdate(cb('ce_apply', true), env, ORIGIN);
+    const sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(sess.ce.pendingApply, true);
+    const { handleRunnerDone } = await import('../worker.js');
+    await handleRunnerDone(new Request('https://x/runner/done', {
+      method: 'POST',
+      headers: { 'x-runner-key': 'r', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'cover_failed', user_id: String(U), chat_id: String(CHAT),
+        cover_job: `manual.${sess.coverProcessing.id}`,
+        error: 'runner boom',
+      }),
+    }), env);
+    assert.match(allText(calls), /واترمارک خطا داد و ویرایش اعمال نشد/);
+    assert.match(allText(calls), /runner boom/, 'exact error shown');
+    const after = JSON.parse(env._store.get(`sess:${U}`));
+    assert.equal(after.ce.pendingApply, false, 'intent cleared, no loop');
+    assert.equal(calls.filter((c) => /editMessage(Media|Caption)/.test(c.url)
+      && String(c.body.chat_id) === MAIN).length, 0, 'channel untouched');
+  } finally { restore(); }
+});

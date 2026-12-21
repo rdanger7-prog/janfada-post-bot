@@ -5575,7 +5575,10 @@ function chanEditCaption(sess, notice = '') {
   ].filter(Boolean).join('\n');
   const caption = ce.captionLocked ? ce.origCaption : buildCaption(sess.data);
   const full = `${head}\n\n${caption}`;
-  return captionVisibleLength(full) <= CAPTION_LIMIT ? full : caption;
+  if (captionVisibleLength(full) <= CAPTION_LIMIT) return full;
+  // Never drop the notice (Reza 2026-12-21: apply-deferred notice was
+  // buried/lost and the tap looked dead). Head+notice wins over caption.
+  return captionVisibleLength(head) <= CAPTION_LIMIT ? head : caption;
 }
 
 async function renderChanEdit(env, origin, userId, sess, ui = null, notice = '') {
@@ -5738,6 +5741,7 @@ async function applyChanEdit(env, origin, userId, chatId, sess, ui = null) {
     if (sess?.ce) {
       sess.ce.lastError = String(e.message || e);
       sess.ce.lastErrorAt = Date.now();
+      sess.ce.pendingApply = false;
       await saveSession(env, userId, sess).catch(() => {});
     }
     const text = '⛔ ویرایش روی پست کانال اعمال نشد؛ پیش‌نمایشت سر جاشه و چیزی توی کانال عوض نشده.\n'
@@ -5758,8 +5762,16 @@ async function applyChanEditInner(env, origin, userId, chatId, sess, ui = null) 
   const ce = sess.ce;
   const d = sess.data;
   if (ce.wmPending && ce.wmOn && !ce.wmId) {
+    // Reza live 2026-12-21 (post 26): cover sent 10:53:19, apply
+    // tapped 10:53:22 while watermark still processing, ready
+    // 10:53:45 — apply was silently dropped and channel never
+    // changed. Store the choice; /runner/done executes it itself
+    // the moment the watermark lands. No second tap needed.
+    ce.pendingApply = true;
+    ce.pendingApplyAt = Date.now();
+    await saveSession(env, userId, sess).catch(() => {});
     return renderChanEdit(env, origin, userId, sess, ui,
-      '💧⏳ واترمارک هنوز آماده نیست؛ یا صبر کن آماده بشه، یا واترمارک رو خاموش کن و با کاور اصلی اعمال کن.');
+      '✅ <b>انتخابت ثبت شد: اعمال ویرایش</b>\n💧⏳ واترمارک هنوز در حال پردازشه؛ آماده که شد ویرایش خودش روی پست کانال اعمال می‌شه و لازم نیست دوباره بزنی. اگه نمی‌خوای صبر کنی، واترمارک رو خاموش کن تا با کاور اصلی آنی اعمال بشه.');
   }
   const caption = ce.captionLocked ? ce.origCaption : buildCaption(d);
   if (ce.publishedId && captionVisibleLength(caption) > CAPTION_LIMIT) {
@@ -5816,6 +5828,7 @@ async function applyChanEditInner(env, origin, userId, chatId, sess, ui = null) 
     } else {
       ce.lastError = String(e.message || e);
       ce.lastErrorAt = Date.now();
+      ce.pendingApply = false;
       await saveSession(env, userId, sess).catch(() => {});
       const hint = /can't be edited|not enough rights|chat not found|message to edit not found/i
         .test(e.message || '')
@@ -5928,6 +5941,10 @@ async function handleChanEditCallback(env, origin, cq) {
       ce.wmPending = false;
       ce.curId = ce.origId;
       d.watermark = false;
+      if (ce.pendingApply) {
+        ce.pendingApply = false;
+        return applyChanEdit(env, origin, userId, chatId, sess, ui);
+      }
       return renderChanEdit(env, origin, userId, sess, ui,
         '💧 واترمارک خاموش شد؛ کاور اصلی روی پیش‌نمایش نشست ✅');
     }
@@ -7717,7 +7734,16 @@ export async function handleRunnerDone(request, env) {
         };
         sess.previewPending = false;
         await saveSession(env, body.user_id, sess).catch(() => {});
-        if (!draft) {
+        if (sess.step?.startsWith('ce_') && sess.ce?.pendingApply) {
+          sess.ce.pendingApply = false;
+          sess.ce.wmPending = false;
+          await saveSession(env, body.user_id, sess).catch(() => {});
+          await renderChanEdit(env, env.WORKER_URL || '', body.user_id,
+            sess, null,
+            `⛔ واترمارک خطا داد و ویرایش اعمال نشد؛ پست کانال دست نخورده.\n🔍 <code>${escapeHtml(error)}</code>\n💧 واترمارک رو خاموش کن و «✅ اعمال ویرایش» رو بزن تا با کاور اصلی اعمال بشه.`)
+            .catch(() => {});
+        } else if (!draft) {
+          await saveSession(env, body.user_id, sess).catch(() => {});
           await sendWatermarkWait(env, sess.chatId || body.chat_id,
             sess.draftJobId || '', {
               error, pending: sess.pendingPublish === 'now',
@@ -7730,6 +7756,15 @@ export async function handleRunnerDone(request, env) {
   }
 
   if (!body.file_id) return Response.json({ ok: false, error: 'no_file_id' }, { status: 400 });
+  // store_only runner sends the watermarked photo to the admin DM only
+  // to mint a file_id, then deletes it; that delete failed live
+  // (Reza 2026-12-21, stray cover photo under the preview), so the
+  // worker deletes the temp message itself too.
+  if (body.temp_message_id && body.chat_id) {
+    await tg(env, 'deleteMessage', {
+      chat_id: body.chat_id, message_id: body.temp_message_id,
+    }).catch(() => {});
+  }
   const verdict=['checked','risk'].includes(body.review)?body.review:'unknown';
   await opSet(env,'cover:'+await opHash(body.file_id),verdict,14*86400);
   if(verdict==='risk'&&body.chat_id)await send(env,body.chat_id,opVerdict.risk).catch(()=>{});
@@ -7781,10 +7816,23 @@ export async function handleRunnerDone(request, env) {
       sess.ce.wmId = body.file_id;
       sess.ce.wmPending = false;
       if (sess.ce.wmOn) sess.ce.curId = body.file_id;
+      const autoApply = !!(sess.ce.pendingApply && sess.ce.wmOn);
+      if (autoApply) sess.ce.pendingApply = false;
       await saveSession(env, body.user_id, sess);
-      await renderChanEdit(env, env.WORKER_URL || '', body.user_id, sess,
-        null, '💧✅ واترمارک کاور آماده شد و روی پیش‌نمایش نشست.')
-        .catch(() => {});
+      if (autoApply) {
+        // Stored apply choice executes itself now (post 26 fix).
+        const ui = sess.previewMsgId ? {
+          chatId: sess.chatId, messageId: sess.previewMsgId,
+          isPhoto: !!sess.previewIsPhoto,
+        } : null;
+        await applyChanEdit(env, env.WORKER_URL || '', body.user_id,
+          sess.chatId, sess, ui).catch((e) =>
+          console.error(`ce auto-apply: ${e.message}`));
+      } else {
+        await renderChanEdit(env, env.WORKER_URL || '', body.user_id, sess,
+          null, '💧✅ واترمارک کاور آماده شد و روی پیش‌نمایش نشست.')
+          .catch(() => {});
+      }
     } else if (!draft && sess.pendingPublish === 'now') {
       sess.pendingPublish = null;
       await saveSession(env, body.user_id, sess);
