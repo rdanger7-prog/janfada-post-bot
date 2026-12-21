@@ -5720,7 +5720,41 @@ async function loadChanEdit(env, origin, userId, chatId, parsed, ui = null) {
   return renderChanEdit(env, origin, userId, sess, ui);
 }
 
+// Reza live 2026-12-21: apply tap produced NO visible reaction.
+// Guarantee: every apply attempt is recorded on the session (evidence
+// in D1), and ANY failure — Telegram or unexpected exception outside
+// the inner edit try — surfaces a Persian diagnostic with the exact
+// error plus retry, never a silent no-op (webhook catch only logs).
 async function applyChanEdit(env, origin, userId, chatId, sess, ui = null) {
+  if (sess?.ce) {
+    sess.ce.lastApplyAt = Date.now();
+    sess.ce.lastError = '';
+    await saveSession(env, userId, sess).catch(() => {});
+  }
+  try {
+    return await applyChanEditInner(env, origin, userId, chatId, sess, ui);
+  } catch (e) {
+    console.error(`ce_apply: ${e.stack || e.message}`);
+    if (sess?.ce) {
+      sess.ce.lastError = String(e.message || e);
+      sess.ce.lastErrorAt = Date.now();
+      await saveSession(env, userId, sess).catch(() => {});
+    }
+    const text = '⛔ ویرایش روی پست کانال اعمال نشد؛ پیش‌نمایشت سر جاشه و چیزی توی کانال عوض نشده.\n'
+      + `🔍 <code>${escapeHtml(e.message || String(e))}</code>`;
+    const kb = { inline_keyboard: [
+      [btn('🔁 تلاش دوباره', 'ce_apply', 'primary')],
+      [btn('↩️ برگشت به پیش‌نمایش ویرایش', 'ce_back')],
+    ] };
+    try {
+      return await showText(env, chatId, text, kb, ui);
+    } catch {
+      return send(env, chatId, text, kb);
+    }
+  }
+}
+
+async function applyChanEditInner(env, origin, userId, chatId, sess, ui = null) {
   const ce = sess.ce;
   const d = sess.data;
   if (ce.wmPending && ce.wmOn && !ce.wmId) {
@@ -5734,7 +5768,7 @@ async function applyChanEdit(env, origin, userId, chatId, sess, ui = null) {
   }
   const markup = ce.buttons?.length ? { inline_keyboard: ce.buttons } : undefined;
   let notMod = false;
-  try {
+  const doEdit = async (mk) => {
     if (ce.publishedId) {
       if (ce.curId !== ce.publishedId || ce.spoiler !== ce.publishedSpoiler) {
         // editMessageMedia InputMediaPhoto.has_spoiler: same API the
@@ -5745,28 +5779,50 @@ async function applyChanEdit(env, origin, userId, chatId, sess, ui = null) {
             type: 'photo', media: ce.curId, caption,
             parse_mode: 'HTML', has_spoiler: !!ce.spoiler,
           },
-          ...(markup ? { reply_markup: markup } : {}),
+          ...(mk ? { reply_markup: mk } : {}),
         });
       } else {
         await tg(env, 'editMessageCaption', {
           chat_id: ce.channelId, message_id: ce.msgId,
           caption, parse_mode: 'HTML',
-          ...(markup ? { reply_markup: markup } : {}),
+          ...(mk ? { reply_markup: mk } : {}),
         });
       }
     } else {
       await tg(env, 'editMessageText', {
         chat_id: ce.channelId, message_id: ce.msgId,
         text: caption, parse_mode: 'HTML',
-        ...(markup ? { reply_markup: markup } : {}),
+        ...(mk ? { reply_markup: mk } : {}),
       });
+    }
+  };
+  try {
+    try {
+      await doEdit(markup);
+    } catch (e) {
+      // One retry without button `style` fields: same content, in
+      // case Telegram rejects styled markup on a channel edit.
+      const hasStyle = markup?.inline_keyboard?.flat()
+        .some((b) => b.style);
+      if (!hasStyle || notModified(e)) throw e;
+      const plain = { inline_keyboard: markup.inline_keyboard
+        .map((row) => row.map(({ style, ...b }) => b)) };
+      await doEdit(plain);
+      ce.buttons = plain.inline_keyboard;
     }
   } catch (e) {
     if (notModified(e)) {
       notMod = true;
     } else {
+      ce.lastError = String(e.message || e);
+      ce.lastErrorAt = Date.now();
+      await saveSession(env, userId, sess).catch(() => {});
+      const hint = /can't be edited|not enough rights|chat not found|message to edit not found/i
+        .test(e.message || '')
+        ? '\nℹ️ این یعنی تلگرام اجازه ویرایش این پست رو به ربات نمی‌ده؛ ربات باید ادمین کانال با دسترسی ویرایش پیام‌ها باشه و پست رو خودش منتشر کرده باشه.'
+        : '';
       return showText(env, chatId,
-        `⛔ ویرایش روی پست کانال اعمال نشد؛ پیش‌نمایشت سر جاشه.\n🔍 <code>${escapeHtml(e.message)}</code>`,
+        `⛔ ویرایش روی پست کانال اعمال نشد؛ پیش‌نمایشت سر جاشه.${hint}\n🔍 <code>${escapeHtml(e.message)}</code>`,
         { inline_keyboard: [
           [btn('🔁 تلاش دوباره', 'ce_apply', 'primary')],
           [btn('↩️ برگشت به پیش‌نمایش ویرایش', 'ce_back')],
@@ -5776,7 +5832,8 @@ async function applyChanEdit(env, origin, userId, chatId, sess, ui = null) {
   // Keep backup snapshot + draft record in sync with the channel.
   if (ce.channelId === mainChatId(env)) {
     const snapRaw = await storageFor(env).get(`bk:post:${ce.msgId}`).catch(() => null);
-    const prev = snapRaw ? JSON.parse(snapRaw) : null;
+    let prev = null;
+    try { prev = snapRaw ? JSON.parse(snapRaw) : null; } catch { prev = null; }
     await storeSnapshot(env, {
       ...(prev || {
         v: 1, id: ce.msgId, views: null, date: 0, text: '', entities: [],
@@ -6314,7 +6371,11 @@ async function handleCallback(env, origin, cq, ctx) {
   const chatId = cq.message?.chat?.id;
   const data = cq.data || '';
   const ui = uiOf(cq);
-  await tg(env, 'answerCallbackQuery', { callback_query_id: cq.id }).catch(() => {});
+  await tg(env, 'answerCallbackQuery', {
+    callback_query_id: cq.id,
+    // Apply must visibly react even if the edit then fails/hangs.
+    ...(data === 'ce_apply' ? { text: '⏳ در حال اعمال ویرایش روی پست کانال…' } : {}),
+  }).catch(() => {});
   if(data==='panel'||data==='cancel')await storageFor(env).delete('ops:input:'+userId).catch(()=>{});
   if(data.startsWith('ops:'))return opScreen(env,origin,cq,ui,ctx);
 
@@ -7933,7 +7994,20 @@ export default {
           return new Response('forbidden', { status: 403 });
         }
         const update = await request.json().catch(() => null);
-        if (update) ctx.waitUntil(handleUpdate(update, env, origin, ctx).catch((e) => console.error(e)));
+        if (update) ctx.waitUntil(handleUpdate(update, env, origin, ctx).catch(async (e) => {
+          console.error(e);
+          // Never die silently on an admin tap (Reza 2026-12-21:
+          // apply button, no reaction at all). Surface the error.
+          const from = update.callback_query?.from || update.message?.from;
+          const chatId = update.callback_query?.message?.chat?.id
+            || update.message?.chat?.id || from?.id;
+          if (from && chatId && admins(env).includes(String(from.id))) {
+            await send(env, chatId,
+              '⛔ یه خطای داخلی پیش اومد و عملیات انجام نشد.\n'
+              + `🔍 <code>${escapeHtml(e.message || String(e))}</code>`)
+              .catch(() => {});
+          }
+        }));
         return Response.json({ ok: true });
       }
       return new Response('janfada-post-bot', { status: 200 });

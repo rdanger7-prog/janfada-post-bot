@@ -455,3 +455,92 @@ test('chan edit: cover replace dispatches watermark, off applies new cover as-is
     assert.equal(JSON.parse(env._store.get('bk:post:15')).media.fileId, 'NEWCOVER');
   } finally { restore(); }
 });
+
+// Reza live 2026-12-21: apply tap, no reaction at all.
+test('chan edit apply: visible answer + exact Telegram error + session record', async () => {
+  const env = mockEnv(); const calls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : {};
+    calls.push({ url: String(url), body });
+    if (/editMessage(Media|Caption)/.test(String(url))
+      && String(body.chat_id) === MAIN) {
+      return { status: 400, text: async () => '', json: async () => ({
+        ok: false, error_code: 400,
+        description: "Bad Request: message can't be edited",
+      }) };
+    }
+    return { status: 200, text: async () => '',
+      json: async () => ({ ok: true, result: { message_id: 901 } }) };
+  };
+  try {
+    seedSnapshot(env, 15);
+    await handleUpdate(cb('ce_start'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'https://t.me/c/5947719477/15' }), env, ORIGIN);
+    await handleUpdate(cb('ce_spoiler', true), env, ORIGIN);
+    const before = calls.length;
+    await handleUpdate(cb('ce_apply', true), env, ORIGIN);
+    const applyCalls = calls.slice(before);
+    const answer = applyCalls.find((c) => c.url.endsWith('/answerCallbackQuery'));
+    assert.match(answer.body.text, /در حال اعمال ویرایش/, 'tap visibly reacts');
+    assert.match(allText(applyCalls), /اعمال نشد/);
+    assert.match(allText(applyCalls), /message can't be edited/,
+      'exact Telegram error shown');
+    assert.match(allText(applyCalls), /ادمین کانال/, 'permission hint shown');
+    assert.match(allText(applyCalls), /ce_apply/, 'retry button present');
+    const sess = JSON.parse(env._store.get(`sess:${U}`));
+    assert.ok(sess.ce.lastApplyAt, 'apply attempt recorded');
+    assert.match(sess.ce.lastError, /can't be edited/, 'error recorded');
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('chan edit apply: styled markup rejected -> one plain retry succeeds', async () => {
+  const env = mockEnv(); const calls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : {};
+    calls.push({ url: String(url), body });
+    if (/editMessage(Media|Caption)/.test(String(url))
+      && String(body.chat_id) === MAIN
+      && JSON.stringify(body.reply_markup || {}).includes('"style"')) {
+      return { status: 400, text: async () => '', json: async () => ({
+        ok: false, error_code: 400,
+        description: 'Bad Request: inline keyboard style invalid',
+      }) };
+    }
+    return { status: 200, text: async () => '',
+      json: async () => ({ ok: true, result: { message_id: 902 } }) };
+  };
+  try {
+    seedSnapshot(env, 15);
+    await handleUpdate(cb('ce_start'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'https://t.me/c/5947719477/15' }), env, ORIGIN);
+    await handleUpdate(cb('ce_f:title', true), env, ORIGIN);
+    await handleUpdate(msg({ text: 'Styled Title' }), env, ORIGIN);
+    await handleUpdate(cb('ce_apply', true), env, ORIGIN);
+    assert.match(allText(calls), /اعمال شد/);
+    const edits = tgCalls(calls, 'editMessageCaption')
+      .filter((c) => String(c.body.chat_id) === MAIN);
+    assert.equal(edits.length, 2, 'styled attempt + plain retry');
+    assert.doesNotMatch(JSON.stringify(edits[1].body.reply_markup), /"style"/);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('chan edit apply: unexpected exception still answers visibly', async () => {
+  const env = mockEnv(); const calls = []; const restore = mockFetch(calls);
+  try {
+    seedSnapshot(env, 15);
+    await handleUpdate(cb('ce_start'), env, ORIGIN);
+    await handleUpdate(msg({ text: 'https://t.me/c/5947719477/15' }), env, ORIGIN);
+    const sess = JSON.parse(env._store.get(`sess:${U}`));
+    sess.data.stars = 42; // corrupt: buildCaption throws outside inner try
+    env._store.set(`sess:${U}`, JSON.stringify(sess));
+    const before = calls.length;
+    await handleUpdate(cb('ce_apply', true), env, ORIGIN);
+    const applyCalls = calls.slice(before);
+    assert.match(allText(applyCalls), /اعمال نشد/);
+    assert.match(allText(applyCalls), /ce_apply/, 'retry offered');
+    const after = JSON.parse(env._store.get(`sess:${U}`));
+    assert.ok(after.ce.lastError, 'exception recorded on session');
+  } finally { restore(); }
+});
