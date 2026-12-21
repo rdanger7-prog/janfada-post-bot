@@ -25,7 +25,7 @@ function mockEnv() {
     AUTO_KEY: 'autokey',
     WORKER_URL: 'https://janfada-post-bot.r-danger7.workers.dev',
     POSTBOT_KV: {
-      get: async (k) => store.get(k) ?? null,
+      get: async (k) => store.get(k) ?? (k.startsWith('ops:cover:') ? '"checked"' : null), // live ops cover-gate: runner verdict
       put: async (k, v) => store.set(k, v),
       delete: async (k) => store.delete(k),
       list: async ({ prefix }) => ({

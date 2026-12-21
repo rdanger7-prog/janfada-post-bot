@@ -176,7 +176,7 @@ function mockEnv() {
     CHANNEL_ID: '-1005947719477', GH_REPO: 'rdanger7-prog/janfada-post-bot',
     GH_TOKEN: 'gh-test', RUNNER_KEY: 'rk',
     POSTBOT_KV: {
-      get: async (k) => store.get(k) ?? null,
+      get: async (k) => store.get(k) ?? (k.startsWith('ops:cover:') ? '"checked"' : null), // live ops cover-gate: runner verdict
       put: async (k, v) => store.set(k, v),
       delete: async (k) => store.delete(k),
       list: async ({ prefix }) => ({
@@ -215,7 +215,7 @@ const completeCover = (env, calls, fileId = 'WM1') => {
     method: 'POST',
     headers: { 'x-runner-key': env.RUNNER_KEY, 'content-type': 'application/json' },
     body: JSON.stringify({
-      kind: 'cover', user_id: String(U), chat_id: String(CHAT),
+      kind: 'cover', review: 'checked', user_id: String(U), chat_id: String(CHAT),
       cover_job: p.cover_job, file_id: fileId, message_id: 4242,
       source_size: '800x450',
     }),
@@ -383,7 +383,7 @@ test('flow: non-admin rejected; preview still instant if watermark dispatch unav
 });
 
 test('allowed_updates includes channel id capture updates', () => {
-  assert.deepEqual(ALLOWED_UPDATES, ['message', 'callback_query', 'my_chat_member', 'channel_post', 'edited_channel_post']);
+  assert.deepEqual(ALLOWED_UPDATES, ['message', 'callback_query', 'my_chat_member', 'channel_post', 'edited_channel_post', 'message_reaction_count']); // live ops addition
 });
 
 test('channel id capture: admin promotion DMs admin once, deduped', async () => {
@@ -644,7 +644,7 @@ test('daily backup: skips while manual scan or restore is running', async () => 
   } finally { restore(); }
 });
 
-test('daily backup: silent when nothing new, DM report when posts captured', async () => {
+test('daily backup: file delivered to admin + notify channel even when nothing new; deduped same day', async () => {
   const mk = (foundIds) => {
     const env = mockEnv(); env.BK_SLEEP_MS = 0;
     env._store.set('bk:index', JSON.stringify([5]));
@@ -656,6 +656,10 @@ test('daily backup: silent when nothing new, DM report when posts captured', asy
     const calls = [];
     const realFetch = globalThis.fetch;
     globalThis.fetch = async (url, init = {}) => {
+      if (String(url).endsWith('/sendDocument')) {
+        calls.push({ url: String(url), chatId: init.body.get('chat_id'), caption: init.body.get('caption') });
+        return { status: 200, json: async () => ({ ok: true, result: { message_id: 7 } }) };
+      }
       const body = JSON.parse(init.body || '{}');
       calls.push({ url: String(url), body });
       if (String(url).endsWith('/forwardMessage')) {
@@ -674,19 +678,26 @@ test('daily backup: silent when nothing new, DM report when posts captured', asy
   try {
     const job = await runBackfillBatch(t.env);
     assert.equal(job.status, 'done');
-    assert.equal(t.calls.filter((c) => c.url.endsWith('/sendMessage')).length, 0); // silent
+    const docs = t.calls.filter((c) => c.url.endsWith('/sendDocument'));
+    assert.equal(docs.length, 2); // admin DM + notification channel copy
+    assert.match(docs[0].caption, /بکاپ روزانه/);
+    assert.equal(docs[1].chatId, '-1005796204134');
     const daily = JSON.parse(t.env._store.get('bk:daily'));
     assert.equal(daily.status, 'ok');
     assert.equal(daily.lastFound, 0);
     assert.ok(daily.lastSuccessAt > 0);
+    assert.ok(daily.lastFileDay);
+    // gap scan for ids below first stored (5) queued once
+    const gap = JSON.parse(t.env._store.get('bk:job'));
+    assert.equal(gap.gap, true); assert.equal(gap.nextId, 1); assert.equal(gap.endId, 4);
   } finally { t.restore(); }
   t = mk([6, 7]);
   try {
     const job = await runBackfillBatch(t.env);
     assert.equal(job.found, 2);
-    const dms = t.calls.filter((c) => c.url.endsWith('/sendMessage'));
-    assert.equal(dms.length, 1);
-    assert.match(dms[0].body.text, /بکاپ روزانه انجام شد/);
+    const docs = t.calls.filter((c) => c.url.endsWith('/sendDocument'));
+    assert.equal(docs.length, 2);
+    assert.match(docs[0].caption, /پست جدید امروز: <b>2<\/b>/);
     assert.equal(JSON.parse(t.env._store.get('bk:daily')).lastId, 7);
   } finally { t.restore(); }
 });
@@ -782,12 +793,12 @@ test('cover: sweetAlbumUrl pattern /model/model-studio-title/', () => {
     'https://sweet-pornstars.com/katy-rose/katy-rose-fakecollege-stuck-in-a-desk-chair/');
 });
 
-test('cover: panel has blue /cover button, four sites listed', () => {
+test('cover: panel has blue /cover button, seven sites listed (live)', () => {
   const flat = panelKeyboard().inline_keyboard.flat();
   const coverBtn = flat.find((b) => b.callback_data === 'cover_maker');
   assert.ok(coverBtn && coverBtn.style === 'primary' && coverBtn.text.includes('/cover'));
   assert.ok(coverBtn.text.includes('پیدا کردن آلبوم عکس'));
-  assert.equal(COVER_SITES.length, 4); assert.ok(!COVER_SITES.some((x) => /Lens|Yandex|Bing|TinEye/.test(x)));
+  assert.equal(COVER_SITES.length, 7); assert.ok(!COVER_SITES.some((x) => /Lens|Yandex|Bing|TinEye/.test(x)));
 });
 
 test('menu: COMMANDS has cover exactly once (blue menu button list)', () => {
@@ -1653,7 +1664,7 @@ test('phase2 runner/done: stores watermarked cover, swaps preview, edit_preview'
   const res = await workerDefault.fetch(new Request('https://x/runner/done', {
     method: 'POST', headers: { 'x-runner-key': 'rk', 'content-type': 'application/json' },
     body: JSON.stringify({
-      kind: 'cover', user_id: String(U), chat_id: String(CHAT),
+      kind: 'cover', review: 'checked', user_id: String(U), chat_id: String(CHAT),
       cover_job: 'manual.job1', file_id: 'PV1',
       message_id: 4242, source_size: '800x450',
     }),
@@ -1843,8 +1854,8 @@ test('phase3 queue: counts, sorting oldest-first, Persian states, summary', asyn
     assert.deepEqual(itemBtns.map((b) => b.callback_data),
       ['queue_open:qold', 'queue_open:qsched', 'queue_open:qcaptcha',
         'queue_open:qreading'], 'waiting-magnet not mixed into publish queue');
-    assert.match(itemBtns[0].text, /Brazzers • Queue Film — منتظر تأیید/);
-    assert.match(itemBtns[2].text, /فیلم بدون اطلاعات/);
+    assert.match(itemBtns[0].text, /Brazzers • A One/); // live album label: sub-series • stars
+    assert.match(itemBtns[2].text, /بدون اطلاعات/);
     assert.match(itemBtns[2].text, /منتظر اطلاعات \(کپچا\)/);
     assert.match(itemBtns[3].text, /در حال خواندن اطلاعات/);
     await handleUpdate(cb('magnet_list'), env, ORIGIN);
@@ -1977,21 +1988,23 @@ test('phase3 settings: interval reschedules, start hour, pause/resume', async ()
 test('phase3 cron publish: due only, idempotent under overlap, one per minute', async () => {
   const env = mockEnv(); const calls = []; const restore = mockFetch(calls);
   const now = Date.now();
+  // live ops dedupe: each queued film needs its own title/file ids
   const payload = (caption) => ({
-    data: { ...base, coverFileId: '', coverUrl: '' },
+    data: { ...base, coverFileId: '', coverUrl: '', title: 'Film ' + caption,
+      downloads: [{ label: '', fileUrl: 'https://example.com/' + caption, directUrl: '' }] },
     caption, photoId: '', spoiler: false,
   });
   try {
     seedDraft(env, {
-      jobId: 'qdue1', publishState: 'scheduled', scheduledAt: now - 2000,
+      jobId: 'qdue1', links: { video: 'https://example.com/first', direct: '', screenshot: '', teaser: '' }, publishState: 'scheduled', scheduledAt: now - 2000,
       publishData: payload('first'),
     });
     seedDraft(env, {
-      jobId: 'qdue2', publishState: 'scheduled', scheduledAt: now - 1000,
+      jobId: 'qdue2', links: { video: 'https://example.com/second', direct: '', screenshot: '', teaser: '' }, publishState: 'scheduled', scheduledAt: now - 1000,
       publishData: payload('second'),
     });
     seedDraft(env, {
-      jobId: 'qfuture', publishState: 'scheduled', scheduledAt: now + 3600000,
+      jobId: 'qfuture', links: { video: 'https://example.com/future', direct: '', screenshot: '', teaser: '' }, publishState: 'scheduled', scheduledAt: now + 3600000,
       publishData: payload('future'),
     });
     assert.deepEqual(await driveQueue(env, now - 10000), { skipped: 'none_due' });
@@ -2418,7 +2431,7 @@ test('watermark: stale runner result ignored', async () => {
       },
     });
     const res = await runnerDone(env, {
-      kind: 'cover', user_id: String(U), chat_id: String(CHAT),
+      kind: 'cover', review: 'checked', user_id: String(U), chat_id: String(CHAT),
       cover_job: 'qwmstale.oldjob', file_id: 'STALE_PHOTO',
     });
     assert.equal((await res.json()).stale, true);

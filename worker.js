@@ -425,6 +425,7 @@ export function panelKeyboard(queueCount = 0, brainOn = true, magnetCount = 0) {
        btn('➕ ساخت پست از ناتی‌بلاگ', 'nb_add', 'primary')],
       [btn(`🧲 صف انتظار مگنت (${magnetCount})`, 'magnet_list', 'primary')],
       [btn(`🗓 صف انتشار (${queueCount})`, 'queue_list', 'primary')],
+      [btn('✏️ ویرایش پست کانال', 'ce_start', 'primary')],
       [btn(`🧠 مغز خودکار: ${brainOn ? 'روشن ✅' : 'خاموش ⬜'}`, 'brain_menu', brainOn ? 'success' : undefined)],
       [btn('🔎 پیدا کردن آلبوم عکس /cover', 'cover_maker', 'primary')],
       [btn('💾 بکاپ گرفتن', 'bk_go', 'success')],
@@ -521,6 +522,9 @@ export function editPreviewKeyboard(data = {}, hasLinks = false, opts = {}) {
         btn('↩️ لغو زمان‌بندی', 'queue_unschedule', 'danger'),
       ]] : []),
       ...(opts.publishError ? [[btn('🔁 تلاش دوباره انتشار', 'queue_pubnow', 'success')]] : []),
+      ...(opts.draftJobId && !opts.waitingMagnet
+        ? [[btn('🗑 حذف از صف انتشار', `queue_del_one:${opts.draftJobId}`, 'danger')]]
+        : []),
       ...(opts.waitingMagnet
         ? [[btn('🧲 برگشت به صف انتظار مگنت', 'magnet_list')]]
         : opts.backToQueue ? [[btn('🗓 برگشت به صف انتشار', 'queue_list')]] : []),
@@ -1635,7 +1639,9 @@ const HELP =
   '🧠 «مغز خودکار»: هر ۱ ساعت ناتی‌بلاگ رو برای شرکت‌های لیستت چک می‌کنه و فیلم جدید رو توی «صف انتظار مگنت» می‌نشونه و بهت خبر می‌ده؛ از اون صف بازش کن، «🧲 دادن مگنت» رو بزن و مگنت رو همین‌جا بفرست. روشن/خاموش، سقف منتظر مگنت و کم/زیاد کردن شرکت و زیرمجموعه توی خود مغزه.\n' +
   '🔎 «پیدا کردن آلبوم عکس» (/cover): لینک ناتی‌بلاگ فیلم رو بفرست؛ ربات توی ۷ منبع عکس دنبال آلبومش می‌گرده و لینک صفحه آلبوم رو می‌فرسته تا خودت دانلود کنی.\n' +
   '💾 «بکاپ گرفتن»: فایل بکاپ همه پست‌های ذخیره‌شده کانال اصلی رو همون لحظه برات می‌فرسته.\n' +
-  '♻️ «بازیابی کانال»: اگه کانال اصلی مسدود شد، همه پست‌ها به همون ترتیب میرن توی کانال جدید.';
+  '♻️ «بازیابی کانال»: اگه کانال اصلی مسدود شد، همه پست‌ها به همون ترتیب میرن توی کانال جدید.\n' +
+  '🗑 حذف از صف انتشار: توی پیش‌نمایش هر فیلم صف دکمه «حذف از صف انتشار» هست و توی خود صف هم «انتخاب و حذف چندتایی»؛ حذف‌شده‌ها رو مغز دوباره نمیاره.\n' +
+  '✏️ «ویرایش پست کانال»: لینک پست منتشرشده رو بفرست، توی پیش‌نمایش ویرایشش کن و با «اعمال ویرایش» همون پست سر جاش عوض می‌شه (پست جدید ساخته نمی‌شه).';
 
 
 // Telegram blue menu button (next to emoji) command list. Carter 2026-12-19:
@@ -1845,6 +1851,7 @@ const BK_MAX_ID = 20000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const bkSleepMs = (env) => Number(env.BK_SLEEP_MS ?? 350);
 const mainChatId = (env) => String(env.CHANNEL_ID || '');
+const notifyChatId = (env) => String(env.NOTIFY_CHAT_ID || '-1005796204134');
 
 export function sanitizeButtons(markup) {
   const rows = markup?.inline_keyboard || [];
@@ -2217,15 +2224,25 @@ export async function runBackfillBatch(env) {
     const all = await mergedIndex(env);
     await saveJob(env, 'bk', job);
     if (job.daily) {
-      // Silent on success unless new posts were captured (no daily spam).
+      // Reza 2026-12-21: a silent daily backup looks like no backup.
+      // Always deliver the JSON file (admin DM + notification channel),
+      // once per Tehran day, even when 0 new posts were captured.
       await recordDaily(env, {
         status: 'ok', error: '', lastRunAt: Date.now(), lastSuccessAt: Date.now(),
         lastFound: job.found, total: all.length, lastId: all.at(-1) || 0,
       });
-      if (job.found > 0) {
+      await deliverDailyBackupFile(env, job, all).catch(async (e) => {
+        await recordDaily(env, { fileError: e.message }).catch(() => {});
         await send(env, job.chatId,
-          `💾 بکاپ روزانه انجام شد: <b>${job.found}</b> پست جدید ذخیره شد (مجموع ${all.length} پست) ✅`).catch(() => {});
-      }
+          `⚠️ بکاپ روزانه انجام شد (مجموع ${all.length} پست) ولی ارسال فایلش نشد.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>\n«💾 بکاپ گرفتن» رو بزن تا فایل رو همین حالا بگیری.`).catch(() => {});
+      });
+      await maybeStartGapScan(env, job, all).catch(() => {});
+      return job;
+    }
+    if (job.gap) {
+      await recordDaily(env, { gapCheckedAt: Date.now(), gapFound: job.found, total: all.length });
+      await send(env, job.chatId,
+        `🔎 بررسی پست‌های قدیمی‌تر از بکاپ تموم شد: <b>${job.found}</b> پست دیگه پیدا و ذخیره شد (مجموع ${all.length} پست) 💾`).catch(() => {});
       return job;
     }
     if (job.silent) {
@@ -2265,6 +2282,9 @@ export async function runDailyBackup(env, ctx, origin) {
   }
   if ((bk && ['running', 'paused'].includes(bk.status)) || rs?.status === 'running') {
     await recordDaily(env, { status: 'skipped', lastRunAt: now, total: ids.length, lastId: ids.at(-1) || 0 });
+    const admin = admins(env)[0];
+    if (admin) await send(env, admin,
+      `⚠️ بکاپ روزانه امروز رد شد چون یه بکاپ/بازیابی دیگه در حال انجامه؛ فردا ۰۳:۳۰ دوباره خودش میره 💾 (مجموع فعلی ${ids.length} پست)`).catch(() => {});
     return { skipped: true };
   }
   const admin = admins(env)[0];
@@ -2288,6 +2308,44 @@ export async function runDailyBackup(env, ctx, origin) {
     }
   }
   return { started: true, fromId: job.nextId };
+}
+
+// Daily file delivery, deduped to one per Tehran day (bk:daily.lastFileDay).
+export async function deliverDailyBackupFile(env, job, all) {
+  const day = tehranDayKey(Date.now());
+  const daily = await loadDaily(env);
+  if (daily?.lastFileDay === day) return { deduped: true };
+  const caption = `💾 <b>بکاپ روزانه کانال جانفدا</b>\n\n` +
+    `🗄 تعداد پست: <b>${all.length}</b>` +
+    (all.length ? `\n🔢 از پست ${all[0]} تا ${all.at(-1)}` : '') +
+    `\n🆕 پست جدید امروز: <b>${job.found || 0}</b>` +
+    `\n📅 ${tehranTime(Date.now())}` +
+    `\n\n✅ این فایل رو نگه دار؛ اگه کانال اصلی مسدود شد با «♻️ بازیابی کانال» همه پست‌ها به همون ترتیب میرن توی کانال جدید.`;
+  await exportBackupFile(env, job.chatId, caption);
+  const notify = notifyChatId(env);
+  if (notify && notify !== String(job.chatId)) {
+    await exportBackupFile(env, notify, caption).catch(async (e) => {
+      await send(env, job.chatId,
+        `⚠️ فایل بکاپ روزانه بهت رسید ولی کپی کانال اعلان ارسال نشد.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>`).catch(() => {});
+    });
+  }
+  await recordDaily(env, { lastFileDay: day, lastFileAt: Date.now(), fileError: '' });
+  return { sent: true };
+}
+
+// One-time gap scan: posts older than the first backed-up id (e.g. ids
+// 1-9 when the index starts at 10) were never probed. Bounded by endId.
+export async function maybeStartGapScan(env, job, all) {
+  if (!all.length || all[0] <= 1) return { skipped: 'no-gap' };
+  const daily = await loadDaily(env);
+  if (daily?.gapCheckedAt) return { skipped: 'done' };
+  const gap = {
+    status: 'running', gap: true, silent: true, nonce: crypto.randomUUID(),
+    chatId: job.chatId, nextId: 1, endId: all[0] - 1, missLimit: BK_AUTO_MISS,
+    found: 0, missed: 0, consecutiveMiss: 0, progressMsgId: 0, startedAt: Date.now(),
+  };
+  await saveJob(env, 'bk', gap);
+  return { started: true, endId: gap.endId };
 }
 
 function rsProgressText(job) {
@@ -3659,9 +3717,8 @@ async function ensureBackgroundScan(env, origin, ctx, chatId) {
   return 'running';
 }
 
-// Tap «💾 بکاپ گرفتن» -> backup JSON file within seconds.
-export async function sendBackupFile(env, origin, ctx, chatId) {
-  const scanStatus = await ensureBackgroundScan(env, origin, ctx, chatId).catch(() => 'unknown');
+// Core export: build JSON from stored snapshots and send as document.
+export async function exportBackupFile(env, chatId, caption) {
   const ids = await mergedIndex(env);
   const posts = [];
   const store = storageFor(env);
@@ -3677,26 +3734,34 @@ export async function sendBackupFile(env, origin, ctx, chatId) {
     channelId: mainChatId(env),
     scan: job ? { status: job.status, nextId: job.nextId, found: job.found || 0 } : null,
   });
-  const filename = backupFilename();
   const form = new FormData();
   form.append('chat_id', String(chatId));
-  form.append('document', new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), filename);
-  const incomplete = scanStatus === 'running' || job?.status === 'running';
-  form.append('caption',
-    `💾 <b>فایل بکاپ کانال جانفدا</b>\n\n` +
-    `🗄 تعداد پست: <b>${data.count}</b>` +
-    (data.count ? `\n🔢 از پست ${data.firstPostId} تا ${data.lastPostId}` : '') +
-    `\n📅 تاریخ بکاپ: ${tehranTime(Date.now())}` +
-    (incomplete
-      ? '\n\n⏳ بکاپ‌گیری پس‌زمینه هنوز در جریانه؛ این فایل پست‌های ذخیره‌شده تا الانه. ' +
-        'وقتی کامل شد بهت پیام می‌دم، دوباره «💾 بکاپ گرفتن» رو بزن تا فایل به‌روز بیاد.'
-      : '\n\n✅ بکاپ کامله. این فایل رو نگه دار؛ برای بازیابی کافیه همین فایل رو برای ربات بفرستی.'));
+  form.append('document', new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), backupFilename());
+  form.append('caption', caption);
   form.append('parse_mode', 'HTML');
   form.append('reply_markup', JSON.stringify({
     inline_keyboard: [[btn('💾 بکاپ گرفتن', 'bk_go', 'success')], [btn('♻️ بازیابی کانال', 'rs_menu', 'primary'), btn('🏠 پنل', 'panel')]],
   }));
   await tgUpload(env, 'sendDocument', form);
   return data;
+}
+
+// Tap «💾 بکاپ گرفتن» -> backup JSON file within seconds.
+export async function sendBackupFile(env, origin, ctx, chatId) {
+  const scanStatus = await ensureBackgroundScan(env, origin, ctx, chatId).catch(() => 'unknown');
+  const ids = await loadIndex(env);
+  const job = await loadJob(env, 'bk');
+  const incomplete = scanStatus === 'running' || job?.status === 'running';
+  const caption =
+    `💾 <b>فایل بکاپ کانال جانفدا</b>\n\n` +
+    `🗄 تعداد پست: <b>${ids.length}</b>` +
+    (ids.length ? `\n🔢 از پست ${ids[0]} تا ${ids.at(-1)}` : '') +
+    `\n📅 تاریخ بکاپ: ${tehranTime(Date.now())}` +
+    (incomplete
+      ? '\n\n⏳ بکاپ‌گیری پس‌زمینه هنوز در جریانه؛ این فایل پست‌های ذخیره‌شده تا الانه. ' +
+        'وقتی کامل شد بهت پیام می‌دم، دوباره «💾 بکاپ گرفتن» رو بزن تا فایل به‌روز بیاد.'
+      : '\n\n✅ بکاپ کامله. این فایل رو نگه دار؛ برای بازیابی کافیه همین فایل رو برای ربات بفرستی.');
+  return exportBackupFile(env, chatId, caption);
 }
 
 // Admin sends a backup JSON back -> merge snapshots into KV (restore source).
@@ -3759,7 +3824,11 @@ async function showBackupMenu(env, chatId, origin, ui = null, note = '') {
     (ids.length ? ` (از ${ids[0]} تا ${ids.at(-1)})` : '') +
     `\n📌 وضعیت: ${running ? 'بکاپ پس‌زمینه در حال انجامه ⏳' : 'آماده ✅'}` +
     `\n🌙 بکاپ روزانه خودکار: هر روز ساعت ۰۳:۳۰ تهران` +
-    (daily?.lastSuccessAt ? `\n✅ آخرین بکاپ روزانه موفق: ${escapeHtml(tehranTime(daily.lastSuccessAt))} — مجموع ${daily.total ?? ids.length} پست` : '') +
+    (daily?.lastRunAt ? `\n🕐 آخرین اجرای بکاپ روزانه: ${escapeHtml(tehranTime(daily.lastRunAt))} (${escapeHtml(daily.status || '—')})` : '\n🕐 بکاپ روزانه هنوز اجرا نشده') +
+    (daily?.lastSuccessAt ? `\n✅ آخرین بکاپ روزانه موفق: ${escapeHtml(tehranTime(daily.lastSuccessAt))} — مجموع ${daily.total ?? ids.length} پست، جدید: ${daily.lastFound ?? 0}` : '') +
+    (daily?.lastFileAt ? `\n📄 آخرین فایل بکاپ روزانه ارسال‌شده: ${escapeHtml(tehranTime(daily.lastFileAt))}` : '') +
+    (daily?.error ? `\n⚠️ خطای آخرین بکاپ: <code>${escapeHtml(daily.error)}</code>` : '') +
+    `\n⏭ اجرای بعدی: فردا ساعت ۰۳:۳۰ تهران (فایلش خودکار برات و کانال اعلان میاد)` +
     `\n\nفقط «💾 بکاپ گرفتن» رو بزن؛ فایل بکاپ همون لحظه برات ارسال می‌شه 📄\n` +
     'پست‌های جدید کانال اصلی هم خودکار ذخیره می‌شن. اگه یه روز کانال اصلی مسدود شد، ' +
     'با «بازیابی کانال» همه پست‌ها به همون ترتیب میرن توی کانال جدید ♻️',
@@ -4141,7 +4210,7 @@ async function panelKeyboardFor(env) {
 const intervalLabel = (min) => (min === 30 ? '۳۰ دقیقه'
   : min === 60 ? '۱ ساعت' : min === 120 ? '۲ ساعت' : '۳ ساعت');
 
-async function showQueue(env, chatId, note = '', ui = null) {
+async function showQueue(env, chatId, note = '', ui = null, selected = null) {
   const [allDrafts, settings] = await Promise.all([
     listQueueDrafts(env), loadQueueSettings(env),
   ]);
@@ -4162,27 +4231,40 @@ async function showQueue(env, chatId, note = '', ui = null) {
       + (settings.paused ? '\n⏸ <b>انتشار زمان‌بندی‌شده متوقفه</b>؛ تا ادامه ندی هیچ پستی خودکار منتشر نمی‌شه.' : ''),
   ];
   if (note) lines.push('', note);
+  const sel = selected instanceof Set ? selected : null;
   if (!drafts.length) {
     lines.push('', 'صف خالیه 🎉 فیلم بعدی که از دانلودر بیاد اینجا می‌شینه.');
+  } else if (sel) {
+    lines.push('', 'فیلم‌های به‌دردنخور رو تیک بزن ✅ و بعد «حذف انتخاب‌شده‌ها» رو بزن 👇');
   } else {
     lines.push('', 'قدیمی‌تر اول 👇 روی هر فیلم بزن تا پیش‌نمایشش باز بشه:');
   }
   const rows = drafts.slice(0, 30).map((d) => {
     const state=queueStateOf(d);
-    const text=(state.key==='waiting_approval'?'':state.key==='scheduled'?'🗓 '+tehranHHMM(d.scheduledAt)+' · ':state.label+' · ')+albumLabel8(d);
+    const label=(state.key==='waiting_approval'?'':state.key==='scheduled'?'🗓 '+tehranHHMM(d.scheduledAt)+' · ':state.label+' · ')+albumLabel8(d);
+    const text = sel ? `${sel.has(d.jobId) ? '✅' : '⬜'} ${label}` : label;
     return [btn(text.length > 64 ? text.slice(0, 63) + '…' : text,
-      `queue_open:${d.jobId}`,
-      queueStateOf(d).key === 'publish_error' ? 'danger' : undefined)];
+      sel ? `queue_toggle:${d.jobId}` : `queue_open:${d.jobId}`,
+      !sel && queueStateOf(d).key === 'publish_error' ? 'danger' : undefined)];
   });
   if (drafts.length > 30) {
     lines.push(`… و ${drafts.length - 30} فیلم دیگه (بعد از خالی شدن اینا میان)`);
   }
-  rows.push([
-    btn('⚙️ تنظیمات صف', 'queue_settings', 'primary'),
-    settings.paused
-      ? btn('▶️ ادامه انتشار زمان‌بندی‌شده', 'queue_pause:list', 'success')
-      : btn('⏸ توقف انتشار زمان‌بندی‌شده', 'queue_pause:list', 'danger'),
-  ]);
+  if (sel) {
+    rows.push([btn(`🗑 حذف انتخاب‌شده‌ها (${sel.size})`,
+      'queue_delete_ask', 'danger')]);
+    rows.push([btn('↩️ خروج از حالت انتخاب', 'queue_list')]);
+  } else {
+    if (drafts.length) {
+      rows.push([btn('☑️ انتخاب و حذف چندتایی', 'queue_select', 'primary')]);
+    }
+    rows.push([
+      btn('⚙️ تنظیمات صف', 'queue_settings', 'primary'),
+      settings.paused
+        ? btn('▶️ ادامه انتشار زمان‌بندی‌شده', 'queue_pause:list', 'success')
+        : btn('⏸ توقف انتشار زمان‌بندی‌شده', 'queue_pause:list', 'danger'),
+    ]);
+  }
   rows.push([
     btn(`🧲 صف انتظار مگنت (${magnetCount})`, 'magnet_list', 'primary'),
     btn('🏠 پنل', 'panel'),
@@ -4824,6 +4906,52 @@ async function deleteMagnetDrafts(env, jobIds) {
   }
   return gone.length;
 }
+// Publish-queue delete (Carter 2026-12-21): ready / scheduled /
+// publish-error / waiting-metadata items leave the queue for good.
+// Tombstone first (same brain:dismissed slug+film_key set as magnet
+// delete) so the hourly brain scan never re-adds them; then draft
+// record + queue index entry, so driveQueue can never resurrect a
+// scheduled item. Published posts and a post mid-publish are refused
+// with a reason; waiting-magnet items keep their own delete path.
+export async function deleteQueueDrafts(env, jobIds) {
+  const gone = [];
+  const refused = [];
+  for (const id of jobIds) {
+    const d = await loadDraft(env, id).catch(() => null);
+    if (!d) { refused.push({ id, reason: 'missing' }); continue; }
+    if (d.status === 'published' || d.publishState === 'published') {
+      refused.push({ id, reason: 'published' }); continue;
+    }
+    if (isWaitingMagnet(d)) { refused.push({ id, reason: 'waiting_magnet' }); continue; }
+    if (d.publishState === 'publishing') {
+      refused.push({ id, reason: 'publishing' }); continue;
+    }
+    gone.push(d);
+  }
+  if (gone.length) {
+    await dismissBrainDrafts(env, gone);
+    for (const d of gone) {
+      await storageFor(env).delete(draftKey(d.jobId)).catch(() => {});
+      draftWriteCache.delete(d.jobId);
+      await removeQueueIndexEntry(env, d.jobId).catch(() => {});
+    }
+  }
+  return { deleted: gone.length, refused };
+}
+export async function brainDismissedHas(env, { slug = '', filmKey = '' } = {}) {
+  if (!slug && !filmKey) return false;
+  const dis = await loadBrainDismissed(env);
+  return (!!slug && dis.slugs.has(slug)) || (!!filmKey && dis.filmKeys.has(filmKey));
+}
+export async function clearBrainDismissed(env, { slug = '', filmKey = '' } = {}) {
+  const dis = await loadBrainDismissed(env);
+  if (slug) dis.slugs.delete(slug);
+  if (filmKey) dis.filmKeys.delete(filmKey);
+  await storageFor(env).put(BRAIN_DISMISSED_KEY, JSON.stringify({
+    slugs: [...dis.slugs].slice(-3000),
+    filmKeys: [...dis.filmKeys].slice(-3000),
+  }));
+}
 export const BRAIN_CAPS = [0, 10, 20, 30, 50]; // 0 = unlimited (Carter: accept all found)
 const BRAIN_CHECK_MS = 55 * 60 * 1000;
 const BRAIN_LOCK_MS = 20 * 60 * 1000;
@@ -5327,6 +5455,579 @@ async function submitBrainMagnet(env, origin, userId, sess, text) {
       [btn('🗓 صف انتشار', 'queue_list')]] });
 }
 
+// ----------------------------------------------------------------
+// ✏️ ویرایش پست کانال (Carter 2026-12-21): edit an already-published
+// channel post IN PLACE from its link. Bot API cannot fetch an
+// arbitrary channel post by id, so the editable data comes from the
+// bk:post:<id> backup snapshot and/or the published draft record
+// (channelMessageId). Nothing on the channel changes until
+// «✅ اعمال ویرایش روی پست کانال» is tapped. Admin-only via the
+// global handleUpdate gate; channel allowlist = main + backup only.
+export const BACKUP_CHANNEL_ID = '-1006000755352';
+export const BACKUP_USERNAME = 'janfadaxxx';
+
+export function parseChannelPostLink(input, env = {}) {
+  const main = String(env.CHANNEL_ID || '-1005947719477');
+  const s = String(input || '').trim();
+  if (/^\d+$/.test(s)) return { channelId: main, msgId: Number(s), assumed: true };
+  let m = s.match(/(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/c\/(\d+)\/(\d+)/i);
+  if (m) {
+    const channelId = `-100${m[1]}`;
+    if (channelId === main || channelId === BACKUP_CHANNEL_ID) {
+      return { channelId, msgId: Number(m[2]) };
+    }
+    return { error: 'wrong_channel', channelId, msgId: Number(m[2]) };
+  }
+  m = s.match(/(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/([A-Za-z0-9_]+)\/(\d+)/i);
+  if (m) {
+    if (m[1].toLowerCase() === BACKUP_USERNAME) {
+      return { channelId: BACKUP_CHANNEL_ID, msgId: Number(m[2]) };
+    }
+    return { error: 'wrong_channel', username: `@${m[1]}`, msgId: Number(m[2]) };
+  }
+  return null;
+}
+
+// Recover caption fields from a stored snapshot caption (classic
+// layout). Snapshot-only posts have no draft record, so this is the
+// only field source; an unrecognised caption stays locked (original
+// text preserved verbatim, only cover/spoiler can change).
+export function parseCaptionFields(caption) {
+  const c = String(caption || '');
+  const data = { ...freshData(), downloads: [] };
+  data.newRelease = c.includes('🔥 New Release');
+  const date = c.match(/📅 (?:<code>|Date \| تاریخ:\n<code>)(\d{4})\/(\d{2})\/(\d{2})<\/code>/);
+  if (date) data.date = `${date[1]}-${date[2]}-${date[3]}`;
+  const note = c.match(/📌 Note \| نکته: ([^\n]+)/);
+  if (note) data.note = decodeEntities(note[1]).trim();
+  const studio = c.match(/🏢 Studio \| شرکت:\n<code>([^<]+)<\/code>(?: • <code>([^<]+)<\/code>)?/);
+  if (studio) {
+    data.studio = decodeEntities(studio[1]).trim();
+    data.series = decodeEntities(studio[2] || '').trim();
+  }
+  const title = c.match(/🎬 Title \| عنوان:\n<code>([^<]+)<\/code>/);
+  if (title) data.title = decodeEntities(title[1]).trim();
+  const stars = c.match(/⭐ Porn Stars? \| [^:\n]+:\n([^\n]+)/);
+  if (stars) {
+    data.stars = [...stars[1].matchAll(/<code>([^<]+)<\/code>/g)]
+      .map((x) => decodeEntities(x[1]).trim()).filter(Boolean);
+  }
+  const sizes = [...c.matchAll(/📦 Size \| حجم(?: \(([^)]+)\))?:\n<code>(\d+)MB<\/code>/g)];
+  if (sizes.length === 1 && !sizes[0][1]) {
+    data.fileSize = Number(sizes[0][2]) * 1024 * 1024;
+  } else if (sizes.length) {
+    data.downloads = sizes.map((x) => ({
+      label: x[1] || '', fileUrl: '', directUrl: '',
+      fileSize: Number(x[2]) * 1024 * 1024,
+    }));
+  }
+  const parsed = !!(data.studio || data.title || data.stars.length);
+  return { parsed, data };
+}
+
+function chanEditKeyboard(sess) {
+  const ce = sess.ce;
+  const d = sess.data;
+  const rows = [
+    [btn(`🙈 سانسور: ${ce.spoiler ? 'روشن ✅' : 'خاموش ⬜'}`, 'ce_spoiler',
+      ce.spoiler ? 'success' : undefined),
+     btn(`💧 واترمارک: ${ce.wmKnown ? (ce.wmOn ? 'روشن ✅' : 'خاموش ⬜') : 'نامشخص ❔'}`,
+       'ce_wm', ce.wmKnown && ce.wmOn ? 'success' : undefined)],
+  ];
+  if (!ce.captionLocked) {
+    rows.push(
+      [btn('🏢 شرکت', 'ce_f:studio'), btn('🎬 عنوان', 'ce_f:title')],
+      [btn('⭐ بازیگرها', 'ce_f:stars'), btn('📅 تاریخ', 'ce_f:date')],
+      [btn(`🔥 فیلم جدید: ${d.newRelease !== false ? 'روشن ✅' : 'خاموش ⬜'}`,
+        'ce_new', d.newRelease !== false ? 'success' : undefined),
+       btn('📌 پی‌نوشت', 'ce_f:note')],
+    );
+  }
+  rows.push(
+    [btn('🖼 تعویض کاور', 'ce_cover', 'primary')],
+    [btn('✅ اعمال ویرایش روی پست کانال', 'ce_apply', 'success')],
+    [btn('❌ لغو', 'ce_cancel', 'danger'), btn('🏠 پنل', 'panel')],
+  );
+  return { inline_keyboard: rows };
+}
+
+function chanEditCaption(sess, notice = '') {
+  const ce = sess.ce;
+  const head = [
+    `✏️ <b>ویرایش پست کانال #${ce.msgId}</b>`,
+    ce.channelId === BACKUP_CHANNEL_ID
+      ? '📢 کانال پشتیبان @Janfadaxxx'
+      : '📢 کانال اصلی جانفدا',
+    ce.assumed ? 'ℹ️ فقط شماره دادی؛ کانال اصلی فرض شد.' : '',
+    ce.backupWarn
+      ? '⚠️ داده‌ی این پست از بکاپ پست اصلی با همین شماره اومده؛ کاور و کپشن رو با پست پشتیبان چک کن، اگه همینه اعمال کن.'
+      : '',
+    ce.captionLocked
+      ? '⚠️ قالب کپشن این پست شناخته نشد؛ متن اصلی دست‌نخورده می‌مونه و فقط کاور/سانسور قابل تغییره.'
+      : '',
+    !ce.wmKnown
+      ? '❔ وضعیت واترمارک و کاور اصلی این پست ذخیره نشده؛ برای تغییرش «🖼 تعویض کاور» رو بزن و عکس جدید بفرست.'
+      : '',
+    ce.wmPending && ce.wmOn && !ce.wmId
+      ? '💧⏳ واترمارک کاور در حال پردازشه؛ آماده که شد همین پیش‌نمایش خودش به‌روز می‌شه.'
+      : '',
+    notice,
+  ].filter(Boolean).join('\n');
+  const caption = ce.captionLocked ? ce.origCaption : buildCaption(sess.data);
+  const full = `${head}\n\n${caption}`;
+  return captionVisibleLength(full) <= CAPTION_LIMIT ? full : caption;
+}
+
+async function renderChanEdit(env, origin, userId, sess, ui = null, notice = '') {
+  sess.step = 'ce_preview';
+  const ce = sess.ce;
+  const kb = chanEditKeyboard(sess);
+  const text = chanEditCaption(sess, notice);
+  if (ce.curId && captionVisibleLength(text) <= CAPTION_LIMIT) {
+    const targetId = (sess.previewIsPhoto && sess.previewMsgId)
+      ? sess.previewMsgId
+      : (ui?.isPhoto ? ui.messageId : null);
+    if (targetId) {
+      try {
+        await tg(env, 'editMessageMedia', {
+          chat_id: sess.chatId, message_id: targetId,
+          media: {
+            type: 'photo', media: ce.curId, caption: text,
+            parse_mode: 'HTML', has_spoiler: !!ce.spoiler,
+          },
+          reply_markup: kb,
+        });
+        sess.previewMsgId = targetId;
+        sess.previewIsPhoto = true;
+        await saveSession(env, userId, sess);
+        return { message_id: targetId, edited: true };
+      } catch (e) {
+        if (notModified(e)) {
+          sess.previewMsgId = targetId;
+          sess.previewIsPhoto = true;
+          await saveSession(env, userId, sess);
+          return { message_id: targetId, edited: true };
+        }
+        sess.previewMsgId = null;
+        sess.previewIsPhoto = false;
+      }
+    }
+    if (ui?.messageId && !ui.isPhoto) {
+      await tg(env, 'deleteMessage',
+        { chat_id: sess.chatId, message_id: ui.messageId }).catch(() => {});
+    }
+    const msg = await tg(env, 'sendPhoto', {
+      chat_id: sess.chatId, photo: ce.curId, caption: text,
+      parse_mode: 'HTML', ...(ce.spoiler ? { has_spoiler: true } : {}),
+      reply_markup: kb,
+    });
+    sess.previewMsgId = msg?.message_id || null;
+    sess.previewIsPhoto = true;
+    await saveSession(env, userId, sess);
+    return msg;
+  }
+  const textUi = ui || (sess.previewMsgId ? {
+    chatId: sess.chatId, messageId: sess.previewMsgId,
+    isPhoto: !!sess.previewIsPhoto,
+  } : null);
+  const msg = await showText(env, sess.chatId, text, kb, textUi);
+  sess.previewMsgId = msg?.message_id || null;
+  sess.previewIsPhoto = false;
+  await saveSession(env, userId, sess);
+  return msg;
+}
+
+const CE_LINK_HELP =
+  '✏️ <b>ویرایش پست کانال</b>\n' +
+  'لینک پست منتشرشده رو بفرست تا همون پست، سر جاش ویرایش بشه 👇\n' +
+  '• کانال اصلی: <code>https://t.me/c/5947719477/15</code>\n' +
+  '• کانال پشتیبان: <code>https://t.me/Janfadaxxx/15</code>\n' +
+  '• یا فقط شماره پست کانال اصلی: <code>15</code>';
+
+async function loadChanEdit(env, origin, userId, chatId, parsed, ui = null) {
+  const { channelId, msgId } = parsed;
+  const isMain = channelId === mainChatId(env);
+  const snapRaw = await storageFor(env).get(`bk:post:${msgId}`).catch(() => null);
+  const snap = snapRaw ? JSON.parse(snapRaw) : null;
+  let draft = null;
+  if (isMain) {
+    const drafts = await listQueueDrafts(env, { includePublished: true })
+      .catch(() => []);
+    draft = drafts.find((d) => Number(d.channelMessageId) === msgId) || null;
+  }
+  if (!snap && !draft) {
+    return showText(env, chatId,
+      `⚠️ پست <b>#${msgId}</b> نه توی بکاپ هست نه پیش‌نویس منتشرشده‌ش پیدا شد.\n` +
+      'تلگرام اجازه نمی‌ده ربات یه پست کانال رو فقط با شماره‌ش بخونه؛ فقط پست‌هایی قابل ویرایش‌ان که توی بکاپ ذخیره شدن یا خودم منتشرشون کردم.\n' +
+      'اگه پست توی کانال اصلیه، یه اسکن بکاپ دستی از «💾 وضعیت بکاپ» بگیر تا ذخیره بشه، بعد دوباره لینکش رو بفرست. یا لینک یه پست دیگه رو بفرست 👇',
+      { inline_keyboard: [
+        [btn('✏️ لینک پست دیگه', 'ce_start', 'primary')],
+        [btn('🏠 پنل', 'panel')],
+      ] }, ui);
+  }
+  let data;
+  let ce;
+  if (draft) {
+    data = draftDataSnapshot(draft);
+    const origId = originalCoverPhoto(data);
+    const wmId = draft.coverPhotoId
+      || storedCoverPhotoId(draft, { ...data, watermark: true }) || '';
+    const publishedId = snap?.media?.fileId
+      || draft.publishData?.photoId || wmId || origId || '';
+    ce = {
+      channelId, msgId, assumed: !!parsed.assumed, backupWarn: false,
+      buttons: snap?.buttons?.length ? snap.buttons
+        : channelButtons(data).inline_keyboard,
+      curId: publishedId, publishedId,
+      origId, wmId, origKnown: !!origId, wmKnown: true,
+      wmOn: watermarkOn(data), wmPending: false,
+      spoiler: snap ? !!snap.spoiler : !!data.spoiler,
+      publishedSpoiler: snap ? !!snap.spoiler : !!data.spoiler,
+      source: snap ? 'draft+snapshot' : 'draft',
+      draftJobId: draft.jobId, captionLocked: false,
+      origCaption: snap?.caption || buildCaption(data),
+    };
+  } else {
+    const { parsed: ok, data: fields } = parseCaptionFields(snap.caption || snap.text || '');
+    data = fields;
+    const publishedId = snap.media?.type === 'photo' ? snap.media.fileId : '';
+    ce = {
+      channelId, msgId, assumed: !!parsed.assumed,
+      backupWarn: !isMain,
+      buttons: snap.buttons || [],
+      curId: publishedId, publishedId,
+      origId: '', wmId: '', origKnown: false, wmKnown: false,
+      wmOn: false, wmPending: false,
+      spoiler: !!snap.spoiler, publishedSpoiler: !!snap.spoiler,
+      source: 'snapshot', draftJobId: '',
+      captionLocked: !ok, origCaption: snap.caption || snap.text || '',
+    };
+  }
+  data.spoiler = ce.spoiler;
+  data.watermark = ce.wmOn;
+  if (ce.origId && !/^https?:\/\//i.test(ce.origId)) {
+    data.coverFileId = ce.origId;
+    data.coverUrl = '';
+  } else if (ce.origId) {
+    data.coverUrl = ce.origId;
+    data.coverFileId = '';
+  }
+  const sess = {
+    step: 'ce_preview', chatId, data, ce,
+    previewMsgId: null, previewIsPhoto: false,
+  };
+  await saveSession(env, userId, sess);
+  return renderChanEdit(env, origin, userId, sess, ui);
+}
+
+async function applyChanEdit(env, origin, userId, chatId, sess, ui = null) {
+  const ce = sess.ce;
+  const d = sess.data;
+  if (ce.wmPending && ce.wmOn && !ce.wmId) {
+    return renderChanEdit(env, origin, userId, sess, ui,
+      '💧⏳ واترمارک هنوز آماده نیست؛ یا صبر کن آماده بشه، یا واترمارک رو خاموش کن و با کاور اصلی اعمال کن.');
+  }
+  const caption = ce.captionLocked ? ce.origCaption : buildCaption(d);
+  if (ce.publishedId && captionVisibleLength(caption) > CAPTION_LIMIT) {
+    return renderChanEdit(env, origin, userId, sess, ui,
+      '⚠️ کپشن از سقف کپشن عکس تلگرام بلندتره؛ پی‌نوشت رو کوتاه کن.');
+  }
+  const markup = ce.buttons?.length ? { inline_keyboard: ce.buttons } : undefined;
+  let notMod = false;
+  try {
+    if (ce.publishedId) {
+      if (ce.curId !== ce.publishedId || ce.spoiler !== ce.publishedSpoiler) {
+        // editMessageMedia InputMediaPhoto.has_spoiler: same API the
+        // preview spoiler toggle already uses live in this bot.
+        await tg(env, 'editMessageMedia', {
+          chat_id: ce.channelId, message_id: ce.msgId,
+          media: {
+            type: 'photo', media: ce.curId, caption,
+            parse_mode: 'HTML', has_spoiler: !!ce.spoiler,
+          },
+          ...(markup ? { reply_markup: markup } : {}),
+        });
+      } else {
+        await tg(env, 'editMessageCaption', {
+          chat_id: ce.channelId, message_id: ce.msgId,
+          caption, parse_mode: 'HTML',
+          ...(markup ? { reply_markup: markup } : {}),
+        });
+      }
+    } else {
+      await tg(env, 'editMessageText', {
+        chat_id: ce.channelId, message_id: ce.msgId,
+        text: caption, parse_mode: 'HTML',
+        ...(markup ? { reply_markup: markup } : {}),
+      });
+    }
+  } catch (e) {
+    if (notModified(e)) {
+      notMod = true;
+    } else {
+      return showText(env, chatId,
+        `⛔ ویرایش روی پست کانال اعمال نشد؛ پیش‌نمایشت سر جاشه.\n🔍 <code>${escapeHtml(e.message)}</code>`,
+        { inline_keyboard: [
+          [btn('🔁 تلاش دوباره', 'ce_apply', 'primary')],
+          [btn('↩️ برگشت به پیش‌نمایش ویرایش', 'ce_back')],
+        ] }, ui);
+    }
+  }
+  // Keep backup snapshot + draft record in sync with the channel.
+  if (ce.channelId === mainChatId(env)) {
+    const snapRaw = await storageFor(env).get(`bk:post:${ce.msgId}`).catch(() => null);
+    const prev = snapRaw ? JSON.parse(snapRaw) : null;
+    await storeSnapshot(env, {
+      ...(prev || {
+        v: 1, id: ce.msgId, views: null, date: 0, text: '', entities: [],
+        mediaGroupId: '',
+      }),
+      id: ce.msgId, caption, captionEntities: [],
+      media: ce.curId ? { type: 'photo', fileId: ce.curId } : (prev?.media || null),
+      spoiler: !!ce.spoiler, buttons: ce.buttons || prev?.buttons || [],
+    }).catch((e) => console.error(`ce snapshot: ${e.message}`));
+  }
+  if (ce.draftJobId) {
+    const draft = await loadDraft(env, ce.draftJobId).catch(() => null);
+    if (draft) {
+      draft.publishData = {
+        data: { ...d }, caption, spoiler: !!ce.spoiler, photoId: ce.curId,
+      };
+      if (ce.wmId) {
+        draft.coverPhotoId = ce.wmId;
+        draft.coverPhotoKey = coverSourceKey(d);
+      }
+      if (draft.meta) {
+        draft.meta = {
+          ...draft.meta, studio: d.studio, series: d.series,
+          title: d.title, stars: d.stars, date: d.date, note: d.note,
+          newRelease: d.newRelease !== false, spoiler: !!ce.spoiler,
+          watermark: !!ce.wmOn,
+        };
+      }
+      await saveDraft(env, draft).catch(() => {});
+    }
+  }
+  await clearSession(env, userId).catch(() => {});
+  const link = ce.channelId === BACKUP_CHANNEL_ID
+    ? `https://t.me/Janfadaxxx/${ce.msgId}`
+    : `https://t.me/c/${String(ce.channelId).replace(/^-100/, '')}/${ce.msgId}`;
+  return showText(env, chatId,
+    `✅ <b>ویرایش روی همون پست کانال اعمال شد</b>${notMod ? ' (چیزی عوض نشده بود)' : ''}\n🔗 ${link}`,
+    { inline_keyboard: [
+      [{ text: '👀 دیدن پست', url: link }],
+      [btn('✏️ ویرایش پست دیگه', 'ce_start', 'primary'), btn('🏠 پنل', 'panel')],
+    ] }, ui);
+}
+
+async function handleChanEditCallback(env, origin, cq) {
+  const userId = cq.from.id;
+  const chatId = cq.message?.chat?.id;
+  const data = cq.data || '';
+  const ui = uiOf(cq);
+  if (data === 'ce_start') {
+    const sess = { step: 'ce_link', chatId, data: freshData(), ce: null };
+    await saveSession(env, userId, sess);
+    return showText(env, chatId, CE_LINK_HELP,
+      { inline_keyboard: [[btn('❌ لغو', 'ce_cancel', 'danger')]] }, ui);
+  }
+  const sess = await loadSession(env, userId).catch(() => null);
+  if (!sess?.ce) {
+    return showText(env, chatId,
+      '⚠️ ویرایش فعالی پیدا نشد؛ از پنل «✏️ ویرایش پست کانال» رو بزن و لینک پست رو بفرست.',
+      await panelKeyboardFor(env), ui);
+  }
+  sess.chatId = chatId;
+  const ce = sess.ce;
+  const d = sess.data;
+  if (data === 'ce_cancel') {
+    await clearSession(env, userId).catch(() => {});
+    return showText(env, chatId, '❌ ویرایش پست کانال لغو شد؛ پست دست نخورد.',
+      await panelKeyboardFor(env), ui);
+  }
+  if (data === 'ce_back') return renderChanEdit(env, origin, userId, sess, ui);
+  if (data === 'ce_apply') return applyChanEdit(env, origin, userId, chatId, sess, ui);
+  if (data === 'ce_spoiler') {
+    ce.spoiler = !ce.spoiler;
+    d.spoiler = ce.spoiler;
+    return renderChanEdit(env, origin, userId, sess, ui,
+      ce.publishedId ? '' : 'ℹ️ این پست متنیه؛ سانسور فقط روی کاور اثر داره.');
+  }
+  if (data === 'ce_new') {
+    d.newRelease = !(d.newRelease !== false);
+    return renderChanEdit(env, origin, userId, sess, ui);
+  }
+  if (data === 'ce_wm') {
+    if (!ce.wmKnown) {
+      return renderChanEdit(env, origin, userId, sess, ui,
+        '❔ کاور اصلی و وضعیت واترمارک این پست ذخیره نشده، پس نمی‌تونم الکی روشن/خاموشش کنم. «🖼 تعویض کاور» رو بزن و عکس رو بفرست؛ اون‌وقت واترمارک روش ساخته می‌شه و دکمه‌ش کار می‌کنه.');
+    }
+    if (ce.wmOn) {
+      if (!ce.origKnown) {
+        return renderChanEdit(env, origin, userId, sess, ui,
+          '❔ کاور اصلی بدون واترمارک این پست ذخیره نشده؛ خاموش کردن واترمارک ممکن نیست. «🖼 تعویض کاور» رو بزن و عکس اصلی رو بفرست.');
+      }
+      ce.wmOn = false;
+      ce.wmPending = false;
+      ce.curId = ce.origId;
+      d.watermark = false;
+      return renderChanEdit(env, origin, userId, sess, ui,
+        '💧 واترمارک خاموش شد؛ کاور اصلی روی پیش‌نمایش نشست ✅');
+    }
+    ce.wmOn = true;
+    d.watermark = true;
+    if (ce.wmId) {
+      ce.curId = ce.wmId;
+      return renderChanEdit(env, origin, userId, sess, ui,
+        '💧 واترمارک روشن شد؛ کاور واترمارک‌دار روی پیش‌نمایش نشست ✅');
+    }
+    if (!ce.origKnown) {
+      ce.wmOn = false;
+      d.watermark = false;
+      return renderChanEdit(env, origin, userId, sess, ui,
+        '❔ کاور اصلی این پست ذخیره نشده تا واترمارک روش بسازم. «🖼 تعویض کاور» رو بزن و عکس رو بفرست.');
+    }
+    ce.wmPending = true;
+    await saveSession(env, userId, sess);
+    const out = await ensureSessionWatermark(env, origin, userId, sess)
+      .catch(() => null);
+    const fresh = await loadSession(env, userId).catch(() => sess);
+    if (fresh?.watermarkPhotoId) {
+      fresh.ce.wmId = fresh.watermarkPhotoId;
+      fresh.ce.curId = fresh.watermarkPhotoId;
+      fresh.ce.wmPending = false;
+      return renderChanEdit(env, origin, userId, fresh, ui,
+        '💧✅ واترمارک آماده‌ست و روی پیش‌نمایش نشست.');
+    }
+    return renderChanEdit(env, origin, userId, fresh || sess, ui,
+      out?.status === 'failed'
+        ? `⚠️ پردازش واترمارک شروع نشد: ${escapeHtml(out.error || '')} — می‌تونی واترمارک رو خاموش کنی و با کاور اصلی اعمال کنی.`
+        : '💧⏳ پردازش واترمارک شروع شد؛ آماده که شد پیش‌نمایش خودش به‌روز می‌شه.');
+  }
+  if (data === 'ce_cover') {
+    if (!ce.publishedId) {
+      return renderChanEdit(env, origin, userId, sess, ui,
+        '⚠️ این پست متنیه و تلگرام اجازه نمی‌ده با ویرایش بهش عکس اضافه کنم؛ فقط کپشنش قابل ویرایشه.');
+    }
+    sess.step = 'ce_cover';
+    await saveSession(env, userId, sess);
+    return showText(env, chatId,
+      '🖼 عکس کاور جدید رو بفرست.\n💧 واترمارک پیش‌فرض روشنه و پردازشش همون لحظه شروع می‌شه؛ توی پیش‌نمایش می‌تونی خاموشش کنی تا با همین عکسِ بدون واترمارک اعمال بشه.',
+      { inline_keyboard: [[btn('↩️ برگشت به پیش‌نمایش ویرایش', 'ce_back', 'primary')]] }, ui);
+  }
+  const fieldMatch = data.match(/^ce_f:(studio|title|stars|date|note)$/);
+  if (fieldMatch) {
+    const field = fieldMatch[1];
+    sess.step = 'ce_field';
+    ce.field = field;
+    await saveSession(env, userId, sess);
+    const prompts = {
+      studio: `🏢 شرکت رو این‌طوری بفرست: <code>شرکت اصلی • زیرمجموعه</code>\nالان: <code>${escapeHtml([d.studio, d.series].filter(Boolean).join(' • ') || '—')}</code>`,
+      title: `🎬 عنوان فیلم رو بفرست.\nالان: <code>${escapeHtml(d.title || '—')}</code>`,
+      stars: `⭐ اسم بازیگرها رو با کاما جدا کن و بفرست.\nالان: <code>${escapeHtml((d.stars || []).join(', ') || '—')}</code>`,
+      date: `📅 تاریخ فیلم رو بفرست؛ مثلاً <code>2026-12-16</code>\nالان: <code>${escapeHtml(d.date ? slashDate(d.date) : '—')}</code>`,
+      note: `📌 پی‌نوشت رو بفرست؛ برای پاک کردنش «-» بفرست.\nالان: <code>${escapeHtml(d.note || '—')}</code>`,
+    };
+    return showText(env, chatId, prompts[field],
+      { inline_keyboard: [[btn('↩️ برگشت به پیش‌نمایش ویرایش', 'ce_back', 'primary')]] }, ui);
+  }
+  return null;
+}
+
+async function handleChanEditMessage(env, origin, msg, sess) {
+  const userId = msg.from.id;
+  const chatId = msg.chat.id;
+  const text = (msg.text || '').trim();
+  sess.chatId = chatId;
+  if (sess.step === 'ce_link') {
+    if (!text) {
+      return showText(env, chatId, CE_LINK_HELP,
+        { inline_keyboard: [[btn('❌ لغو', 'ce_cancel', 'danger')]] });
+    }
+    const parsed = parseChannelPostLink(text, env);
+    if (!parsed || parsed.error) {
+      const why = parsed?.error === 'wrong_channel'
+        ? `⛔ این لینک مال کانال دیگه‌ایه${parsed.username ? ` (${escapeHtml(parsed.username)})` : ''}؛ فقط کانال اصلی جانفدا و پشتیبان @Janfadaxxx قابل ویرایش‌ان.`
+        : '⚠️ لینک رو نفهمیدم.';
+      return showText(env, chatId, `${why}\n\n${CE_LINK_HELP}`,
+        { inline_keyboard: [[btn('❌ لغو', 'ce_cancel', 'danger')]] });
+    }
+    return loadChanEdit(env, origin, userId, chatId, parsed);
+  }
+  const ce = sess.ce;
+  const d = sess.data;
+  if (!ce) return showPanel(env, chatId);
+  if (sess.step === 'ce_cover') {
+    const photo = msg.photo?.[msg.photo.length - 1];
+    const doc = msg.document?.mime_type?.startsWith('image/') ? msg.document : null;
+    const fileId = photo?.file_id || doc?.file_id;
+    if (!fileId) {
+      return showText(env, chatId, '🖼 عکس کاور جدید رو به‌صورت عکس بفرست.',
+        { inline_keyboard: [[btn('↩️ برگشت به پیش‌نمایش ویرایش', 'ce_back', 'primary')]] });
+    }
+    ce.origId = fileId;
+    ce.origKnown = true;
+    ce.wmKnown = true;
+    ce.wmId = '';
+    ce.wmOn = true;
+    ce.wmPending = true;
+    ce.curId = fileId;
+    d.coverFileId = fileId;
+    d.coverUrl = '';
+    d.watermark = true;
+    sess.watermarkPhotoId = '';
+    sess.watermarkCoverKey = '';
+    sess.coverProcessing = null;
+    sess.previewMsgId = null;
+    sess.previewIsPhoto = false;
+    await saveSession(env, userId, sess);
+    await ensureSessionWatermark(env, origin, userId, sess).catch(() => null);
+    const fresh = await loadSession(env, userId).catch(() => sess);
+    if (fresh?.watermarkPhotoId) {
+      fresh.ce.wmId = fresh.watermarkPhotoId;
+      fresh.ce.curId = fresh.watermarkPhotoId;
+      fresh.ce.wmPending = false;
+    }
+    return renderChanEdit(env, origin, userId, fresh || sess, null,
+      '🖼 کاور جدید رسید؛ واترمارک روشنه و پردازشش شروع شد. خاموشش کنی با همین عکسِ بدون واترمارک اعمال می‌شه.');
+  }
+  if (sess.step === 'ce_field') {
+    const field = ce.field;
+    if (field === 'studio') {
+      if (!text) return showText(env, chatId, '🏢 شرکت رو بفرست؛ مثلاً <code>PornPros • Cum 4K</code>');
+      if (text === '-') { d.studio = ''; d.series = ''; }
+      else {
+        const parts = text.split(/[•,،|]/).map((s) => s.trim()).filter(Boolean);
+        d.studio = joinSiteName(parts[0] || '');
+        d.series = joinSiteName(parts[1] || '');
+      }
+    } else if (field === 'title') {
+      if (!text) return showText(env, chatId, '🎬 عنوان فیلم رو بفرست.');
+      d.title = text === '-' ? '' : text;
+    } else if (field === 'stars') {
+      if (!text) return showText(env, chatId, '⭐ اسم بازیگرها رو با کاما جدا کن و بفرست.');
+      d.stars = text === '-' ? [] : splitStars(text);
+    } else if (field === 'date') {
+      if (text === '-') d.date = '';
+      else {
+        const parsedDate = parseDate(text) || parseReleasedDate(text);
+        if (!parsedDate) {
+          return showText(env, chatId,
+            '⚠️ تاریخ رو نفهمیدم؛ مثلاً <code>2026-12-16</code> بفرست یا «-» برای پاک کردن.');
+        }
+        d.date = parsedDate;
+      }
+    } else if (field === 'note') {
+      d.note = text === '-' ? '' : text;
+    }
+    ce.field = '';
+    return renderChanEdit(env, origin, userId, sess);
+  }
+  // ce_preview: stray text/photo -> back to the preview, nothing applied.
+  return renderChanEdit(env, origin, userId, sess, null,
+    '👆 از دکمه‌های زیر ویرایش کن و آخرش «✅ اعمال ویرایش روی پست کانال» رو بزن؛ تا اون موقع پست کانال دست نمی‌خوره.');
+}
+
 // 🧲 صف انتظار مگنت callbacks: list, multi-select delete, single delete.
 async function handleMagnetCallback(env, origin, cq) {
   const userId = cq.from.id;
@@ -5520,6 +6221,90 @@ async function handleQueueCallback(env, origin, cq) {
     }
     return openQueueItem(env, origin, userId, chatId, draft.jobId, false);
   }
+  // ---- publish-queue delete: multi-select + single (Carter 2026-12-21)
+  if (data === 'queue_select') {
+    await saveSession(env, userId, {
+      step: 'queue_select', chatId, queueSelected: [], data: freshData(),
+    });
+    return showQueue(env, chatId, '', ui, new Set());
+  }
+  const toggleMatch = data.match(/^queue_toggle:([A-Za-z0-9_-]{1,40})$/);
+  if (toggleMatch) {
+    const sess = await loadSession(env, userId).catch(() => null);
+    const sel = new Set(sess?.step === 'queue_select' ? sess.queueSelected || [] : []);
+    if (sel.has(toggleMatch[1])) sel.delete(toggleMatch[1]);
+    else sel.add(toggleMatch[1]);
+    await saveSession(env, userId, {
+      step: 'queue_select', chatId, queueSelected: [...sel], data: freshData(),
+    });
+    return showQueue(env, chatId, '', ui, sel);
+  }
+  if (data === 'queue_delete_ask') {
+    const sess = await loadSession(env, userId).catch(() => null);
+    const sel = sess?.step === 'queue_select' ? sess.queueSelected || [] : [];
+    if (!sel.length) {
+      return showQueue(env, chatId, '⚠️ اول حداقل یه فیلم رو تیک بزن ✅', ui, new Set(sel));
+    }
+    return showText(env, chatId,
+      `🗑 مطمئنی؟ <b>${sel.length} فیلم</b> از صف انتشار حذف بشه؟\nاگه زمان‌بندی‌شده باشن، زمان‌بندی‌شون هم لغو می‌شه و مغز دیگه اینا رو دوباره نمیاره.`,
+      { inline_keyboard: [
+        [btn('✅ بله، حذف کن', 'queue_delete_confirm', 'danger')],
+        [btn('↩️ نه، برگرد', 'queue_select')],
+      ] }, ui);
+  }
+  if (data === 'queue_delete_confirm') {
+    const sess = await loadSession(env, userId).catch(() => null);
+    const sel = sess?.step === 'queue_select' ? sess.queueSelected || [] : [];
+    const out = await deleteQueueDrafts(env, sel);
+    await clearSession(env, userId).catch(() => {});
+    return showQueue(env, chatId,
+      out.deleted
+        ? `🗑 <b>${out.deleted} فیلم</b> از صف انتشار حذف شد و مغز دیگه نمیارتشون ✅`
+        : '⚠️ چیزی حذف نشد؛ شاید قبلاً منتشر یا حذف شده بودن.', ui);
+  }
+  const delOneMatch = data.match(/^queue_del_one:([A-Za-z0-9_-]{1,40})$/);
+  if (delOneMatch) {
+    const draft = await loadDraft(env, delOneMatch[1]).catch(() => null);
+    if (!draft) return showQueue(env, chatId, '⚠️ این فیلم توی صف پیدا نشد.', ui);
+    if (draft.status === 'published' || draft.publishState === 'published') {
+      return showText(env, chatId,
+        '⛔ این پست قبلاً منتشر شده و از این مسیر حذف نمی‌شه.\nبرای ویرایشش از «✏️ ویرایش پست کانال» توی پنل استفاده کن.',
+        { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')],
+          [btn('🏠 پنل', 'panel')]] }, ui);
+    }
+    if (isWaitingMagnet(draft)) return showMagnetQueue(env, chatId, '', null, ui);
+    if (draft.publishState === 'publishing') {
+      return showText(env, chatId,
+        '⏳ این پست همین الان در حال انتشاره؛ چند لحظه دیگه صف رو چک کن.',
+        { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')]] }, ui);
+    }
+    const scheduled = draft.publishState === 'scheduled' && draft.scheduledAt;
+    return showText(env, chatId,
+      `🗑 مطمئنی؟ این فیلم از صف انتشار حذف بشه؟\n🎬 <code>${escapeHtml(queueItemTitle(draft))}</code>` +
+      (scheduled
+        ? `\n🗓 برای ساعت ${tehranHHMM(draft.scheduledAt)} تهران زمان‌بندی شده؛ حذفش یعنی زمان‌بندی لغو و منتشر نمی‌شه.`
+        : '') +
+      '\nمغز دیگه این فیلم رو دوباره نمیاره.',
+      { inline_keyboard: [
+        [btn('✅ بله، حذف کن', `queue_del_one_confirm:${draft.jobId}`, 'danger')],
+        [btn('↩️ نه، برگرد', `queue_open:${draft.jobId}`)],
+      ] }, ui);
+  }
+  const delOneConfirm = data.match(/^queue_del_one_confirm:([A-Za-z0-9_-]{1,40})$/);
+  if (delOneConfirm) {
+    const out = await deleteQueueDrafts(env, [delOneConfirm[1]]);
+    const sess = await loadSession(env, userId).catch(() => null);
+    if (sess?.draftJobId === delOneConfirm[1]) {
+      await clearSession(env, userId).catch(() => {});
+    }
+    const refusedPublished = out.refused.some((r) => r.reason === 'published');
+    return showQueue(env, chatId,
+      out.deleted
+        ? '🗑 فیلم از صف انتشار حذف شد و مغز دیگه نمیارتش ✅'
+        : refusedPublished
+          ? '⛔ این پست قبلاً منتشر شده و از این مسیر حذف نمی‌شه.'
+          : '⚠️ چیزی حذف نشد؛ شاید قبلاً منتشر یا حذف شده بود.', ui);
+  }
   return null;
 }
 
@@ -5595,12 +6380,26 @@ async function handleCallback(env, origin, cq, ctx) {
     return send(env,chatId,label+'\n'+msg);
   }
   if (data === 'help') return showText(env, chatId, HELP, await panelKeyboardFor(env), ui);
+  if (data === 'nb_readd') {
+    const sess = await loadSession(env, userId).catch(() => null);
+    if (sess?.step !== 'nb_dismissed' || !sess.nbUrl) {
+      return showText(env, chatId,
+        '⚠️ درخواست برگردوندن فیلم پیدا نشد؛ لینک ناتی‌بلاگ رو دوباره بفرست.',
+        await panelKeyboardFor(env), ui);
+    }
+    await clearSession(env, userId).catch(() => {});
+    return manualNbAdd(env, origin, userId, chatId, sess.nbUrl, { force: true });
+  }
   if (data === 'nb_add') {
     const sess = { step: 'nb_add', chatId, data: freshData() };
     await saveSession(env, userId, sess);
     return ask(env, sess,
       '➕ <b>ساخت پست از ناتی‌بلاگ</b>\nلینک پست فیلم رو از ناتی‌بلاگ بفرست:\n<code>https://www.naughtyblog.st/fake-college-katy-rose-daruma-rai/</code>\n\nاطلاعات و کاورش رو خودم درمیارم و فیلم مستقیم می‌ره توی «🧲 صف انتظار مگنت»؛ اونجا فقط مگنت رو می‌دی 👀',
       cancelKeyboard(), ui);
+  }
+  if (data.startsWith('ce_')) {
+    const out = await handleChanEditCallback(env, origin, cq);
+    if (out) return out;
   }
   if (data.startsWith('brain_')) {
     const out = await handleBrainCallback(env, origin, cq);
@@ -6101,8 +6900,25 @@ async function afterTeaser(env, userId, sess, ui = null) {
 // button, send the link, extraction runs (existing nb_extract runner
 // path, captcha diag + retry, no bypass) and the film goes straight
 // into «🧲 صف انتظار مگنت» like a brain-found film — no ثبت stage.
-async function manualNbAdd(env, origin, userId, chatId, nbUrl) {
+async function manualNbAdd(env, origin, userId, chatId, nbUrl, opts = {}) {
   const filmKey = await filmKeyFromNbUrl(nbUrl);
+  // Deleted before (queue/magnet delete tombstone): never silently
+  // re-add; Carter explicitly confirms with «با این حال اضافه کن».
+  if (!opts.force && await brainDismissedHas(env,
+    { slug: slugFromNbUrl(nbUrl), filmKey })) {
+    await saveSession(env, userId, {
+      step: 'nb_dismissed', chatId, nbUrl, data: freshData(),
+    });
+    return showText(env, chatId,
+      '🗑 این فیلم رو قبلاً خودت حذف کردی؛ برای همین مغز و اضافه‌کردن دستی دوباره نمیارنش.\nاگه نظرت عوض شده، با دکمه زیر برش گردون 👇',
+      { inline_keyboard: [
+        [btn('➕ با این حال اضافه کن', 'nb_readd', 'primary')],
+        [btn('🧲 صف انتظار مگنت', 'magnet_list'), btn('🏠 پنل', 'panel')],
+      ] });
+  }
+  if (opts.force) {
+    await clearBrainDismissed(env, { slug: slugFromNbUrl(nbUrl), filmKey });
+  }
   const drafts = await listQueueDrafts(env, { includePublished: true })
     .catch(() => []);
   const dup = drafts.find((d) => d.filmKey === filmKey);
@@ -6207,6 +7023,9 @@ async function handleMessage(env, origin, msg, ctx) {
     }
     await clearSession(env, userId);
     return manualNbAdd(env, origin, userId, chatId, url);
+  }
+  if (sess?.step?.startsWith('ce_')) {
+    return handleChanEditMessage(env, origin, msg, sess);
   }
   if (!sess) {
     // Plain NaughtyBlog link: stage 1 is gone, explain downloader flow.
@@ -6897,6 +7716,14 @@ export async function handleRunnerDone(request, env) {
       && sess.previewCoverKey === coverSourceKey(sess.data || {})) {
       await renderEditPreview(env, env.WORKER_URL || '', body.user_id, sess,
         { forceNew: true }).catch(() => {});
+    } else if (sess.step?.startsWith('ce_') && sess.ce) {
+      sess.ce.wmId = body.file_id;
+      sess.ce.wmPending = false;
+      if (sess.ce.wmOn) sess.ce.curId = body.file_id;
+      await saveSession(env, body.user_id, sess);
+      await renderChanEdit(env, env.WORKER_URL || '', body.user_id, sess,
+        null, '💧✅ واترمارک کاور آماده شد و روی پیش‌نمایش نشست.')
+        .catch(() => {});
     } else if (!draft && sess.pendingPublish === 'now') {
       sess.pendingPublish = null;
       await saveSession(env, body.user_id, sess);
