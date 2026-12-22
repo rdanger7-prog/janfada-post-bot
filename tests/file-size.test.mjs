@@ -33,7 +33,7 @@ test('format: integer MB always, never GB, nearest, min 1MB', () => {
 
 test('caption: size line after stars, before hashtags, code value', () => {
   const c = buildCaption({ ...base, fileSize: 450 * MB });
-  assert.match(c, /📦 Size \| حجم:\n<code>450MB<\/code>/);
+  assert.match(c, /📦 Size \| حجم: <code>450MB<\/code>/);
   assert.ok(c.indexOf('⭐ Porn Star') < c.indexOf('📦 Size'));
   assert.ok(c.indexOf('📦 Size') < c.indexOf('#Brazzers'));
   const big = buildCaption({ ...base, fileSize: 1285 * MB });
@@ -52,12 +52,12 @@ test('caption: multi-quality sizes per label; single download size fallback', ()
     { label: '480p', fileUrl: 'https://e/f1', directUrl: 'https://e/d1', fileSize: 450 * MB },
     { label: '720p', fileUrl: 'https://e/f2', directUrl: 'https://e/d2', fileSize: 1285 * MB },
   ] });
-  assert.match(multi, /📦 Size \| حجم \(480p\):\n<code>450MB<\/code>/);
-  assert.match(multi, /📦 Size \| حجم \(720p\):\n<code>1285MB<\/code>/);
+  assert.match(multi, /📦 Size \| حجم \(480p\): <code>450MB<\/code>/);
+  assert.match(multi, /📦 Size \| حجم \(720p\): <code>1285MB<\/code>/);
   const one = buildCaption({ ...base, downloads: [
     { label: '', fileUrl: 'https://e/f', directUrl: 'https://e/d', fileSize: 450 * MB },
   ] });
-  assert.match(one, /📦 Size \| حجم:\n<code>450MB<\/code>/);
+  assert.match(one, /📦 Size \| حجم: <code>450MB<\/code>/);
 });
 
 function mockEnv() {
@@ -142,6 +142,6 @@ test('publish: queued draft caption carries size line (stale caption rebuilt)', 
     assert.ok(!out.skipped && !out.waiting, JSON.stringify(out));
     const sent = calls.find((c) => c.url.endsWith('/sendMessage'));
     assert.ok(sent, 'channel message sent');
-    assert.match(sent.body.text, /📦 Size \| حجم:\n<code>450MB<\/code>/);
+    assert.match(sent.body.text, /📦 Size \| حجم: <code>450MB<\/code>/);
   } finally { restore(); }
 });

@@ -334,8 +334,9 @@ export function hashtag(s) {
 
 // Bilingual caption (English label FIRST so lines align left), values in <code>.
 // Order: [date first line if new-release] -> note -> 🔥 new release ->
-// studio (+ series beside it, separately copyable) -> title -> stars ->
-// [date if not new-release] -> hashtags. No separate Series line (Carter).
+// studio (+ series beside it, separately copyable) -> stars -> title ->
+// [date if not new-release] -> size•time one line -> hashtags.
+// (Reza 2026-12-22: Porn Star ABOVE Title.) No separate Series line.
 // Skipped (empty) fields are omitted cleanly.
 // Carter 2026-12-20: film size in the caption, ALWAYS integer MB
 // (450MB, 1285MB — never GB), Latin digits. Bytes -> nearest MB
@@ -350,6 +351,42 @@ export function sanitizeFileSize(v) {
   const n = Math.floor(Number(v));
   return Number.isFinite(n) && n > 0 && n <= 20000000000 ? n : 0;
 }
+// Reza 2026-12-22: film duration beside size on ONE caption line
+// («📦 Size | حجم: 256MB • ⏱️ Time | زمان: 32:15»). Seconds in,
+// mm:ss out (h:mm:ss from 1h). Unknown/invalid -> '' (omitted).
+export function sanitizeDuration(v) {
+  const n = Math.floor(Number(v));
+  return Number.isFinite(n) && n > 0 && n <= 86400 ? n : 0;
+}
+export function formatDuration(v) {
+  const n = sanitizeDuration(v);
+  if (!n) return '';
+  const h = Math.floor(n / 3600), m = Math.floor((n % 3600) / 60), sec = n % 60;
+  const mm = h ? String(m).padStart(2, '0') : String(m);
+  return `${h ? h + ':' : ''}${mm}:${String(sec).padStart(2, '0')}`;
+}
+// Manual duration entry: «32:15», «1:02:03», «32» (minutes), «-» clears.
+export function parseDurationInput(text) {
+  const t = String(text || '').trim();
+  if (t === '-') return 0;
+  let m = t.match(/^(\d+):([0-5]\d):([0-5]\d)$/);
+  if (m) return sanitizeDuration(+m[1] * 3600 + +m[2] * 60 + +m[3]);
+  m = t.match(/^(\d+):([0-5]\d)$/);
+  if (m) return sanitizeDuration(+m[1] * 60 + +m[2]);
+  m = t.match(/^(\d+)$/);
+  if (m) return sanitizeDuration(+m[1] * 60);
+  return null;
+}
+// One-line size/time block. Either value may be missing; both
+// missing -> ''. Values stay <code>-copyable like the rest.
+export function sizeTimeLine(sizeBytes, durationSec, label = '') {
+  const size = formatFileSizeMB(sizeBytes);
+  const time = formatDuration(durationSec);
+  const parts = [];
+  if (size) parts.push(`📦 Size | حجم${label}: <code>${size}</code>`);
+  if (time) parts.push(`⏱️ Time | زمان: <code>${time}</code>`);
+  return parts.join(' • ');
+}
 
 export function buildCaption(data) {
   const newRelease = data.newRelease !== false; // default ON
@@ -361,30 +398,32 @@ export function buildCaption(data) {
     .map((s) => String(s ?? '').trim()).filter(Boolean)
     .map((s) => `<code>${escapeHtml(s)}</code>`).join(' • ');
   if (studioLine) blocks.push(`🏢 Studio | شرکت:\n${studioLine}`);
-  if (data.title) blocks.push(`🎬 Title | عنوان:\n<code>${escapeHtml(data.title)}</code>`);
   const stars = (data.stars || []).map((s) => String(s).trim()).filter(Boolean);
   if (stars.length) {
     const label = stars.length === 1 ? '⭐ Porn Star | پورن استار:' : '⭐ Porn Stars | پورن استارها:';
     blocks.push(label + '\n' + stars.map((s) => `<code>${escapeHtml(s)}</code>`).join(' • '));
   }
+  if (data.title) blocks.push(`🎬 Title | عنوان:\n<code>${escapeHtml(data.title)}</code>`);
   if (!newRelease && data.date) {
     blocks.push(`📅 Date | تاریخ:\n<code>${escapeHtml(slashDate(data.date))}</code>`);
   }
-  // Size line(s): per-quality only when several downloads carry
-  // their own size; otherwise the single film size. Unknown = omitted.
+  // Size•Time on ONE line (Reza 2026-12-22). Per-quality size lines
+  // only when several downloads carry their own size (time rides on
+  // the first); otherwise the single film size. Unknown = omitted.
   const sized = (data.downloads || []).filter((q) => formatFileSizeMB(q?.fileSize));
   if (sized.length > 1 || (sized.length === 1 && (data.downloads || []).length > 1)) {
-    for (const q of sized) {
+    sized.forEach((q, i) => {
       const label = q.label ? ` (${escapeHtml(q.label)})` : '';
-      blocks.push(`📦 Size | حجم${label}:\n<code>${formatFileSizeMB(q.fileSize)}</code>`);
-    }
+      const line = sizeTimeLine(q.fileSize, i === 0 ? data.duration : 0, label);
+      if (line) blocks.push(line);
+    });
   } else {
-    const size = formatFileSizeMB(data.fileSize || sized[0]?.fileSize);
-    if (size) blocks.push(`📦 Size | حجم:\n<code>${size}</code>`);
+    const line = sizeTimeLine(data.fileSize || sized[0]?.fileSize, data.duration);
+    if (line) blocks.push(line);
   }
   const tags = [data.studio, data.series, ...stars].map(hashtag).filter(Boolean);
   if (tags.length) blocks.push(tags.join(' '));
-  if(data.layout===1)return [data.date,[data.series||data.studio,data.title].filter(Boolean).join(' • '),stars.join(' & '),data.note].filter(Boolean).map(x=>escapeHtml(String(x))).join('\n')+'\n\n🆔 @Janfadaxxx';
+  if(data.layout===1){const st=sizeTimeLine(data.fileSize||sized[0]?.fileSize,data.duration);return [data.date,data.series||data.studio,stars.join(' & '),data.title,st?st.replace(/<\/?code>/g,''):'',data.note].filter(Boolean).map(x=>escapeHtml(String(x))).join('\n')+'\n\n🆔 @Janfadaxxx';}
   if(data.layout===2){const n=blocks.findIndex(x=>x.startsWith('⭐'));if(n>=0)blocks.unshift(blocks.splice(n,1)[0]);}
   const caption = blocks.length ? blocks.join('\n\n') : '😈 جانفدا | Janfada';
   // Carter 2026-12-18: every caption ends with the backup channel id line.
@@ -511,7 +550,7 @@ export function editPreviewKeyboard(data = {}, hasLinks = false, opts = {}) {
       [btn(`🔥 فیلم جدید: ${newOn ? 'روشن ✅' : 'خاموش ⬜'}`, 'edit_new', newOn ? 'success' : undefined)],
       [btn(`🙈 سانسور: ${spoilerOn ? 'روشن ✅' : 'خاموش ⬜'}`, 'edit_spoiler', spoilerOn ? 'success' : undefined)],
       [watermarkToggleButton(data)],
-      [btn('📌 پی‌نوشت', 'edit_note')],
+      [btn('📌 پی‌نوشت', 'edit_note'), btn('⏱️ زمان فیلم', 'edit_duration')],
       ...(opts.waitingMagnet
         ? [[btn('⚡ دریافت مگنت فوری', `rss_now:${opts.draftJobId}`, 'primary')],
            [btn('🧲 دادن مگنت', `brain_magnet:${opts.draftJobId}`, 'success')],
@@ -1208,7 +1247,7 @@ function freshData() {
     coverFileId: '', coverUrl: '', spoiler: false, watermark: true,
     wmPos: 'tl', newRelease: true,
     studio: '', series: '', title: '', date: '', stars: [],
-    qualityMode: '', screenshots: '', teaser: '', downloads: [], note: '', fileSize: 0,
+    qualityMode: '', screenshots: '', teaser: '', downloads: [], note: '', fileSize: 0, duration: 0,
   };
 }
 
@@ -1273,6 +1312,7 @@ export function hydrateDataLinks(data, draft) {
   const links = draft?.links || {};
   const out = { ...freshData(), ...(data || {}) };
   if (sanitizeFileSize(draft?.fileSize)) out.fileSize = sanitizeFileSize(draft.fileSize);
+  if (sanitizeDuration(draft?.duration)) out.duration = sanitizeDuration(draft.duration);
   if (links.screenshot) out.screenshots = links.screenshot;
   if (links.teaser) out.teaser = links.teaser;
   if (links.video || links.direct) {
@@ -1305,6 +1345,7 @@ function draftDataSnapshot(draft) {
     watermark: meta.watermark !== false, wmPos: meta.wmPos || 'tl',
     screenshots: draft?.links?.screenshot || '', teaser: draft?.links?.teaser || '',
     fileSize: sanitizeFileSize(draft?.fileSize),
+    duration: sanitizeDuration(draft?.duration),
     qualityMode: 'single',
     downloads: [{
       label: draft?.label || '', fileUrl: draft?.links?.video || '',
@@ -1654,11 +1695,12 @@ export const COMMANDS = [
   { command: 'magnet', description: '🧲 صف انتظار مگنت' },
   { command: 'brain', description: '🧠 مغز خودکار' },
   { command: 'backup', description: '💾 بکاپ کانال' },
+  { command: 'notifytest', description: '🔔 تست کانال اعلان بکاپ' },
   { command: 'restore', description: '♻️ بازیابی کانال' },
   { command: 'help', description: 'ℹ️ راهنما' },
   { command: 'cancel', description: '❌ لغو ساخت پست' },
 ];
-export const COMMANDS_VERSION = 'v9-magnet-queue';
+export const COMMANDS_VERSION = 'v10-notifytest';
 const commandsEnsuredFor = new WeakSet();
 export async function ensureCommands(env) {
   if (commandsEnsuredFor.has(storageFor(env))) return false;
@@ -2078,6 +2120,7 @@ export async function driveJobs(env, now = Date.now()) {
     await store.cleanupExpired().catch(() => {});
   }
   await driveBrain(env, now).catch((e) => console.error(`brain: ${e.message}`));
+  await driveRetroCaption(env).catch((e) => console.error(`retro caption: ${e.message}`));
   const drafts = await listQueueDrafts(env).catch(() => []);
   await driveCoverPending(env, now, drafts).catch((e) => console.error(`cover pending: ${e.message}`));
   await driveQueue(env, now, drafts).catch((e) => console.error(`queue publish: ${e.message}`));
@@ -2326,11 +2369,56 @@ export async function deliverDailyBackupFile(env, job, all) {
   if (notify && notify !== String(job.chatId)) {
     await exportBackupFile(env, notify, caption).catch(async (e) => {
       await send(env, job.chatId,
-        `⚠️ فایل بکاپ روزانه بهت رسید ولی کپی کانال اعلان ارسال نشد.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>`).catch(() => {});
+        `⚠️ فایل بکاپ روزانه بهت رسید ولی کپی کانال اعلان ارسال نشد.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>\n` + notifyFailureHint(env, e)).catch(() => {});
     });
   }
   await recordDaily(env, { lastFileDay: day, lastFileAt: Date.now(), fileError: '' });
   return { sent: true };
+}
+
+// Why a backup copy to the notify channel can fail, in Persian, with the
+// exact fix. "chat not found" from a bot means the bot is not a member of
+// that (private) channel at all; a member without post rights gets a
+// rights error instead. The notify channel id itself is verified correct
+// in bindings, so membership/admin is the fix, not config.
+export function notifyFailureHint(env, e) {
+  const msg = String(e?.message || e || '');
+  const bot = '@' + (env.BOT_USERNAME || 'Janfadapostxxxbot');
+  if (/chat not found/i.test(msg)) {
+    return `🔍 علت: ربات ${bot} عضو کانال اعلان نیست، برای همین تلگرام کانال رو بهش نشون نمی‌ده.\n` +
+      `🛠 راه‌حل: توی کانال اعلان، ${bot} رو ادمین کن و اجازه‌ی «ارسال پیام» رو بهش بده؛ بعد همین‌جا /notifytest رو بزن تا فوری تستش کنم. کپی بکاپ فردا ۰۳:۳۰ خودش میاد.`;
+  }
+  if (/not enough rights|administrator|CHAT_ADMIN_REQUIRED|need administrator/i.test(msg)) {
+    return `🔍 علت: ربات ${bot} توی کانال اعلان هست ولی اجازه‌ی ارسال پیام نداره.\n` +
+      `🛠 راه‌حل: توی تنظیمات ادمین‌های کانال اعلان، اجازه‌ی «ارسال پیام» رو برای ${bot} روشن کن؛ بعد همین‌جا /notifytest رو بزن تا فوری تستش کنم.`;
+  }
+  return `🛠 بعد از رفع مشکل، همین‌جا /notifytest رو بزن تا فوری تستش کنم.`;
+}
+
+// Admin-only instant check of the notify channel: membership status plus a
+// labelled test message, reported back in Persian. No real post is made.
+export async function notifyTest(env, chatId) {
+  const notify = notifyChatId(env);
+  const bot = '@' + (env.BOT_USERNAME || 'Janfadapostxxxbot');
+  let status = 'نامشخص';
+  try {
+    const me = await tg(env, 'getMe', {});
+    const member = await tg(env, 'getChatMember', { chat_id: notify, user_id: me.id });
+    status = member?.status || 'نامشخص';
+  } catch (e) {
+    return send(env, chatId,
+      `❌ تست کانال اعلان ناموفق بود.\n🔍 خطا: <code>${escapeHtml(e.message)}</code>\n` +
+      notifyFailureHint(env, e));
+  }
+  try {
+    await send(env, notify, '🔔 تست کانال اعلان جانفدا پست — کپی بکاپ روزانه از این به بعد اینجا هم میاد 💾');
+    return send(env, chatId,
+      `✅ کانال اعلان درسته؛ وضعیت ${bot} اونجا: <code>${escapeHtml(status)}</code> و پیام تست هم رسید. کپی بکاپ فردا ۰۳:۳۰ خودش میاد 💾`);
+  } catch (e) {
+    return send(env, chatId,
+      `❌ ${bot} توی کانال اعلانه (وضعیت: <code>${escapeHtml(status)}</code>) ولی پیام تست ارسال نشد.\n` +
+      `🔍 خطا: <code>${escapeHtml(e.message)}</code>\n` + notifyFailureHint(env, e));
+  }
 }
 
 // One-time gap scan: posts older than the first backed-up id (e.g. ids
@@ -2602,6 +2690,7 @@ export async function handleInternalDraft(request, env, origin = '') {
     ? body.meta_status : '';
   const metaError = String(body.meta_error || '').slice(0, 500);
   const fileSize = sanitizeFileSize(body.file_size ?? body.fileSize ?? body.video_size);
+  const duration = sanitizeDuration(body.file_duration ?? body.duration ?? body.video_duration);
 
   // Resolve metadata: exact film_key match with a ready meta record, or
   // the payload snapshot (KV meta may not be visible yet — eventual
@@ -2663,8 +2752,11 @@ export async function handleInternalDraft(request, env, origin = '') {
     }
     // Film size from the downloader: fill once, never overwrite a
     // stored size (dedupe re-POST) or Carter's edits.
-    if (fileSize && !sanitizeFileSize(existing.fileSize)) {
-      existing.fileSize = fileSize; changed = true;
+    if ((fileSize && !sanitizeFileSize(existing.fileSize))
+      || (duration && !sanitizeDuration(existing.duration))) {
+      if (fileSize && !sanitizeFileSize(existing.fileSize)) existing.fileSize = fileSize;
+      if (duration && !sanitizeDuration(existing.duration)) existing.duration = duration;
+      changed = true;
       if (existing.publishData?.data) {
         existing.publishData = { ...existing.publishData,
           data: hydrateDataLinks(existing.publishData.data, existing),
@@ -2726,6 +2818,7 @@ export async function handleInternalDraft(request, env, origin = '') {
     title: String(body.title || '').trim().slice(0, 120) || resolvedMeta?.title || '',
     label: String(body.label || '').trim().slice(0, 20),
     fileSize,
+    duration,
     filmKey: filmKey || null,
     nbUrl: nbUrl || resolvedRec?.nbUrl || '',
     meta: resolvedMeta,
@@ -3073,6 +3166,7 @@ async function syncMetaFromSession(env, userId, sess) {
         missing: computeMissing(d, { underCover: false }),
       };
       draft.title = d.title || draft.title;
+      if (d.duration !== undefined) draft.duration = sanitizeDuration(d.duration);
       const coverKey = coverSourceKey(d);
       const storedPhoto = storedCoverPhotoId(draft, d)
         || (watermarkOn(d) && sess.watermarkPhotoId
@@ -4510,7 +4604,8 @@ export async function publishQueuedDraft(env, draft, now = Date.now(), opts = {}
           caption: '', photoId: '', spoiler: !!fresh.meta?.spoiler,
         };
     const data = hydrateDataLinks(payload.data || {}, fresh);
-    const caption = (data.fileSize && !(payload.caption || '').includes('Size | حجم'))
+    const caption = ((data.fileSize && !(payload.caption || '').includes('Size | حجم'))
+      || (data.duration && !(payload.caption || '').includes('Time | زمان')))
       ? buildCaption(data)
       : (payload.caption || buildCaption(data));
     if (watermarkOn(data) && originalCoverPhoto(data)
@@ -5520,19 +5615,23 @@ export function parseCaptionFields(caption) {
   if (date) data.date = `${date[1]}-${date[2]}-${date[3]}`;
   const note = c.match(/📌 Note \| نکته: ([^\n]+)/);
   if (note) data.note = decodeEntities(note[1]).trim();
-  const studio = c.match(/🏢 Studio \| شرکت:\n<code>([^<]+)<\/code>(?: • <code>([^<]+)<\/code>)?/);
+  const studio = c.match(/🏢 Studio \| شرکت:\n(?:<code>)?([^<\n•]+?)(?:<\/code>)?(?: • (?:<code>)?([^<\n]+?)(?:<\/code>)?)?(?:\n|$)/);
   if (studio) {
     data.studio = decodeEntities(studio[1]).trim();
     data.series = decodeEntities(studio[2] || '').trim();
   }
-  const title = c.match(/🎬 Title \| عنوان:\n<code>([^<]+)<\/code>/);
+  const title = c.match(/🎬 Title \| عنوان:\n(?:<code>)?([^<\n]+?)(?:<\/code>)?(?:\n|$)/);
   if (title) data.title = decodeEntities(title[1]).trim();
   const stars = c.match(/⭐ Porn Stars? \| [^:\n]+:\n([^\n]+)/);
   if (stars) {
-    data.stars = [...stars[1].matchAll(/<code>([^<]+)<\/code>/g)]
+    const coded = [...stars[1].matchAll(/<code>([^<]+)<\/code>/g)]
       .map((x) => decodeEntities(x[1]).trim()).filter(Boolean);
+    data.stars = coded.length ? coded
+      : stars[1].split(' • ').map((x) => decodeEntities(x).trim()).filter(Boolean);
   }
-  const sizes = [...c.matchAll(/📦 Size \| حجم(?: \(([^)]+)\))?:\n<code>(\d+)MB<\/code>/g)];
+  // Size: new one-line «📦 Size | حجم: <code>256MB</code> • ⏱️ Time…»
+  // and old two-line «📦 Size | حجم:\n<code>256MB</code>» both parse.
+  const sizes = [...c.matchAll(/📦 Size \| حجم(?: \(([^)]+)\))?:[ \n]<code>(\d+)MB<\/code>/g)];
   if (sizes.length === 1 && !sizes[0][1]) {
     data.fileSize = Number(sizes[0][2]) * 1024 * 1024;
   } else if (sizes.length) {
@@ -5540,6 +5639,12 @@ export function parseCaptionFields(caption) {
       label: x[1] || '', fileUrl: '', directUrl: '',
       fileSize: Number(x[2]) * 1024 * 1024,
     }));
+  }
+  const time = c.match(/⏱️ Time \| زمان: <code>(\d+):([0-5]\d)(?::([0-5]\d))?<\/code>/);
+  if (time) {
+    data.duration = time[3] !== undefined
+      ? Number(time[1]) * 3600 + Number(time[2]) * 60 + Number(time[3])
+      : Number(time[1]) * 60 + Number(time[2]);
   }
   const parsed = !!(data.studio || data.title || data.stars.length);
   return { parsed, data };
@@ -5561,6 +5666,7 @@ function chanEditKeyboard(sess) {
       [btn(`🔥 فیلم جدید: ${d.newRelease !== false ? 'روشن ✅' : 'خاموش ⬜'}`,
         'ce_new', d.newRelease !== false ? 'success' : undefined),
        btn('📌 پی‌نوشت', 'ce_f:note')],
+      [btn('⏱️ زمان فیلم', 'ce_f:duration')],
     );
   }
   rows.push(
@@ -6009,7 +6115,7 @@ async function handleChanEditCallback(env, origin, cq) {
       '🖼 عکس کاور جدید رو بفرست.\n💧 واترمارک پیش‌فرض روشنه و پردازشش همون لحظه شروع می‌شه؛ توی پیش‌نمایش می‌تونی خاموشش کنی تا با همین عکسِ بدون واترمارک اعمال بشه.',
       { inline_keyboard: [[btn('↩️ برگشت به پیش‌نمایش ویرایش', 'ce_back', 'primary')]] }, ui);
   }
-  const fieldMatch = data.match(/^ce_f:(studio|title|stars|date|note)$/);
+  const fieldMatch = data.match(/^ce_f:(studio|title|stars|date|note|duration)$/);
   if (fieldMatch) {
     const field = fieldMatch[1];
     sess.step = 'ce_field';
@@ -6021,6 +6127,7 @@ async function handleChanEditCallback(env, origin, cq) {
       stars: `⭐ اسم بازیگرها رو با کاما جدا کن و بفرست.\nالان: <code>${escapeHtml((d.stars || []).join(', ') || '—')}</code>`,
       date: `📅 تاریخ فیلم رو بفرست؛ مثلاً <code>2026-12-16</code>\nالان: <code>${escapeHtml(d.date ? slashDate(d.date) : '—')}</code>`,
       note: `📌 پی‌نوشت رو بفرست؛ برای پاک کردنش «-» بفرست.\nالان: <code>${escapeHtml(d.note || '—')}</code>`,
+      duration: `⏱️ زمان فیلم رو بفرست؛ مثلاً <code>32:15</code> یا <code>1:02:03</code>\nبرای پاک کردنش «-» بفرست.\nالان: <code>${escapeHtml(formatDuration(d.duration) || '—')}</code>`,
     };
     return showText(env, chatId, prompts[field],
       { inline_keyboard: [[btn('↩️ برگشت به پیش‌نمایش ویرایش', 'ce_back', 'primary')]] }, ui);
@@ -6113,6 +6220,13 @@ async function handleChanEditMessage(env, origin, msg, sess) {
       }
     } else if (field === 'note') {
       d.note = text === '-' ? '' : text;
+    } else if (field === 'duration') {
+      const parsed = parseDurationInput(text);
+      if (parsed === null) {
+        return showText(env, chatId,
+          '⚠️ زمان رو نفهمیدم؛ مثلاً <code>32:15</code> بفرست یا «-» برای پاک کردن.');
+      }
+      d.duration = parsed;
     }
     ce.field = '';
     return renderChanEdit(env, origin, userId, sess);
@@ -6678,6 +6792,10 @@ async function handleCallback(env, origin, cq, ctx) {
       return goEditStep('edit_note',
         `📌 پی‌نوشت رو بفرست؛ برای پاک کردنش «-» بفرست.\nالان: <code>${escapeHtml(d.note || '—')}</code>`);
 
+    case 'edit_duration':
+      return goEditStep('edit_duration',
+        `⏱️ زمان فیلم رو بفرست؛ مثلاً <code>32:15</code> یا <code>1:02:03</code> یا فقط دقیقه <code>32</code>\nبرای پاک کردنش «-» بفرست.\nالان: <code>${escapeHtml(formatDuration(d.duration) || '—')}</code>`);
+
     case 'layout_next': {
       d.layout=((d.layout||0)+1)%3;
       if(d.studio)await opSet(env,'style:'+opNorm(d.studio),d.layout);
@@ -7099,6 +7217,10 @@ async function handleMessage(env, origin, msg, ctx) {
   }
   if (text === '/auto') return nbHint(env, chatId);
   if (text === '/backup') return sendBackupFile(env, origin, ctx, chatId);
+  if (text === '/notifytest') {
+    if (!admins(env).includes(String(userId))) return send(env, chatId, '⛔ این دستور فقط برای ادمینه.');
+    return notifyTest(env, chatId);
+  }
   if (text === '/restore') return showRestoreMenu(env, chatId, origin);
   if (text === '/cancel') {
     await clearSession(env, userId);
@@ -7381,6 +7503,16 @@ async function handleMessage(env, origin, msg, ctx) {
       d.note = text === '-' ? '' : text;
       await syncMetaFromSession(env, userId, sess);
       return updateEditPreviewCaption(env, origin, userId, sess);
+
+    case 'edit_duration': {
+      const parsed = parseDurationInput(text);
+      if (parsed === null) {
+        return ask(env, sess, '⚠️ زمان رو نفهمیدم؛ مثلاً <code>32:15</code> بفرست یا «-» برای پاک کردن.');
+      }
+      d.duration = parsed;
+      await syncMetaFromSession(env, userId, sess);
+      return updateEditPreviewCaption(env, origin, userId, sess);
+    }
 
     case 'edit_preview':
       return ask(env, sess,
@@ -7997,6 +8129,253 @@ async function driveNbJobs(env, now = Date.now()) {
   }
 }
 
+// ================================================================
+// Retroactive caption fix (Reza 2026-12-22): apply star-above-title
+// + one-line Size•Time to ALL existing film posts in the MAIN
+// channel only. One-time job, state in D1 (`retro:cap20261222`),
+// driven by the per-minute cron in small batches. First post is
+// edited alone and verified from the edit response before the rest.
+// Caption-only surgery on the live caption (probe-forward to the
+// private notify channel, deleted immediately): cover, spoiler and
+// the exact buttons are preserved. Duration comes from the
+// downloader record / archive video probe — never invented.
+export function transformRetroCaption(html, { duration = 0, sizeBytes = 0 } = {}) {
+  const blocks = String(html || '').split('\n\n');
+  const isTitle = (b) => b.startsWith('🎬 Title');
+  const isStars = (b) => b.startsWith('⭐ Porn Star');
+  const isSize = (b) => b.startsWith('📦 Size');
+  const film = blocks.some((b) => b.startsWith('🏢 Studio') || isTitle(b) || isStars(b));
+  if (!film) return { caption: html, changed: false, film: false };
+  const ti = blocks.findIndex(isTitle);
+  const si = blocks.findIndex(isStars);
+  if (ti >= 0 && si > ti) {
+    const [stars] = blocks.splice(si, 1);
+    blocks.splice(ti, 0, stars);
+  }
+  const dur = sanitizeDuration(duration);
+  const sizeIdx = blocks.map((b, i) => (isSize(b) ? i : -1)).filter((i) => i >= 0);
+  if (sizeIdx.length) {
+    sizeIdx.forEach((idx, k) => {
+      const m = blocks[idx].match(/(\d+)MB/);
+      const labelM = blocks[idx].match(/📦 Size \| حجم( \([^)]+\))?:/);
+      const existing = m ? Number(m[1]) * 1024 * 1024 : 0;
+      blocks[idx] = sizeTimeLine(
+        k === 0 && sanitizeFileSize(sizeBytes) ? sizeBytes : existing,
+        k === 0 ? dur : 0, labelM?.[1] || '');
+    });
+  } else if (dur || sanitizeFileSize(sizeBytes)) {
+    const line = sizeTimeLine(sizeBytes, dur);
+    let at = blocks.findIndex((b) => b.startsWith('#'));
+    if (at < 0) at = blocks.findIndex((b) => b.startsWith('🆔'));
+    if (at < 0) at = blocks.length;
+    blocks.splice(at, 0, line);
+  }
+  const caption = blocks.filter((b) => b !== '').join('\n\n');
+  return {
+    caption, changed: caption !== html, film: true,
+    hasTime: caption.includes('⏱️ Time | زمان'),
+    hasSize: caption.includes('📦 Size | حجم'),
+  };
+}
+
+const RETRO_KEY = 'retro:cap20261222';
+async function retroDurationFor(env, jobId) {
+  if (!jobId || !env.AUTO_KEY) return null;
+  try {
+    const init = {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-auto-key': env.AUTO_KEY },
+      body: JSON.stringify({ job_id: jobId }),
+    };
+    const r = env.DOWNLOADER
+      ? await env.DOWNLOADER.fetch('https://internal/internal/duration', init)
+      : await fetch((env.DOWNLOADER_URL
+        || 'https://tg-dl-bot.r-danger7.workers.dev') + '/internal/duration', init);
+    const res = await r.json().catch(() => null);
+    return res?.ok ? res : null;
+  } catch { return null; }
+}
+
+export async function driveRetroCaption(env) {
+  const store = storageFor(env);
+  let state = null;
+  try { state = JSON.parse(await store.get(RETRO_KEY) || 'null'); } catch { state = null; }
+  if (state?.status === 'done' || state?.status === 'error') return state;
+  if (state?.status === 'armed') state = null; // one-time trigger row
+  else if (!state && env.RETRO_CAP_20261222 !== 'on') return null;
+  if (!state) {
+    // Inventory from the backup snapshot index; snapshot captions
+    // first (reversible) before touching anything.
+    const ids = await mergedIndex(env).catch(() => loadIndex(env));
+    const snaps = {};
+    for (const id of ids) {
+      const raw = await store.get(`bk:post:${id}`).catch(() => null);
+      try { const j = JSON.parse(raw || 'null'); if (j) snaps[id] = j.caption || j.text || ''; }
+      catch { /* ignore */ }
+    }
+    state = {
+      status: 'running', ids, idx: 0, results: {}, snapshot: snaps,
+      startedAt: Date.now(), firstVerified: false,
+    };
+    await store.put(RETRO_KEY, JSON.stringify(state));
+  }
+  // Draft map: channelMessageId -> draft; title -> draft (old posts
+  // published before channelMessageId was recorded).
+  let drafts = [];
+  try {
+    if (env.POSTBOT_DB) {
+      const rows = (await env.POSTBOT_DB.prepare(
+        "SELECT value FROM kv_store WHERE key LIKE 'draft:%'").all()).results || [];
+      drafts = rows.map((r) => { try { return JSON.parse(r.value); } catch { return null; } })
+        .filter(Boolean);
+    } else {
+      drafts = await listQueueDrafts(env, { includePublished: true });
+    }
+  } catch { drafts = []; }
+  const byMsg = new Map(), byTitle = new Map();
+  for (const d of drafts) {
+    if (d.channelMessageId) byMsg.set(Number(d.channelMessageId), d);
+    const t = String(d.meta?.title || d.title || '').trim().toLowerCase();
+    if (t && d.status === 'published' && !byTitle.has(t)) byTitle.set(t, d);
+  }
+  const batch = state.firstVerified ? 4 : 1;
+  let done = 0;
+  while (done < batch && state.idx < state.ids.length) {
+    const id = state.ids[state.idx];
+    if (state.results[id]) { state.idx++; continue; }
+    done++;
+    try {
+      // Authoritative live caption/buttons: probe-forward to the
+      // private notify channel, delete immediately, verify delete.
+      const probe = await tg(env, 'forwardMessage', {
+        chat_id: notifyChatId(env), from_chat_id: mainChatId(env),
+        message_id: id, disable_notification: true,
+      });
+      const del = await tg(env, 'deleteMessage', {
+        chat_id: notifyChatId(env), message_id: probe.message_id,
+      }).catch(() => false);
+      const captionHtml = captionFromMessage(probe);
+      const buttons = sanitizeButtons(probe.reply_markup);
+      const parsed = parseCaptionFields(captionHtml);
+      const isFilm = !!(probe.photo && buttons.length
+        && (captionHtml.includes('🏢 Studio') || captionHtml.includes('🎬 Title')
+          || captionHtml.includes('⭐ Porn Star')));
+      if (!isFilm) {
+        state.results[id] = { status: 'skipped_non_film', probeDeleted: !!del };
+        state.idx++;
+        await store.put(RETRO_KEY, JSON.stringify(state));
+        continue;
+      }
+      const draft = byMsg.get(id)
+        || byTitle.get(String(parsed.data.title || '').trim().toLowerCase()) || null;
+      let duration = sanitizeDuration(draft?.duration);
+      let sizeBytes = sanitizeFileSize(draft?.fileSize);
+      if ((!duration || !sizeBytes) && draft?.jobId) {
+        const info = await retroDurationFor(env, draft.jobId);
+        if (info) {
+          duration = duration || sanitizeDuration(info.duration);
+          sizeBytes = sizeBytes || sanitizeFileSize(info.file_size);
+        }
+      }
+      const out = transformRetroCaption(captionHtml, { duration, sizeBytes });
+      let edited = null;
+      if (out.changed) {
+        const markup = buttons.length ? { inline_keyboard: buttons } : undefined;
+        try {
+          edited = await tg(env, 'editMessageCaption', {
+            chat_id: mainChatId(env), message_id: id,
+            caption: out.caption, parse_mode: 'HTML',
+            ...(markup ? { reply_markup: markup } : {}),
+          });
+        } catch (e) {
+          if (notModified(e)) edited = probe;
+          else if (e.retryAfter) throw e;
+          else {
+            // Retry once without button styles (same content).
+            const plain = { inline_keyboard: buttons.map((row) =>
+              row.map(({ style, ...b }) => b)) };
+            edited = await tg(env, 'editMessageCaption', {
+              chat_id: mainChatId(env), message_id: id,
+              caption: out.caption, parse_mode: 'HTML', reply_markup: plain,
+            });
+          }
+        }
+      } else {
+        edited = probe;
+      }
+      // Verify from the edit response: order, size•time, buttons.
+      const checkHtml = captionFromMessage(edited);
+      const starAt = checkHtml.indexOf('⭐ Porn Star');
+      const titleAt = checkHtml.indexOf('🎬 Title');
+      const orderOk = starAt < 0 || titleAt < 0 || starAt < titleAt;
+      const btnOk = JSON.stringify(sanitizeButtons(edited.reply_markup))
+        === JSON.stringify(buttons);
+      if (!orderOk || !btnOk) {
+        throw new Error(`verify_failed order=${orderOk} buttons=${btnOk}`);
+      }
+      // Sync backup snapshot + draft record with the channel.
+      const snapRaw = await store.get(`bk:post:${id}`).catch(() => null);
+      let prev = null;
+      try { prev = snapRaw ? JSON.parse(snapRaw) : null; } catch { prev = null; }
+      await storeSnapshot(env, {
+        ...(prev || { v: 1, id, views: null, date: 0, text: '', entities: [], mediaGroupId: '' }),
+        id, caption: out.caption, captionEntities: [],
+        spoiler: !!probe.has_media_spoiler, buttons,
+      }, false).catch(() => {});
+      if (draft && (duration || sizeBytes)) {
+        const fresh = await loadDraft(env, draft.jobId).catch(() => null);
+        if (fresh) {
+          if (duration) fresh.duration = duration;
+          if (sizeBytes && !sanitizeFileSize(fresh.fileSize)) fresh.fileSize = sizeBytes;
+          await saveDraft(env, fresh).catch(() => {});
+        }
+      }
+      state.results[id] = {
+        status: out.changed ? 'edited' : 'already_ok',
+        duration: duration || 0, hasTime: out.hasTime, hasSize: out.hasSize,
+        probeDeleted: !!del, jobId: draft?.jobId || '',
+      };
+      if (!state.firstVerified) state.firstVerified = true;
+      state.idx++;
+      await store.put(RETRO_KEY, JSON.stringify(state));
+      await sleep(600);
+    } catch (e) {
+      if (/message to forward not found|message to edit not found/i.test(e.message || '')) {
+        // Deleted from the channel since the backup snapshot: skip,
+        // the next post becomes the first-verification candidate.
+        state.results[id] = { status: 'skipped_deleted', error: String(e.message).slice(0, 200) };
+        state.idx++; done--;
+        await store.put(RETRO_KEY, JSON.stringify(state));
+        continue;
+      }
+      if (e.retryAfter) {
+        // Flood-wait: pause this batch, cron resumes next minute.
+        state.pausedUntil = Date.now() + e.retryAfter * 1000;
+        await store.put(RETRO_KEY, JSON.stringify(state));
+        return state;
+      }
+      state.results[id] = { status: 'failed', error: String(e.message || e).slice(0, 300) };
+      state.idx++;
+      await store.put(RETRO_KEY, JSON.stringify(state));
+      const fails = Object.values(state.results)
+        .filter((r) => r.status === 'failed').length;
+      if (!state.firstVerified || fails >= 3) {
+        state.status = 'error';
+        state.error = `stopped after ${fails} failure(s), firstVerified=${state.firstVerified}`;
+        await store.put(RETRO_KEY, JSON.stringify(state));
+        return state;
+      }
+      await sleep(600);
+    }
+  }
+  if (state.idx >= state.ids.length) {
+    state.status = 'done';
+    state.finishedAt = Date.now();
+    await store.put(RETRO_KEY, JSON.stringify(state));
+  }
+  return state;
+}
+
 export default {
   // Daily automatic channel backup: 00:00 UTC = 03:30 Asia/Tehran.
   async scheduled(event, env, ctx) {
@@ -8338,3 +8717,4 @@ async function opScreen(env,origin,cq,ui,ctx){
  if(owner)rows.push([btn('🧪 کانال آزمایش','ops:sandbox'),btn('سقف روزانه','ops:cap')]);
  return showText(env,chat,report.join('\n'),{inline_keyboard:[...rows,[btn('🗓 صف','queue_list'),btn('🏠 پنل','panel')]]},ui);
 }
+

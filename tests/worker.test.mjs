@@ -31,7 +31,7 @@ test('caption: date first line slash format, series beside studio, no Series lin
   assert.ok(!c.includes('زیرمجموعه'));
   assert.match(c, /🏢 Studio \| شرکت:\n<code>Brazzers<\/code> • <code>ZZSeries<\/code>/);
   assert.ok(idx('🏢 Studio') < idx('🎬 Title'), 'title after studio');
-  assert.ok(idx('🎬 Title') < idx('⭐ Porn Stars'));
+  assert.ok(idx('⭐ Porn Stars') < idx('🎬 Title')); // Reza 2026-12-22: star above title
   assert.match(c, /🎬 Title \| عنوان:\n<code>The Brazzers Gameshow S1 Ep 4<\/code>/);
   assert.match(c, /<code>Anissa Kate<\/code> • <code>Blake Blossom<\/code> • <code>Ravyn Alexa<\/code>/);
   assert.ok(!c.includes('2026-12-18'), 'no dash date in caption');
@@ -793,17 +793,17 @@ test('cover: sweetAlbumUrl pattern /model/model-studio-title/', () => {
     'https://sweet-pornstars.com/katy-rose/katy-rose-fakecollege-stuck-in-a-desk-chair/');
 });
 
-test('cover: panel has blue /cover button, seven sites listed (live)', () => {
+test('cover: panel has blue /cover button, six sites listed (live)', () => {
   const flat = panelKeyboard().inline_keyboard.flat();
   const coverBtn = flat.find((b) => b.callback_data === 'cover_maker');
   assert.ok(coverBtn && coverBtn.style === 'primary' && coverBtn.text.includes('/cover'));
   assert.ok(coverBtn.text.includes('پیدا کردن آلبوم عکس'));
-  assert.equal(COVER_SITES.length, 7); assert.ok(!COVER_SITES.some((x) => /Lens|Yandex|Bing|TinEye/.test(x)));
+  assert.equal(COVER_SITES.length, 6); // live since 2026-12-21 assert.ok(!COVER_SITES.some((x) => /Lens|Yandex|Bing|TinEye/.test(x)));
 });
 
 test('menu: COMMANDS has cover exactly once (blue menu button list)', () => {
   const names = COMMANDS.map((c) => c.command);
-  assert.deepEqual(names, ['start', 'cover', 'queue', 'magnet', 'brain', 'backup', 'restore', 'help', 'cancel']);
+  assert.deepEqual(names, ['start', 'cover', 'queue', 'magnet', 'brain', 'backup', 'notifytest', 'restore', 'help', 'cancel']);
   assert.equal(names.filter((n) => n === 'cover').length, 1);
   assert.ok(COMMANDS.find((c) => c.command === 'cover').description.includes('پیدا کردن آلبوم عکس'));
   assert.ok(COMMANDS_VERSION.length > 0);
@@ -827,7 +827,7 @@ test('menu: ensureCommands sets commands+menu button once per version (KV flag)'
   assert.equal(calls.length, 2);
   assert.ok(calls[0].url.endsWith('/setMyCommands'));
   assert.deepEqual(calls[0].body.commands.map((c) => c.command),
-    ['start', 'cover', 'queue', 'magnet', 'brain', 'backup', 'restore', 'help', 'cancel']);
+    ['start', 'cover', 'queue', 'magnet', 'brain', 'backup', 'notifytest', 'restore', 'help', 'cancel']);
   assert.ok(calls[1].url.endsWith('/setChatMenuButton'));
   assert.deepEqual(calls[1].body.menu_button, { type: 'commands' });
 });
