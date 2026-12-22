@@ -395,14 +395,36 @@ export function refreshStats(html) {
   });
 }
 
+// Reza 2026-12-23: Tushy-network display rule (ONLY this network):
+// beside its sub-series (Blacked, BlackedRaw, Vixen, Deeper, Tushy,
+// TushyRaw, Milfy, Wifey, Slayed) the company name Tushy is NOT
+// written — only the sub-series itself shows, in the Studio line and
+// hashtags. Future posts only; old channel posts are not retro-edited.
+// Internal studio/series fields stay intact (brain parent mapping,
+// channel-post edit); this only shapes display. Milfy (Vixen brand)
+// is distinct from MYLF (studio Mylf + its own sub-series, unchanged).
+export const TUSHY_SUBS = ['blacked', 'blackedraw', 'vixen', 'deeper',
+  'tushy', 'tushyraw', 'milfy', 'wifey', 'slayed'];
+const joinedNorm = (v) => String(v ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+export function displayStudioSeries(data) {
+  const studio = String(data?.studio ?? '').trim();
+  const series = String(data?.series ?? '').trim();
+  if (series && TUSHY_SUBS.includes(joinedNorm(series))
+      && ['tushy', 'vixenmedia'].includes(joinedNorm(studio))) {
+    return { studio: '', series };
+  }
+  return { studio, series };
+}
+
 export function buildCaption(data) {
   const newRelease = data.newRelease !== false; // default ON
   const blocks = [];
   if (newRelease && data.date) blocks.push(`📅 <code>${escapeHtml(slashDate(data.date))}</code>`);
   if (data.note) blocks.push(`📌 Note | نکته: ${escapeHtml(data.note)}`);
   if (newRelease) blocks.push('🔥 New Release | فیلم جدید');
-  const studioLine = [data.studio, data.series]
-    .map((s) => String(s ?? '').trim()).filter(Boolean)
+  const disp = displayStudioSeries(data);
+  const studioLine = [disp.studio, disp.series]
+    .filter(Boolean)
     .map((s) => `<code>${escapeHtml(s)}</code>`).join(' • ');
   if (studioLine) blocks.push(`🏢 Studio | شرکت:\n${studioLine}`);
   const stars = (data.stars || []).map((s) => String(s).trim()).filter(Boolean);
@@ -428,10 +450,10 @@ export function buildCaption(data) {
     const line = sizeTimeLine(data.fileSize || sized[0]?.fileSize, data.duration);
     if (line) blocks.push(line);
   }
-  const tags = [data.studio, data.series, ...stars].map(hashtag).filter(Boolean);
+  const tags = [disp.studio, disp.series, ...stars].map(hashtag).filter(Boolean);
   if (tags.length) blocks.push(tags.join(' '));
   if (data.layout === 1) {
-    const short = [data.date, data.series || data.studio, stars.join(' & '), data.title]
+    const short = [data.date, disp.series || disp.studio, stars.join(' & '), data.title]
       .filter(Boolean).map(x => escapeHtml(String(x)));
     short.push(...blocks.filter(x => /^(📦 Size|⏱️ Time)/.test(x)));
     if (data.note) short.push(escapeHtml(String(data.note)));
@@ -538,6 +560,7 @@ export function previewKeyboard(opts = {}) {
       [btn('🧪 ارسال آزمایشی','ops:test')],
       [watermarkToggleButton(opts.data || {})],
       [btn('📢 انتشار در کانال', 'publish', 'success')],
+      ...(opts.manualQueue ? [manualMagnetRow()] : []),
       ...(opts.backToQueue ? [[btn('🗓 برگشت به صف انتشار', 'queue_list')]] : []),
       [btn('✏️ ساخت از اول', 'restart', 'primary'), btn('❌ لغو', 'cancel', 'danger')],
     ],
@@ -565,7 +588,7 @@ export function editPreviewKeyboard(data = {}, hasLinks = false, opts = {}) {
       [watermarkToggleButton(data)],
       [btn('📌 پی‌نوشت', 'edit_note'), btn('⏱️ زمان فیلم', 'edit_duration')],
       ...(opts.waitingMagnet
-        ? [[btn('⚡ دریافت مگنت فوری', `rss_now:${opts.draftJobId}`, 'primary')],
+        ? [...(opts.manual ? [] : [[btn('⚡ دریافت مگنت فوری', `rss_now:${opts.draftJobId}`, 'primary')]]),
            [btn('🧲 دادن مگنت', `brain_magnet:${opts.draftJobId}`, 'success')],
            [btn('🗑 حذف از صف انتظار مگنت', `magnet_del_one:${opts.draftJobId}`, 'danger')]]
         : [[btn('✅ ثبت', 'edit_submit', 'success')]]),
@@ -642,6 +665,14 @@ export function coverWatchKeyboard(jobId) {
 }
 
 const skipKeyboard = (cb) => ({ inline_keyboard: [[btn('⏭ رد کن', cb)], cancelRow()] });
+// Carter 2026-12-23: manual post creation, at the four-files stage he
+// can park the fully-specified post in «🧲 صف انتظار مگنت» and give
+// the magnet / direct link / .torrent file from there.
+export const manualMagnetRow = () =>
+  [btn('🧲 بفرست به صف انتظار مگنت', 'manual_to_magnet', 'success')];
+const linkSkipKeyboard = (cb) => ({ inline_keyboard: [
+  [btn('⏭ رد کن', cb)], manualMagnetRow(), cancelRow(),
+] });
 const cancelKeyboard = () => ({ inline_keyboard: [cancelRow()] });
 
 // ================================================================ Phase 2
@@ -770,6 +801,24 @@ function resolveImg(src, baseUrl) {
 // NaughtyBlog posts (suggestions), related/sidebar sections and junk
 // are excluded. No confident main image -> no cover + Persian diag;
 // a wrong film's cover is worse than an empty, replaceable one.
+// Pixhost high-quality cover (Reza 2026-12-23): the article cover is
+// usually a Pixhost thumbnail (t3.pixhost.cc/thumbs/...) wrapped in a
+// link to the Pixhost show page, where the full-size image lives
+// (img3.pixhost.cc/images/...). Capture/derive the show URL so the
+// runner can fetch the full image and convert WebP->JPG; any failure
+// there falls back to this thumbnail cover exactly as before.
+export function pixhostShowUrl(url) {
+  try {
+    const u = new URL(String(url || ''));
+    if (!/(^|\.)pixhost\.(cc|to)$/i.test(u.hostname)) return '';
+    const show = u.pathname.match(/^\/show\/(\d+)\/(.+)$/);
+    if (show) return `https://pixhost.cc/show/${show[1]}/${show[2]}`;
+    const thumb = u.pathname.match(/^\/thumbs\/(\d+)\/(.+)$/);
+    if (thumb) return `https://pixhost.cc/show/${thumb[1]}/${thumb[2]}`;
+    return '';
+  } catch { return ''; }
+}
+
 const RELATED_RE = /(related|suggest|recommend|sidebar|widget|popular|recent-post|also[-_ ]?like|you[-_ ]?may|more[-_ ]?from|advert|ad[-_ ]?slot)/i;
 const COVER_DIAG_MAIN = 'کاور: عکس اصلی مقاله (بین عنوان و خط زیرعکس/Released) انتخاب شد';
 const COVER_DIAG_OG = 'کاور: عکس اصلی در بدنه پیدا نشد؛ og:image صفحه استفاده شد';
@@ -834,15 +883,18 @@ function coverFromHtml(html, baseUrl, ctx = {}) {
     if (openLink === '__related__') continue;
     if (isOtherPostLink(openLink, baseUrl, ctx.slug)) continue;
     const resolved = resolveImg(src, baseUrl);
-    if (resolved) candidates.push({ url: resolved, pos: m.index });
+    if (resolved) candidates.push({ url: resolved, pos: m.index, href: openLink || '' });
   }
   const anchored = candidates.filter((c) =>
     c.pos >= anchorStart && (anchorEnd < 0 || c.pos < anchorEnd));
-  if (anchored.length) return { coverUrl: anchored[0].url, coverDiag: COVER_DIAG_MAIN };
+  if (anchored.length) return { coverUrl: anchored[0].url, coverDiag: COVER_DIAG_MAIN,
+    coverPixhostUrl: pixhostShowUrl(resolveImg(anchored[0].href, baseUrl))
+      || pixhostShowUrl(anchored[0].url) };
   const og = resolveImg(metaTag(raw, 'property', 'og:image'), baseUrl)
     || resolveImg(metaTag(raw, 'name', 'twitter:image'), baseUrl);
-  if (og && !JUNK_IMG.test(og)) return { coverUrl: og, coverDiag: COVER_DIAG_OG };
-  return { coverUrl: '', coverDiag: COVER_DIAG_NONE };
+  if (og && !JUNK_IMG.test(og)) return { coverUrl: og, coverDiag: COVER_DIAG_OG,
+    coverPixhostUrl: pixhostShowUrl(og) };
+  return { coverUrl: '', coverDiag: COVER_DIAG_NONE, coverPixhostUrl: '' };
 }
 
 function coverFromMarkdown(md, baseUrl, ctx = {}) {
@@ -870,12 +922,14 @@ function coverFromMarkdown(md, baseUrl, ctx = {}) {
     if (!src || JUNK_IMG.test(src)) continue;
     if (isOtherPostLink(href, baseUrl, ctx.slug)) continue;
     const resolved = resolveImg(src, baseUrl);
-    if (resolved) candidates.push({ url: resolved, pos: m.index });
+    if (resolved) candidates.push({ url: resolved, pos: m.index, href });
   }
   const anchored = candidates.filter((c) =>
     c.pos >= anchorStart && (anchorEnd < 0 || c.pos < anchorEnd));
-  if (anchored.length) return { coverUrl: anchored[0].url, coverDiag: COVER_DIAG_MAIN };
-  return { coverUrl: '', coverDiag: COVER_DIAG_NONE };
+  if (anchored.length) return { coverUrl: anchored[0].url, coverDiag: COVER_DIAG_MAIN,
+    coverPixhostUrl: pixhostShowUrl(resolveImg(anchored[0].href, baseUrl))
+      || pixhostShowUrl(anchored[0].url) };
+  return { coverUrl: '', coverDiag: COVER_DIAG_NONE, coverPixhostUrl: '' };
 }
 
 const MONTHS = {
@@ -1025,10 +1079,10 @@ export function parseNaughtyBlogPage(input, url = '') {
   const stars = under?.stars?.length ? under.stars : castStars;
   const underCoverLine = under?.line || '';
   const coverCtx = { underCoverLine, slug: slugFromNbUrl(url) };
-  const { coverUrl, coverDiag } = isHtml
+  const { coverUrl, coverDiag, coverPixhostUrl } = isHtml
     ? coverFromHtml(raw, url, coverCtx) : coverFromMarkdown(raw, url, coverCtx);
   const meta = {
-    studio, series, title, stars, date, coverUrl, coverDiag, underCoverLine,
+    studio, series, title, stars, date, coverUrl, coverDiag, coverPixhostUrl: coverPixhostUrl || '', underCoverLine,
     filename: filmFilename(stars, title, underCoverLine),
     missing: [],
   };
@@ -1257,7 +1311,7 @@ function admins(env) {
 
 function freshData() {
   return {
-    coverFileId: '', coverUrl: '', spoiler: false, watermark: true,
+    coverFileId: '', coverUrl: '', coverPixhostUrl: '', spoiler: false, watermark: true,
     wmPos: 'tl', newRelease: true,
     studio: '', series: '', title: '', date: '', stars: [],
     qualityMode: '', screenshots: '', teaser: '', downloads: [], note: '', fileSize: 0, duration: 0,
@@ -1276,6 +1330,7 @@ export function coverSourceKey(data = {}) {
   if (!data.coverFileId && !data.coverUrl) return '';
   return [
     data.coverFileId || '', data.coverUrl || '',
+    data.coverFileId ? '' : (data.coverPixhostUrl || ''),
     WM_POSITIONS.includes(data.wmPos) ? data.wmPos : 'tl',
   ].join('|');
 }
@@ -1353,6 +1408,7 @@ function draftDataSnapshot(draft) {
     studio: meta.studio || '', series: meta.series || '',
     title: meta.title || draft?.title || '', stars: meta.stars || [],
     date: meta.date || '', coverUrl: meta.coverUrl || '',
+    coverPixhostUrl: meta.coverPixhostUrl || '',
     coverFileId: meta.coverFileId || '', newRelease: meta.newRelease !== false,
     layout:meta.layout,
     note: meta.note || '', spoiler: !!meta.spoiler,
@@ -1438,6 +1494,8 @@ async function dispatchWatermark(env, origin, { draftJobId, userId, chatId, data
     cover_job: `${draftJobId || 'manual'}.${jobId}`,
     cover_file_id: data.coverFileId || '',
     cover_url: data.coverUrl || '',
+    cover_pixhost_url: data.coverFileId ? ''
+      : (data.coverPixhostUrl || pixhostShowUrl(data.coverUrl || '')),
     wm_pos: WM_POSITIONS.includes(data.wmPos) ? data.wmPos : 'tl',
   });
 }
@@ -1623,7 +1681,7 @@ async function startProcessing(env, origin, userId, sess, ui = null) {
     sess.previewIsPhoto = false;
     const msg = await showText(env, sess.chatId,
       `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}`,
-      previewKeyboard({ backToQueue: !!sess.fromQueue, data: sess.data }), ui);
+      previewKeyboard({ backToQueue: !!sess.fromQueue, data: sess.data, manualQueue: !sess.draftJobId }), ui);
     sess.previewMsgId = msg?.message_id || null;
     await saveSession(env, userId, sess);
     return msg;
@@ -1633,7 +1691,7 @@ async function startProcessing(env, origin, userId, sess, ui = null) {
     || instantCoverPhoto(sess.data);
   const capText = captionVisibleLength(sess.caption) <= 990
     ? `👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}` : sess.caption;
-  const kb = previewKeyboard({ backToQueue: !!sess.fromQueue, data: sess.data });
+  const kb = previewKeyboard({ backToQueue: !!sess.fromQueue, data: sess.data, manualQueue: !sess.draftJobId });
   try {
     const targetId = (sess.previewIsPhoto && sess.previewMsgId)
       ? sess.previewMsgId : (ui?.isPhoto ? ui.messageId : null);
@@ -1673,7 +1731,7 @@ async function startProcessing(env, origin, userId, sess, ui = null) {
     sess.previewIsPhoto = false;
     const msg = await showText(env, sess.chatId,
       `⚠️ عکس کاور ارسال نشد؛ پیش‌نمایش متنیه.\n🔍 <code>${escapeHtml(e.message)}</code>\n\n👀 <b>پیش‌نمایش پست</b>\n\n${sess.caption}`,
-      previewKeyboard({ backToQueue: !!sess.fromQueue, data: sess.data }),
+      previewKeyboard({ backToQueue: !!sess.fromQueue, data: sess.data, manualQueue: !sess.draftJobId }),
       sess.previewMsgId ? { chatId: sess.chatId, messageId: sess.previewMsgId, isPhoto: true } : ui);
     sess.previewMsgId = msg?.message_id || null;
   }
@@ -1788,6 +1846,7 @@ async function goQuality(env, userId, sess, ui = null) {
     inline_keyboard: [
       [btn('🎞 تک‌کیفیت', 'quality_single', 'primary'), btn('🎞🎞 چندکیفیت', 'quality_multi', 'success')],
       [btn('⏭ رد کن (بدون دانلود)', 'skip_quality')],
+      manualMagnetRow(),
       cancelRow(),
     ],
   }, ui);
@@ -1795,36 +1854,36 @@ async function goQuality(env, userId, sess, ui = null) {
 async function goShot(env, userId, sess, ui = null) {
   sess.step = 'shot_link';
   await saveSession(env, userId, sess);
-  return ask(env, sess, '🖼 لینک اسکرین‌شات رو بفرست.', skipKeyboard('skip_shot'), ui);
+  return ask(env, sess, '🖼 لینک اسکرین‌شات رو بفرست.', linkSkipKeyboard('skip_shot'), ui);
 }
 async function goTeaser(env, userId, sess, ui = null) {
   sess.step = 'teaser_link';
   await saveSession(env, userId, sess);
-  return ask(env, sess, '🎞 لینک تیزر رو بفرست.', skipKeyboard('skip_teaser'), ui);
+  return ask(env, sess, '🎞 لینک تیزر رو بفرست.', linkSkipKeyboard('skip_teaser'), ui);
 }
 async function goDlLabel(env, userId, sess, first, ui = null) {
   sess.step = 'dl_label';
   await saveSession(env, userId, sess);
   return ask(env, sess, `⬇️ برچسب کیفیت ${first ? 'اول' : 'بعدی'} رو بفرست.\nمثلاً: <code>${first ? '1080p' : '720p'}</code>`,
-    skipKeyboard('skip_dl_label'), ui);
+    linkSkipKeyboard('skip_dl_label'), ui);
 }
 async function goDlFile(env, userId, sess, ui = null) {
   sess.step = 'dl_file';
   await saveSession(env, userId, sess);
   const label = sess.data.pendingLabel ? ` کیفیت <code>${escapeHtml(sess.data.pendingLabel)}</code>` : '';
-  return ask(env, sess, `⬇️ لینک فایل تلگرام${label} رو بفرست.`, skipKeyboard('skip_dl_file'), ui);
+  return ask(env, sess, `⬇️ لینک فایل تلگرام${label} رو بفرست.`, linkSkipKeyboard('skip_dl_file'), ui);
 }
 async function goDlDirect(env, userId, sess, ui = null) {
   sess.step = 'dl_direct';
   await saveSession(env, userId, sess);
   const label = sess.data.pendingLabel ? ` کیفیت <code>${escapeHtml(sess.data.pendingLabel)}</code>` : '';
-  return ask(env, sess, `🔗 لینک دانلود مستقیم${label} رو بفرست.`, skipKeyboard('skip_dl_direct'), ui);
+  return ask(env, sess, `🔗 لینک دانلود مستقیم${label} رو بفرست.`, linkSkipKeyboard('skip_dl_direct'), ui);
 }
 async function goNote(env, userId, sess, ui = null) {
   sess.step = 'note';
   await saveSession(env, userId, sess);
   return ask(env, sess, '📌 <b>مرحله آخر:</b> اگه فیلم نکته‌ای داره پی‌نوشتش رو بفرست؛ وگرنه «رد کن» رو بزن.',
-    skipKeyboard('skip_note'), ui);
+    sess.draftJobId ? skipKeyboard('skip_note') : linkSkipKeyboard('skip_note'), ui);
 }
 
 // After both links of one quality are in (or skipped).
@@ -1844,6 +1903,7 @@ async function finishQuality(env, userId, sess, ui = null) {
   return ask(env, sess, `✅ کیفیت ثبت شد.\nکیفیت‌های ثبت‌شده:\n${list}\n\nکیفیت دیگه‌ای هم هست؟`, {
     inline_keyboard: [
       [btn('➕ کیفیت بعدی', 'dl_more', 'primary'), btn('✅ تمام شد', 'dl_done', 'success')],
+      manualMagnetRow(),
       cancelRow(),
     ],
   }, ui);
@@ -2667,7 +2727,9 @@ async function presentDraft(env, origin, draft) {
     try {
       await activateDraft(env, admin, admin, draft, origin, {
         notice: '🤖✅ <b>دانلود تموم شد و هر چهار لینک ساخته شد</b>\n' +
-          (draft.meta
+          (draft.manual
+            ? 'مشخصاتی که خودت وارد کرده بودی سر جاشه؛ ویرایش/سانسور کن و «✅ ثبت» رو بزن 👇'
+            : draft.meta
             ? 'اطلاعات و کاور فیلم هم از ناتی‌بلاگ رسیده؛ ویرایش/سانسور کن و «✅ ثبت» رو بزن 👇'
             : draft.metaStatus === 'failed'
               ? 'اطلاعات ناتی‌بلاگ خونده نشد (کپچای سایت)؛ فیلدهای خالی رو کامل کن، دکمه‌ی تلاش دوباره هم هست 👇'
@@ -2756,9 +2818,13 @@ export async function handleInternalDraft(request, env, origin = '') {
     let newlyAttached = false;
     if (existing.waitingMagnet && !waitingMagnet
       && ['screenshot', 'teaser', 'video', 'direct'].every((k) => isHttpsUrl(links[k] || ''))) {
+      // Links Carter already entered by hand win; download results
+      // only fill the gaps (manual-to-magnet-queue drafts).
       existing.links = {
-        screenshot: String(links.screenshot).trim(), teaser: String(links.teaser).trim(),
-        video: String(links.video).trim(), direct: String(links.direct).trim(),
+        screenshot: existing.links?.screenshot || String(links.screenshot).trim(),
+        teaser: existing.links?.teaser || String(links.teaser).trim(),
+        video: existing.links?.video || String(links.video).trim(),
+        direct: existing.links?.direct || String(links.direct).trim(),
       };
       existing.waitingMagnet = false;
       if (existing.status === 'waiting_magnet') existing.status = 'pending';
@@ -2955,6 +3021,7 @@ async function activateDraft(env, userId, chatId, draft, origin, opts = {}) {
       previewFileId: '',
       previewCoverKey: '',
       waitingMagnet: !!draft.waitingMagnet,
+      manualDraft: !!draft.manual,
       auto: {
         filmKey: draft.filmKey || '',
         nbUrl: draft.nbUrl || '',
@@ -2989,7 +3056,7 @@ async function activateDraft(env, userId, chatId, draft, origin, opts = {}) {
         (draft.metaError ? `\n🔍 <code>${escapeHtml(draft.metaError)}</code>` : '') +
         '\nفیلدها رو دستی کامل کن یا «🔁 تلاش دوباره» رو بزن 👇';
     } else if (draft.waitingMagnet) {
-      notice = '🧲 این فیلم <b>منتظر مگنته</b>؛ «🧲 دادن مگنت» رو بزن و مگنت رو همین‌جا بفرست 👀';
+      notice = '🧲 این فیلم <b>منتظر مگنته</b>؛ «🧲 دادن مگنت» رو بزن و مگنت، لینک مستقیم یا فایل تورنت رو همین‌جا بفرست 👀';
     } else if (!draft.meta) {
       notice = '⏳ اطلاعات فیلم هنوز در راهه؛ وقتی رسید همین پیش‌نمایش خودش پر می‌شه 👀';
     } else if (meta.missing?.length) {
@@ -3039,7 +3106,7 @@ async function saveMetaRec(env, rec) {
   await storageFor(env).put(metaKey(rec.filmKey), JSON.stringify(rec), { expirationTtl: META_TTL });
 }
 
-const META_SCALARS = ['studio', 'series', 'title', 'date', 'coverUrl', 'coverFileId',
+const META_SCALARS = ['studio', 'series', 'title', 'date', 'coverUrl', 'coverPixhostUrl', 'coverFileId',
   'coverDiag', 'underCoverLine', 'filename', 'note', 'wmPos'];
 function mergeMetaFields(base = {}, incoming = {}) {
   const merged = { ...base };
@@ -3048,6 +3115,7 @@ function mergeMetaFields(base = {}, incoming = {}) {
   // auto-picked (possibly wrong/suggestion) cover instead of keeping it.
   if (incoming.coverDiag && !incoming.coverUrl && !merged.coverFileId) {
     merged.coverUrl = '';
+    merged.coverPixhostUrl = '';
   }
   if (incoming.stars?.length) merged.stars = incoming.stars;
   if (incoming.newRelease !== undefined) merged.newRelease = incoming.newRelease;
@@ -3104,6 +3172,7 @@ export function sanitizeMetadata(raw) {
       ? m.stars.map((s) => String(s).trim()).filter(Boolean).slice(0, 20) : [],
     date: parseReleasedDate(m.date || ''),
     coverUrl: isHttpsUrl(m.coverUrl || m.cover_url || '') ? String(m.coverUrl || m.cover_url).trim() : '',
+    coverPixhostUrl: pixhostShowUrl(m.coverPixhostUrl || m.cover_pixhost_url || ''),
     coverFileId: String(m.coverFileId || ''),
     underCoverLine: String(m.underCoverLine || '').trim().slice(0, 300),
     filename: String(m.filename || '').trim().slice(0, 300),
@@ -3136,7 +3205,8 @@ function dataFromMeta(meta, links) {
     ...freshData(),
     studio: meta.studio || '', series: meta.series || '',
     title: meta.title || '', stars: meta.stars || [], date: meta.date || '',
-    coverUrl: meta.coverUrl || '', coverFileId: meta.coverFileId || '',
+    coverUrl: meta.coverUrl || '', coverPixhostUrl: meta.coverPixhostUrl || '',
+    coverFileId: meta.coverFileId || '',
     newRelease: meta.newRelease !== false, note: meta.note || '',
     spoiler: !!meta.spoiler, watermark: meta.watermark !== false,
     wmPos: meta.wmPos || 'tl',
@@ -3166,7 +3236,7 @@ async function syncMetaFromSession(env, userId, sess) {
       rec.meta = {
         ...rec.meta,
         studio: d.studio, series: d.series, title: d.title, stars: d.stars,
-        date: d.date, coverUrl: d.coverUrl || '', coverFileId: d.coverFileId || '',
+        date: d.date, coverUrl: d.coverUrl || '', coverPixhostUrl: d.coverPixhostUrl || '', coverFileId: d.coverFileId || '',
         layout:d.layout||0,
         note: d.note || '', newRelease: d.newRelease !== false,
         spoiler: !!d.spoiler, watermark: d.watermark !== false,
@@ -3185,7 +3255,7 @@ async function syncMetaFromSession(env, userId, sess) {
       draft.meta = {
         ...(draft.meta || {}),
         studio: d.studio, series: d.series, title: d.title, stars: d.stars,
-        date: d.date, coverUrl: d.coverUrl || '', coverFileId: d.coverFileId || '',
+        date: d.date, coverUrl: d.coverUrl || '', coverPixhostUrl: d.coverPixhostUrl || '', coverFileId: d.coverFileId || '',
         layout:d.layout||0,
         note: d.note || '', newRelease: d.newRelease !== false,
         spoiler: !!d.spoiler, watermark: d.watermark !== false,
@@ -3239,6 +3309,7 @@ function previewOpts(sess) {
     scheduledAt: sess.scheduledAt || null,
     publishError: sess.publishError || '',
     waitingMagnet: !!sess.waitingMagnet,
+    manual: !!sess.manualDraft,
     draftJobId: sess.draftJobId || '',
   };
 }
@@ -3255,6 +3326,9 @@ async function renderEditPreview(env, origin, userId, sess, opts = {}) {
   const coverKey = coverSourceKey(d);
   const ui = opts.ui || null;
   let notice = opts.notice || '';
+  if (!notice && sess.coverDiag && /Pixhost/.test(sess.coverDiag)) {
+    notice = `🖼 <code>${escapeHtml(sess.coverDiag)}</code>`;
+  }
   let draft = null;
   if (hasCover) {
     await ensureSessionWatermark(env, origin, userId, sess).catch(() => null);
@@ -3692,6 +3766,7 @@ function fillSessionFromMeta(sess, meta) {
   // preview. A manually replaced cover (coverFileId) always wins.
   if (!d.coverFileId && meta.coverUrl && d.coverUrl !== meta.coverUrl) {
     d.coverUrl = meta.coverUrl;
+    d.coverPixhostUrl = meta.coverPixhostUrl || pixhostShowUrl(meta.coverUrl);
     d.watermark = true;
     sess.previewFileId = '';
     sess.watermarkPhotoId = '';
@@ -3699,6 +3774,7 @@ function fillSessionFromMeta(sess, meta) {
     sess.coverProcessing = null;
   } else if (!d.coverFileId && !meta.coverUrl && meta.coverDiag && d.coverUrl) {
     d.coverUrl = '';
+    d.coverPixhostUrl = '';
     sess.previewFileId = '';
     sess.watermarkPhotoId = '';
     sess.watermarkCoverKey = '';
@@ -4301,7 +4377,11 @@ function albumMenu8(f,raw,id){
 }
 
 function queueItemTitle(draft) {
-  const studio = draft.meta?.studio || draft.publishData?.data?.studio || '';
+  const disp = displayStudioSeries({
+    studio: draft.meta?.studio || draft.publishData?.data?.studio || '',
+    series: draft.meta?.series || draft.publishData?.data?.series || '',
+  });
+  const studio = disp.series || disp.studio;
   const title = draft.meta?.title || draft.publishData?.data?.title || draft.title || '';
   const joined = [studio, title].filter(Boolean).join(' • ');
   if (joined) return joined;
@@ -4977,8 +5057,10 @@ async function turnOffDraftWatermark(env, origin, userId, chatId, draft, ui = nu
 
 
 // ---------------------------------------------------------------- Phase 4 brain
-// Carter 2026-12-19 «تمام»: hourly NaughtyBlog check for the 23 listed
-// companies / 146 sub-series names (no VR). One runner dispatch per
+// Carter 2026-12-19 «تمام»: hourly NaughtyBlog check for the listed
+// companies / sub-series names (no VR). 2026-12-23: SexMex + SexyHub
+// added, Bangbros completed (Bangbros Clips, Bang POV) — 25 companies
+// / 154 seed names. One runner dispatch per
 // check batches every enabled company page (nb_brain in
 // process_cover.py; Worker direct fetch is 403 bot-walled). Found
 // films enter the publish queue as «منتظر مگنت»; Carter supplies the
@@ -4987,7 +5069,7 @@ async function turnOffDraftWatermark(env, origin, userId, chatId, draft, ui = nu
 // the same waiting draft by film_key. Quota: state+companies are two
 // D1 keys; per-minute cron reads state once (1,440 reads/day), writes
 // only on change; one GitHub dispatch/hour max.
-export const BRAIN_SEED = [{"name": "Brazzers", "url": "https://www.naughtyblog.st/site/brazzers/", "names": ["Brazzers Exxtra", "ZZ Series", "Brazzers VIP"]}, {"name": "Vixen Media", "url": "https://www.naughtyblog.st/site/tushy/", "names": ["Vixen", "Tushy", "Tushy Raw", "Blacked", "Blacked Raw", "Deeper", "Slayed", "WIFEY", "MILFY"]}, {"name": "Naughty America", "url": "https://www.naughtyblog.st/site/naughtyamerica/", "names": ["My Sister's Hot Friend", "My First Sex Teacher", "ThunderCock", "Naughty Office", "Dirty Wives Club", "Ass Masterpiece", "Big Cock Bully", "2 Chicks Same Time", "Tonight's Girlfriend", "My Friend's Hot Mom", "American Tradwife", "My Friend's Hot Girl", "My Daughter's Hot Friend", "American Daydreams", "Neighbor Affair", "My Dad's Hot Girlfriend"]}, {"name": "PornPros", "url": "https://www.naughtyblog.st/site/pornpros/", "names": ["Porn Plus", "POVD", "Holed", "BBC Pie", "Facials 4K", "Cum 4K", "Passion HD", "Spy Fam", "Tiny 4K", "Girl Cum", "Pure Mature", "Lubed", "Exotic 4K", "Casting Couch X"]}, {"name": "Nubiles-Porn", "url": "https://www.naughtyblog.st/site/nubiles-porn/", "names": ["Nubiles", "Glowing Desire", "Bratty Sis", "Milf In My Bed", "Nubile Films", "Step Siblings Caught", "Anilos", "Deep Lush", "Family Swap", "Mom Swapped", "Moms Teach Sex", "Mom Wants To Breed", "My Family Pies", "She's In My Bed", "Bratty MILF", "Cum Swapping Sis", "Mom Wants Creampie", "NF Busty", "Double Pies", "Princess Cum"]}, {"name": "Evil Angel", "url": "https://www.naughtyblog.st/site/evil-angel/", "names": ["Evil Angel"]}, {"name": "BangBros", "url": "https://www.naughtyblog.st/site/bangbros/", "names": ["Big Tits Round Asses", "Public Bang", "Brown Bunnies", "Bang Bus", "Pussy Patrol", "Ass Parade", "Bang Bros 18", "Filthy Family", "Sex Selector", "Mom Is Horny", "My Dirty Maid", "Dads Love Porn", "Monsters Of Cock", "Big Tit Cream Pie"]}, {"name": "Mofos", "url": "https://www.naughtyblog.st/site/mofos/", "names": ["Let's Post It", "Public Pickups"]}, {"name": "Digital Playground", "url": "https://www.naughtyblog.st/site/digital-playground/", "names": ["Digital Playground"]}, {"name": "FakeHub", "url": "https://www.naughtyblog.st/site/fakehub/", "names": ["Fake College", "Fake Taxi", "Public Agent", "Fakehub Originals", "Fake Hostel", "Fake Driving School"]}, {"name": "JerkPay", "url": "https://www.naughtyblog.st/site/jerkpay/", "names": ["Oops Family", "Only Tarts"]}, {"name": "Private", "url": "https://www.naughtyblog.st/site/private/", "names": ["Private"]}, {"name": "Porn World", "url": "https://www.naughtyblog.st/site/ddfprod/", "names": ["Porn World"]}, {"name": "Team Skeet", "url": "https://www.naughtyblog.st/site/teamskeet/", "names": ["Sis Loves Me", "Shoplyfter", "Hijab Hookup", "Family Strokes", "Exxxtra Small", "Mom Swap", "Dad Crush", "Freeuse Fantasy", "She's New", "Perv Massage", "Oye Loca", "Perv Mom", "My Babysitter's Club", "Sis Swap", "Team Skeet Singles", "Breeding Material", "Tomboyz", "Daughter Swap", "Step Siblings", "Perv Therapy", "Freaky Fembots", "Brat Tamer", "Team Skeet Allstars", "Freeuse Singles"]}, {"name": "New Sensations", "url": "https://www.naughtyblog.st/site/new-sensations/", "names": ["New Sensations", "Family XXX", "Hot Wife XXX"]}, {"name": "Reality Kings", "url": "https://www.naughtyblog.st/site/realitykings/", "names": ["RK Prime"]}, {"name": "Penthouse", "url": "https://www.naughtyblog.st/site/penthouse/", "names": ["Penthouse Gold"]}, {"name": "LetsDoeIt (PornDoe)", "url": "https://www.naughtyblog.st/site/porndoe/", "names": ["A Girl Knows", "Latina MILF", "She's So Wild", "Her Limit", "Horny Hostel"]}, {"name": "Adult Time", "url": "https://www.naughtyblog.st/site/adult-time/", "names": ["Mixed X", "Glory Hole Secrets", "Gangbang Creampie", "Adult Time", "Lez Be Bad", "Mommy's Boy"]}, {"name": "XEmpire", "url": "https://www.naughtyblog.st/site/xempire/", "names": ["Erotica X", "Hard X", "Dark X", "Lesbian X"]}, {"name": "Rocco Siffredi", "url": "https://www.naughtyblog.st/site/rocco-siffredi/", "names": ["Rocco Siffredi"]}, {"name": "MYLF", "url": "https://www.naughtyblog.st/site/mylf/", "names": ["MYLF Singles", "Mom Drips", "Tiger Moms", "Milfty", "Oye Mami", "Hijab Mylfs", "Anal Mom", "Ask Your Mother", "Mylf Of The Month", "Got Mylf"]}, {"name": "AV Revenue", "url": "https://www.naughtyblog.st/site/av-revenue/", "names": ["Japan HDV"]}];
+export const BRAIN_SEED = [{"name": "Brazzers", "url": "https://www.naughtyblog.st/site/brazzers/", "names": ["Brazzers Exxtra", "ZZ Series", "Brazzers VIP"]}, {"name": "Vixen Media", "url": "https://www.naughtyblog.st/site/tushy/", "names": ["Vixen", "Tushy", "Tushy Raw", "Blacked", "Blacked Raw", "Deeper", "Slayed", "WIFEY", "MILFY"]}, {"name": "Naughty America", "url": "https://www.naughtyblog.st/site/naughtyamerica/", "names": ["My Sister's Hot Friend", "My First Sex Teacher", "ThunderCock", "Naughty Office", "Dirty Wives Club", "Ass Masterpiece", "Big Cock Bully", "2 Chicks Same Time", "Tonight's Girlfriend", "My Friend's Hot Mom", "American Tradwife", "My Friend's Hot Girl", "My Daughter's Hot Friend", "American Daydreams", "Neighbor Affair", "My Dad's Hot Girlfriend"]}, {"name": "PornPros", "url": "https://www.naughtyblog.st/site/pornpros/", "names": ["Porn Plus", "POVD", "Holed", "BBC Pie", "Facials 4K", "Cum 4K", "Passion HD", "Spy Fam", "Tiny 4K", "Girl Cum", "Pure Mature", "Lubed", "Exotic 4K", "Casting Couch X"]}, {"name": "Nubiles-Porn", "url": "https://www.naughtyblog.st/site/nubiles-porn/", "names": ["Nubiles", "Glowing Desire", "Bratty Sis", "Milf In My Bed", "Nubile Films", "Step Siblings Caught", "Anilos", "Deep Lush", "Family Swap", "Mom Swapped", "Moms Teach Sex", "Mom Wants To Breed", "My Family Pies", "She's In My Bed", "Bratty MILF", "Cum Swapping Sis", "Mom Wants Creampie", "NF Busty", "Double Pies", "Princess Cum"]}, {"name": "Evil Angel", "url": "https://www.naughtyblog.st/site/evil-angel/", "names": ["Evil Angel"]}, {"name": "BangBros", "url": "https://www.naughtyblog.st/site/bangbros/", "names": ["Big Tits Round Asses", "Public Bang", "Brown Bunnies", "Bang Bus", "Pussy Patrol", "Ass Parade", "Bang Bros 18", "Filthy Family", "Sex Selector", "Mom Is Horny", "My Dirty Maid", "Dads Love Porn", "Monsters Of Cock", "Big Tit Cream Pie", "Bangbros Clips", "Bang POV"]}, {"name": "Mofos", "url": "https://www.naughtyblog.st/site/mofos/", "names": ["Let's Post It", "Public Pickups"]}, {"name": "Digital Playground", "url": "https://www.naughtyblog.st/site/digital-playground/", "names": ["Digital Playground"]}, {"name": "FakeHub", "url": "https://www.naughtyblog.st/site/fakehub/", "names": ["Fake College", "Fake Taxi", "Public Agent", "Fakehub Originals", "Fake Hostel", "Fake Driving School"]}, {"name": "JerkPay", "url": "https://www.naughtyblog.st/site/jerkpay/", "names": ["Oops Family", "Only Tarts"]}, {"name": "Private", "url": "https://www.naughtyblog.st/site/private/", "names": ["Private"]}, {"name": "Porn World", "url": "https://www.naughtyblog.st/site/ddfprod/", "names": ["Porn World"]}, {"name": "Team Skeet", "url": "https://www.naughtyblog.st/site/teamskeet/", "names": ["Sis Loves Me", "Shoplyfter", "Hijab Hookup", "Family Strokes", "Exxxtra Small", "Mom Swap", "Dad Crush", "Freeuse Fantasy", "She's New", "Perv Massage", "Oye Loca", "Perv Mom", "My Babysitter's Club", "Sis Swap", "Team Skeet Singles", "Breeding Material", "Tomboyz", "Daughter Swap", "Step Siblings", "Perv Therapy", "Freaky Fembots", "Brat Tamer", "Team Skeet Allstars", "Freeuse Singles"]}, {"name": "New Sensations", "url": "https://www.naughtyblog.st/site/new-sensations/", "names": ["New Sensations", "Family XXX", "Hot Wife XXX"]}, {"name": "Reality Kings", "url": "https://www.naughtyblog.st/site/realitykings/", "names": ["RK Prime"]}, {"name": "Penthouse", "url": "https://www.naughtyblog.st/site/penthouse/", "names": ["Penthouse Gold"]}, {"name": "LetsDoeIt (PornDoe)", "url": "https://www.naughtyblog.st/site/porndoe/", "names": ["A Girl Knows", "Latina MILF", "She's So Wild", "Her Limit", "Horny Hostel"]}, {"name": "Adult Time", "url": "https://www.naughtyblog.st/site/adult-time/", "names": ["Mixed X", "Glory Hole Secrets", "Gangbang Creampie", "Adult Time", "Lez Be Bad", "Mommy's Boy"]}, {"name": "XEmpire", "url": "https://www.naughtyblog.st/site/xempire/", "names": ["Erotica X", "Hard X", "Dark X", "Lesbian X"]}, {"name": "Rocco Siffredi", "url": "https://www.naughtyblog.st/site/rocco-siffredi/", "names": ["Rocco Siffredi"]}, {"name": "MYLF", "url": "https://www.naughtyblog.st/site/mylf/", "names": ["MYLF Singles", "Mom Drips", "Tiger Moms", "Milfty", "Oye Mami", "Hijab Mylfs", "Anal Mom", "Ask Your Mother", "Mylf Of The Month", "Got Mylf"]}, {"name": "AV Revenue", "url": "https://www.naughtyblog.st/site/av-revenue/", "names": ["Japan HDV"]}, {"name": "SexMex", "url": "https://www.naughtyblog.st/site/sex-mex/", "names": ["Sex Mex"]}, {"name": "SexyHub", "url": "https://www.naughtyblog.st/site/sexyhub/", "names": ["Fitness Rooms", "Dane Jones", "Massage Rooms", "Mom XXX", "Lesbea"]}];
 const BRAIN_STATE_KEY = 'brain:state';
 const BRAIN_COMPANIES_KEY = 'brain:companies';
 // Carter-deleted waiting-magnet films: slug + film_key tombstones in
@@ -5225,6 +5307,21 @@ export async function driveBrain(env, now = Date.now()) {
   }
 }
 
+// Pure baseline filter (see handleBrainDone): candidates from a
+// pendingBaseline company — or any company before the global first
+// scan — intake only when released within the last 48h.
+export function brainBaselineFilter(fresh, companies, seeded, now = Date.now()) {
+  const pending = new Set((companies || [])
+    .filter((c) => c.pendingBaseline).map((c) => c.name));
+  if (seeded && !pending.size) return fresh;
+  const cutoff = now - 48 * 3600 * 1000;
+  return (fresh || []).filter((c) => {
+    if (seeded && !pending.has(c.company)) return true;
+    const t = Date.parse(c.released || '');
+    return Number.isFinite(t) && t >= cutoff;
+  });
+}
+
 async function handleBrainDone(env, body) {
   const { state, companies } = await loadBrain(env);
   if (body.check_id && state.checkId && body.check_id !== state.checkId) {
@@ -5258,17 +5355,11 @@ async function handleBrainDone(env, body) {
     if (rec?.status === 'published') { seen.add(cand.slug); continue; }
     fresh.push({ ...cand, filmKey });
   }
-  // First successful scan is the baseline: intake only films released
-  // in the last 48h, the existing catalogue is seeded as seen so the
-  // queue never floods on day one. Later checks intake everything new.
-  let freshIntake = fresh;
-  if (!state.seeded) {
-    const cutoff = Date.now() - 48 * 3600 * 1000;
-    freshIntake = fresh.filter((c) => {
-      const t = Date.parse(c.released || '');
-      return Number.isFinite(t) && t >= cutoff;
-    });
-  }
+  // Baseline: the first successful scan (global) and the first scan
+  // of a newly added company (pendingBaseline, Reza 2026-12-23
+  // SexMex/SexyHub) intake only films released in the last 48h; the
+  // existing catalogue is seeded as seen so the queue never floods.
+  const freshIntake = brainBaselineFilter(fresh, companies, state.seeded);
   const intake = freshIntake.slice(0, room);
   const overflow = freshIntake.slice(room);
   for (const e of entries) {
@@ -5308,6 +5399,18 @@ async function handleBrainDone(env, body) {
     }
     added.push(cand);
   }
+  // A pendingBaseline company whose page read OK this scan is now
+  // baselined (catalogue seeded as seen above); a failed page keeps
+  // the flag so its first good scan still cannot flood the queue.
+  const okCompanies = new Set(pages.filter((p) => p.ok).map((p) => p.company));
+  let companiesChanged = false;
+  for (const c of companies) {
+    if (c.pendingBaseline && okCompanies.has(c.name)) {
+      delete c.pendingBaseline;
+      companiesChanged = true;
+    }
+  }
+  if (companiesChanged) await saveBrainCompanies(env, companies).catch(() => {});
   state.seen = [...seen];
   state.seeded = true;
   state.checkingSince = 0;
@@ -5500,7 +5603,7 @@ async function handleBrainCallback(env, origin, cq) {
     await saveSession(env, userId, sess);
     return ask(env, sess,
       `🧲 <b>مگنت این فیلم رو بفرست</b>\n🎬 <code>${escapeHtml(queueItemTitle(draft))}</code>\n\n`
-      + 'مگنت تورنت (<code>magnet:?...</code>) یا لینک مستقیم دانلود رو همین‌جا بفرست؛ '
+      + 'مگنت تورنت (<code>magnet:?...</code>)، لینک مستقیم دانلود، یا فایل <code>.torrent</code> رو همین‌جا بفرست؛ '
       + 'دانلودر خودش شروع می‌کنه و بعد از آماده شدن چهار لینک، پیش‌نمایش کامل همین‌جا میاد 👀',
       { inline_keyboard: [
         [btn('↩️ برگشت به پیش‌نمایش', 'edit_back', 'primary')],
@@ -5527,7 +5630,7 @@ function isIntakeMediaUrl(raw) {
   } catch { return false; }
 }
 
-async function submitBrainMagnet(env, origin, userId, sess, text) {
+async function submitBrainMagnet(env, origin, userId, sess, text, doc = null) {
   const draft = await loadDraft(env, sess.brainDraftJobId || sess.draftJobId)
     .catch(() => null);
   if (!draft || !draft.waitingMagnet) {
@@ -5538,9 +5641,15 @@ async function submitBrainMagnet(env, origin, userId, sess, text) {
   }
   const magnet = (text.match(/magnet:\?[^\s]+/i) || [])[0] || '';
   const direct = !magnet && isIntakeMediaUrl(text.trim()) ? text.trim() : '';
-  if (!magnet && !direct) {
+  const torrent = !magnet && !direct && doc
+    && (/\.torrent$/i.test(doc.file_name || '')
+      || doc.mime_type === 'application/x-bittorrent')
+    && /^[A-Za-z0-9_-]{10,200}$/.test(String(doc.file_id || '')) ? doc : null;
+  if (!magnet && !direct && !torrent) {
     return ask(env, sess,
-      '⚠️ مگنت (<code>magnet:?...</code>) یا لینک مستقیم HTTP یا HTTPS بفرست، یا برگرد به پیش‌نمایش 👇',
+      (doc
+        ? '⚠️ این فایل تورنت نیست؛ فایل با پسوند <code>.torrent</code> بفرست، یا مگنت (<code>magnet:?...</code>) یا لینک مستقیم HTTP یا HTTPS بفرست، یا برگرد به پیش‌نمایش 👇'
+        : '⚠️ مگنت (<code>magnet:?...</code>)، لینک مستقیم HTTP یا HTTPS، یا فایل <code>.torrent</code> بفرست، یا برگرد به پیش‌نمایش 👇'),
       { inline_keyboard: [
         [btn('↩️ برگشت به پیش‌نمایش', 'edit_back', 'primary')],
         [btn('🧲 صف انتظار مگنت', 'magnet_list')],
@@ -5556,11 +5665,29 @@ async function submitBrainMagnet(env, origin, userId, sess, text) {
   const filename = (sess.data?.stars?.length && sess.data?.title)
     ? filmFilename(sess.data.stars, sess.data.title, meta.underCoverLine || '')
     : (meta.filename || filmFilename(meta.stars || [], meta.title || draft.title || '', meta.underCoverLine || ''));
+  // Current preview specs (Carter's edits / manual specs) travel with
+  // the intake; extraction never overwrites them.
+  const curMeta = {
+    ...(draft.meta || {}),
+    ...(sess.data ? {
+      studio: sess.data.studio || '', series: sess.data.series || '',
+      title: sess.data.title || draft.title || '',
+      stars: sess.data.stars || [], date: sess.data.date || '',
+      coverUrl: sess.data.coverUrl || '', coverFileId: sess.data.coverFileId || '',
+      note: sess.data.note || '', newRelease: sess.data.newRelease !== false,
+      spoiler: !!sess.data.spoiler, watermark: sess.data.watermark !== false,
+      wmPos: sess.data.wmPos || 'tl', layout: sess.data.layout || 0,
+      filename: filename || draft.meta?.filename || '',
+    } : {}),
+  };
   const payload = {
-    nb_url: draft.nbUrl, film_key: draft.filmKey || '',
-    magnet, direct_url: direct, user_id: String(userId),
-    title: draft.title || '', filename: filename || '',
-    metadata: draft.meta || null,
+    nb_url: draft.nbUrl || '', film_key: draft.filmKey || '',
+    magnet, direct_url: direct,
+    torrent_file_id: torrent ? String(torrent.file_id) : '',
+    torrent_name: torrent ? String(torrent.file_name || '').slice(0, 200) : '',
+    user_id: String(userId),
+    title: curMeta.title || draft.title || '', filename: filename || '',
+    metadata: curMeta,
   };
   let res = null;
   try {
@@ -5590,7 +5717,9 @@ async function submitBrainMagnet(env, origin, userId, sess, text) {
   sess.step = 'edit_preview';
   await saveSession(env, userId, sess);
   return send(env, sess.chatId,
-    (direct ? '✅ <b>لینک مستقیم به دانلودر رسید.</b> پس از دانلود، اسکرین‌شات و تیزر ساخته می‌شن.\n' : '✅ <b>مگنت رسید و دانلود شروع شد</b> 🚀\n')
+    (direct ? '✅ <b>لینک مستقیم به دانلودر رسید.</b> پس از دانلود، اسکرین‌شات و تیزر ساخته می‌شن.\n'
+      : torrent ? '✅ <b>فایل تورنت رسید و دانلود شروع شد</b> 🚀\n'
+      : '✅ <b>مگنت رسید و دانلود شروع شد</b> 🚀\n')
     + (res.queue_position > 1
       ? `⏳ توی صف دانلود نفر <b>${res.queue_position}</b> هست؛ فیلم قبلی که تموم بشه خودش شروع می‌شه.\n` : '')
     + 'وضعیت دانلود توی ربات دانلودر میاد؛ چهار لینک که آماده شدن فیلم می‌ره توی صف انتشار و پیش‌نمایش کامل همین‌جا خودش میاد 👀',
@@ -5869,6 +5998,7 @@ async function loadChanEdit(env, origin, userId, chatId, parsed, ui = null) {
   if (ce.origId && !/^https?:\/\//i.test(ce.origId)) {
     data.coverFileId = ce.origId;
     data.coverUrl = '';
+    data.coverPixhostUrl = '';
   } else if (ce.origId) {
     data.coverUrl = ce.origId;
     data.coverFileId = '';
@@ -6207,6 +6337,7 @@ async function handleChanEditMessage(env, origin, msg, sess) {
     ce.curId = fileId;
     d.coverFileId = fileId;
     d.coverUrl = '';
+    d.coverPixhostUrl = '';
     d.watermark = true;
     sess.watermarkPhotoId = '';
     sess.watermarkCoverKey = '';
@@ -7114,13 +7245,25 @@ async function handleCallback(env, origin, cq, ctx) {
 
     case 'dl_done':
       if (!d.downloads.length) {
-        return ask(env, sess, '⚠️ هنوز هیچ کیفیتی ثبت نشده؛ اول برچسب کیفیت رو بفرست.', skipKeyboard('skip_dl_label'), ui);
+        return ask(env, sess, '⚠️ هنوز هیچ کیفیتی ثبت نشده؛ اول برچسب کیفیت رو بفرست.', linkSkipKeyboard('skip_dl_label'), ui);
       }
       return goNote(env, userId, sess, ui);
 
     case 'skip_note':
       d.note = '';
       return startProcessing(env, origin, userId, sess, ui);
+
+    case 'manual_to_magnet':
+      return manualToMagnetQueue(env, origin, userId, chatId, sess, ui);
+
+    case 'manual_queue_force':
+      if (sess.step !== 'manual_dup') {
+        return showText(env, chatId,
+          '⚠️ درخواست اضافه‌کردن پیدا نشد؛ ساخت پست رو از اول شروع کن.',
+          await panelKeyboardFor(env), ui);
+      }
+      return manualToMagnetQueue(env, origin, userId, chatId, sess, ui,
+        { force: true });
 
     case 'retry_preview':
       if (sess.editFlow || sess.auto) {
@@ -7142,6 +7285,146 @@ async function afterTeaser(env, userId, sess, ui = null) {
   if (d.qualityMode === 'multi') return goDlLabel(env, userId, sess, true, ui);
   d.pendingLabel = '';
   return goDlFile(env, userId, sess, ui);
+}
+
+// Carter 2026-12-23: manual post creation -> park the fully-specified
+// post in «🧲 صف انتظار مگنت» at the four-files stage, then give the
+// magnet / direct link / .torrent file from the queue item. Identity
+// is a stable hash of the entered specs (no NB url exists), which is
+// also the merge key when the 4 download links come back — the same
+// film_key merge brain films use. Deterministic id = double-tap safe.
+export async function manualFilmKey(data = {}) {
+  const norm = (v) => String(v ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const identity = [
+    norm(data.studio), norm(data.series), norm(data.title),
+    (data.stars || []).map(norm).filter(Boolean).join(','),
+    norm(data.date),
+  ].join('|');
+  if (!identity.replace(/\|/g, '')) return '';
+  const buf = await crypto.subtle.digest('SHA-256',
+    new TextEncoder().encode('manual|' + identity));
+  return 'man' + [...new Uint8Array(buf)]
+    .map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
+}
+
+async function manualToMagnetQueue(env, origin, userId, chatId, sess, ui = null, opts = {}) {
+  if (sess.draftJobId) {
+    return showText(env, chatId,
+      '⚠️ این پست خودش یه پیش‌نویس صفیه؛ از همون پیش‌نمایش ادامه بده.',
+      { inline_keyboard: [[btn('🧲 صف انتظار مگنت', 'magnet_list', 'primary')],
+        [btn('🏠 پنل', 'panel')]] }, ui);
+  }
+  // Fold a half-entered quality into downloads so nothing typed is lost.
+  const src = opts.force && sess.manualPendingData ? sess.manualPendingData : sess.data;
+  const data = { ...freshData(), ...(src || {}),
+    downloads: [...((src || {}).downloads || [])] };
+  if (data.pendingLabel || data.pendingFile || data.pendingDirect) {
+    data.downloads.push({
+      label: data.pendingLabel || '',
+      fileUrl: data.pendingFile || '',
+      directUrl: data.pendingDirect || '',
+    });
+  }
+  delete data.pendingLabel; delete data.pendingFile; delete data.pendingDirect;
+
+  let filmKey = sess.manualFilmKey || await manualFilmKey(data);
+  if (!filmKey) {
+    // No specs at all: random identity, kept on the session so a
+    // double-tap still lands on the same draft.
+    filmKey = 'man' + [...crypto.getRandomValues(new Uint8Array(8))]
+      .map((b) => b.toString(16).padStart(2, '0')).join('');
+    sess.manualFilmKey = filmKey;
+    await saveSession(env, userId, sess).catch(() => {});
+  }
+  if (opts.force) {
+    // A separate copy: fresh identity so link merge stays unambiguous.
+    filmKey = filmKey + 'x' + [...crypto.getRandomValues(new Uint8Array(2))]
+      .map((b) => b.toString(16).padStart(2, '0')).join('');
+    await clearBrainDismissed(env, { filmKey: sess.manualFilmKey || '' })
+      .catch(() => {});
+  }
+  const jobId = filmKey;
+
+  if (!opts.force) {
+    const drafts = await listQueueDrafts(env, { includePublished: true })
+      .catch(() => []);
+    const dup = drafts.find((x) => x.filmKey === filmKey);
+    if (dup && dup.jobId === jobId && isWaitingMagnet(dup)
+        && dup.status !== 'published') {
+      // Double-tap / already parked: idempotent, no second draft.
+      await clearSession(env, userId).catch(() => {});
+      return showMagnetQueue(env, chatId,
+        `✅ این فیلم از قبل توی صف انتظار مگنته: <b>${escapeHtml(magnetItemLabel(dup))}</b>\nبازش کن و «🧲 دادن مگنت» رو بزن 👀`,
+        null, ui);
+    }
+    const dismissed = await brainDismissedHas(env, { filmKey })
+      .catch(() => false);
+    if (dup || dismissed) {
+      const where = dismissed && !dup
+        ? 'قبلاً خودت حذفش کردی 🗑'
+        : dup.status === 'published'
+          ? 'قبلاً منتشر شده ✅'
+          : isWaitingMagnet(dup)
+            ? 'همین الان توی «🧲 صف انتظار مگنت» هست 🧲'
+            : 'همین الان توی «🗓 صف انتشار» هست 🗓';
+      sess.step = 'manual_dup';
+      sess.manualDupWhere = where;
+      sess.manualPendingData = data;
+      sess.manualFilmKey = filmKey;
+      await saveSession(env, userId, sess);
+      return showText(env, chatId,
+        `⚠️ این فیلم تکراریه؛ ${where}\nمشخصاتی که وارد کردی سر جاشه و پاک نشده. اگه بازم می‌خوای یه نسخه جدا توی صف انتظار مگنت بشینه، دکمه زیر رو بزن 👇`,
+        { inline_keyboard: [
+          [btn('➕ با این حال اضافه کن', 'manual_queue_force', 'primary')],
+          [btn('🧲 صف انتظار مگنت', 'magnet_list'), btn('🏠 پنل', 'panel')],
+        ] }, ui);
+    }
+  }
+
+  const meta = {
+    studio: data.studio || '', series: data.series || '',
+    title: data.title || '', stars: data.stars || [],
+    date: data.date || '', coverUrl: data.coverUrl || '',
+    coverFileId: data.coverFileId || '', layout: data.layout || 0,
+    note: data.note || '', newRelease: data.newRelease !== false,
+    spoiler: !!data.spoiler, watermark: data.watermark !== false,
+    wmPos: data.wmPos || 'tl', manual: true,
+    filename: filmFilename(data.stars, data.title, ''),
+    missing: computeMissing(data, { underCover: false }),
+  };
+  const d0 = data.downloads[0] || {};
+  const coverKey = coverSourceKey(data);
+  const storedPhoto = watermarkOn(data) && sess.watermarkPhotoId
+    && sess.watermarkCoverKey === coverKey ? sess.watermarkPhotoId : '';
+  const draft = {
+    jobId,
+    links: {
+      screenshot: data.screenshots || '', teaser: data.teaser || '',
+      video: d0.fileUrl || d0.url || '', direct: d0.directUrl || '',
+    },
+    title: data.title || '', label: d0.label || '',
+    fileSize: sanitizeFileSize(data.fileSize),
+    duration: sanitizeDuration(data.duration),
+    filmKey, nbUrl: '', meta, metaStatus: 'ok', metaError: '',
+    attachCandidates: [], waitingMagnet: true, manual: true,
+    brainCompany: '', brainSub: '',
+    publishState: '', scheduledAt: null, publishError: '',
+    publishData: {
+      data: { ...data }, caption: buildCaption(data),
+      spoiler: !!data.spoiler, photoId: storedPhoto || '',
+    },
+    coverPhotoId: storedPhoto, coverPhotoKey: storedPhoto ? coverKey : '',
+    captchaAttempts: 0, captchaNextAt: null, captchaExhausted: false,
+    metaFailedAt: null, status: 'waiting_magnet', notified: true,
+    claimedBy: String(userId), createdAt: Date.now(),
+  };
+  await saveDraft(env, draft);
+  await ensureDraftWatermark(env, origin, draft).catch(() => null);
+  await clearSession(env, userId).catch(() => {});
+  return showMagnetQueue(env, chatId,
+    `✅ فیلم با مشخصات کامل رفت توی صف انتظار مگنت: <b>${escapeHtml(magnetItemLabel(draft))}</b>\n` +
+    'بازش کن و «🧲 دادن مگنت» رو بزن؛ مگنت، لینک مستقیم یا فایل تورنت رو بده تا دانلود خودش شروع بشه و فیلم با همون مشخصات بره توی صف انتشار 👀',
+    null, ui);
 }
 
 // Carter 2026-12-20: manual add from NaughtyBlog. Tap the panel
@@ -7299,11 +7582,18 @@ async function handleMessage(env, origin, msg, ctx) {
   }
 
   const badUrl = (skipCb) => ask(env, sess,
-    '⚠️ لینک معتبر نیست؛ یه لینک کامل با <code>https://</code> بفرست یا «رد کن» رو بزن.', skipKeyboard(skipCb));
+    '⚠️ لینک معتبر نیست؛ یه لینک کامل با <code>https://</code> بفرست یا «رد کن» رو بزن.', linkSkipKeyboard(skipCb));
 
   switch (sess.step) {
     case 'brain_magnet':
-      return submitBrainMagnet(env, origin, userId, sess, text);
+      return submitBrainMagnet(env, origin, userId, sess, text, msg.document || null);
+    case 'manual_dup':
+      return ask(env, sess,
+        `⚠️ این فیلم تکراریه؛ ${sess.manualDupWhere || 'قبلاً ثبت شده'}\nاگه بازم می‌خوای یه نسخه جدا توی صف انتظار مگنت بشینه، دکمه زیر رو بزن 👇`,
+        { inline_keyboard: [
+          [btn('➕ با این حال اضافه کن', 'manual_queue_force', 'primary')],
+          [btn('🧲 صف انتظار مگنت', 'magnet_list'), btn('🏠 پنل', 'panel')],
+        ] });
     case 'brain_add_name': {
       if (!text) return ask(env, sess, '📂 اسم زیرمجموعه رو بفرست:', cancelKeyboard());
       if (brainIsVr(text)) {
@@ -7328,7 +7618,7 @@ async function handleMessage(env, origin, msg, ctx) {
           cancelKeyboard());
       }
       const { companies } = await loadBrain(env);
-      companies.push({ name: namePart, url: urlPart, names: [namePart], enabled: true });
+      companies.push({ name: namePart, url: urlPart, names: [namePart], enabled: true, pendingBaseline: true });
       await saveBrainCompanies(env, companies);
       await clearSession(env, userId);
       return showBrainCompany(env, chatId, companies.length - 1,
@@ -7352,6 +7642,7 @@ async function handleMessage(env, origin, msg, ctx) {
       if (!fileId) return ask(env, sess, '🖼 لطفاً عکس کاور رو به‌صورت عکس بفرست یا «رد کن» رو بزن.', skipKeyboard('skip_cover'));
       d.coverFileId = fileId;
       d.coverUrl = '';
+      d.coverPixhostUrl = '';
       d.watermark = true;
       sess.watermarkPhotoId = '';
       sess.watermarkCoverKey = '';
@@ -7419,7 +7710,7 @@ async function handleMessage(env, origin, msg, ctx) {
       return afterTeaser(env, userId, sess);
 
     case 'dl_label':
-      if (!text) return ask(env, sess, '🎞 برچسب کیفیت رو بفرست؛ مثلاً <code>1080p</code> یا «رد کن» رو بزن.', skipKeyboard('skip_dl_label'));
+      if (!text) return ask(env, sess, '🎞 برچسب کیفیت رو بفرست؛ مثلاً <code>1080p</code> یا «رد کن» رو بزن.', linkSkipKeyboard('skip_dl_label'));
       d.pendingLabel = text;
       return goDlFile(env, userId, sess);
 
@@ -7448,6 +7739,7 @@ async function handleMessage(env, origin, msg, ctx) {
       if (text === '-') {
         d.coverFileId = '';
         d.coverUrl = '';
+        d.coverPixhostUrl = '';
         sess.previewFileId = '';
         sess.previewMsgId = null;
         sess.previewIsPhoto = false;
@@ -7470,6 +7762,7 @@ async function handleMessage(env, origin, msg, ctx) {
       }
       d.coverFileId = fileId;
       d.coverUrl = '';
+      d.coverPixhostUrl = '';
       d.watermark = true;
       sess.watermarkPhotoId = '';
       sess.watermarkCoverKey = '';
@@ -7816,6 +8109,7 @@ async function handleNbExtractDone(env, body) {
         && !draft.publishData) {
         // Rescue: re-extracted main-body cover replaces auto-picked one.
         draft.meta.coverUrl = rec.meta.coverUrl;
+        draft.meta.coverPixhostUrl = rec.meta.coverPixhostUrl || '';
         if (rec.meta.coverDiag) draft.meta.coverDiag = rec.meta.coverDiag;
       }
     }
@@ -7960,6 +8254,7 @@ export async function handleRunnerDone(request, env) {
     }
     draft.coverPhotoId = body.file_id;
     draft.coverPhotoKey = coverKey;
+    if (body.cover_diag) draft.coverDiag = String(body.cover_diag).slice(0, 300);
     draft.coverProcessing = {
       ...proc, status: 'ready', error: '', readyAt: Date.now(),
     };
@@ -7980,6 +8275,7 @@ export async function handleRunnerDone(request, env) {
       || sess.coverProcessing.id === jobId);
   if (sessMatches) {
     sess.watermarkPhotoId = body.file_id;
+    if (body.cover_diag) sess.coverDiag = String(body.cover_diag).slice(0, 300);
     sess.watermarkCoverKey = coverSourceKey(sess.data || {});
     sess.coverProcessing = {
       ...(sess.coverProcessing || {}), status: 'ready', error: '',

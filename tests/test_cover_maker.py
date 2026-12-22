@@ -495,7 +495,7 @@ def test_process_cover_phase2():
     pc.requests.get = lambda url, headers=None, timeout=None: (
         seen.update(url=url, headers=headers), _R())[1]
     try:
-        img, size = pc.download_cover_url(
+        img, size, _diag = pc.download_cover_url(
             {"cover_url": "https://www.naughtyblog.st/wp-content/uploads/c.jpg",
              "base": "https://example.workers.dev"})
     finally:
@@ -515,7 +515,7 @@ def test_process_cover_job_contract():
     orig_post = pc.requests.post
     os.environ["BOT_TOKEN"] = "test"
     os.environ["RUNNER_KEY"] = "rk"
-    pc.load_cover = lambda payload, token: (Image.new("RGB", (800, 450)), "800x450")
+    pc.load_cover = lambda payload, token: (Image.new("RGB", (800, 450)), "800x450", "")
     def fake_tg(token, method, **kw):
         sent[method] = kw
         if method == "sendPhoto":
@@ -542,7 +542,7 @@ def test_process_cover_job_contract():
     # store_only: silent temp photo -> file_id reported -> temp deleted,
     # no caption/preview keyboard.
     sent.clear()
-    pc.load_cover = lambda payload, token: (Image.new("RGB", (800, 450)), "800x450")
+    pc.load_cover = lambda payload, token: (Image.new("RGB", (800, 450)), "800x450", "")
     pc.tg_api = fake_tg
     pc.requests.post = lambda url, json=None, headers=None, timeout=None: (
         sent.update(done_url=url, done=json), _Resp())[1]

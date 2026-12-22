@@ -151,6 +151,106 @@ BROWSER_HEADERS = {
 }
 
 
+# ---------------------------------------------------------------- Pixhost
+# Reza 2026-12-23: the NaughtyBlog article cover is a Pixhost
+# thumbnail linked to a Pixhost show page (18+ age gate, then the
+# full-size poster, usually .webp). Fetch the full image there and
+# convert WebP->JPG (Telegram sends .webp as a sticker). The gate is
+# a client-side age-confirmation dialog: the server returns the full
+# page (incl. the direct image URL) without any cookie/form step, so
+# "entering" over HTTP is just reading the page Reza, an adult, told
+# the bot to open. A real captcha/challenge is NOT bypassed: it
+# raises and the caller falls back to the previous thumbnail cover.
+class PixhostError(RuntimeError):
+    def __init__(self, stage, msg):
+        super().__init__(f"{stage}: {msg}")
+        self.stage = stage
+
+
+def pixhost_show_url(url):
+    m = re.match(r"https?://(?:[a-z0-9-]+\.)?pixhost\.(?:cc|to)/(?:show|thumbs)/(\d+)/([^/?#]+)",
+                 str(url or ""))
+    return f"https://pixhost.cc/show/{m.group(1)}/{m.group(2)}" if m else ""
+
+
+def parse_pixhost_full_url(html):
+    """Direct full-image URL from a Pixhost show page (never a thumb)."""
+    t = html or ""
+    for pat in (r'"contentUrl"\s*:\s*"(https://[^"]+)"',
+                r'<img[^>]+src=["\x27](https://img\d*\.pixhost\.(?:cc|to)/images/[^"\x27]+)["\x27]',
+                r'(https://img\d*\.pixhost\.(?:cc|to)/images/[^"\x27\s\]]+)'):
+        for m in re.finditer(pat, t):
+            url = m.group(1).replace("\\/", "/")
+            if "/thumbs/" not in url:
+                return url
+    return ""
+
+
+def convert_to_jpeg_bytes(img):
+    """Any format (WebP/PNG/palette/alpha) -> high-quality JPG bytes,
+    dimensions preserved, no upscale."""
+    if img.mode in ("RGBA", "LA", "P"):
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[-1])
+        img = bg
+    else:
+        img = img.convert("RGB")
+    buf = io.BytesIO()
+    save_jpeg(img, buf)
+    return buf.getvalue()
+
+
+def fetch_pixhost_cover(show_url, get=None):
+    """(image, diag) for the full Pixhost poster. Raises PixhostError
+    with the failing stage; caller falls back to the old cover."""
+    get = get or (lambda u, **kw: requests.get(u, **kw))
+    headers = dict(BROWSER_HEADERS)
+    headers["Accept"] = "text/html,application/xhtml+xml,*/*;q=0.8"
+    try:
+        r = get(show_url, headers=headers, timeout=30)
+    except Exception as e:
+        raise PixhostError("fetch", f"{type(e).__name__} {str(e)[:80]}")
+    if r.status_code != 200:
+        raise PixhostError("fetch", f"HTTP {r.status_code}")
+    html = r.text or ""
+    head = html[:4000].lower()
+    if any(k in head for k in ("just a moment", "cf-challenge",
+                               "challenge-platform", "verify you are human")):
+        raise PixhostError("captcha", "چالش/کپچا روی صفحه Pixhost")
+    gate = "age-gate" in html or "I am 18+" in html
+    full_url = parse_pixhost_full_url(html)
+    if not full_url:
+        raise PixhostError("parse", "لینک عکس کامل در صفحه Pixhost پیدا نشد")
+    try:
+        ir = get(full_url, headers=BROWSER_HEADERS, timeout=60)
+    except Exception as e:
+        raise PixhostError("download", f"{type(e).__name__} {str(e)[:80]}")
+    if ir.status_code != 200:
+        raise PixhostError("download", f"HTTP {ir.status_code}")
+    try:
+        img = Image.open(io.BytesIO(ir.content))
+        img.load()
+    except Exception as e:
+        raise PixhostError("decode", f"{type(e).__name__} {str(e)[:80]}")
+    if img.width < 400 or img.height < 200 or len(ir.content) < 5000:
+        raise PixhostError(
+            "validate",
+            f"ابعاد مشکوک {img.width}x{img.height}، {len(ir.content)} بایت")
+    # Verify the WebP->JPG conversion round-trips before trusting it.
+    try:
+        jpg = convert_to_jpeg_bytes(img)
+        check = Image.open(io.BytesIO(jpg))
+        check.load()
+        assert check.format == "JPEG" and check.size == img.size
+    except Exception as e:
+        raise PixhostError("convert", f"{type(e).__name__} {str(e)[:80]}")
+    diag = (f"Pixhost: کاور کامل {img.width}x{img.height} "
+            f"({img.format or '?'}) گرفته و JPG شد"
+            + ("؛ گیت +۱۸ رد شد" if gate else ""))
+    return img, diag
+
+
 def download_cover_url(payload):
     """Download exactly the supplied NaughtyBlog cover URL (source
     dimensions preserved; no upgraded-variant hunt), then the Worker
@@ -158,13 +258,28 @@ def download_cover_url(payload):
     runner IP. Returns (image, source_size_str)."""
     url = payload["cover_url"]
     errors = []
+    show_url = (pixhost_show_url(payload.get("cover_pixhost_url") or "")
+                or pixhost_show_url(url))
+    pixhost_diag = ""
+    if show_url:
+        try:
+            img, diag = fetch_pixhost_cover(show_url)
+            return img, f"{img.width}x{img.height}", diag
+        except PixhostError as e:
+            pixhost_diag = (f"Pixhost ناموفق ({e.stage})؛ "
+                            f"کاور قبلی استفاده شد: {e}")
+            print("pixhost fallback:", pixhost_diag.encode(
+                "ascii", "backslashreplace").decode())
+        except Exception as e:  # never let Pixhost break the cover
+            pixhost_diag = (f"Pixhost ناموفق (unknown)؛ کاور قبلی "
+                            f"استفاده شد: {type(e).__name__} {str(e)[:80]}")
     try:
         r = requests.get(url, headers=BROWSER_HEADERS, timeout=60)
         r.raise_for_status()
         img = Image.open(io.BytesIO(r.content))
         img.load()
         if img.width >= 50 and img.height >= 50:
-            return img, f"{img.width}x{img.height}"
+            return img, f"{img.width}x{img.height}", pixhost_diag
         errors.append(f"tiny {img.size}")
     except Exception as e:
         errors.append(f"{type(e).__name__} {str(e)[:100]}")
@@ -175,7 +290,7 @@ def download_cover_url(payload):
         if img is not None:
             img.load()
             if img.width >= 50 and img.height >= 50:
-                return img, f"{img.width}x{img.height}"
+                return img, f"{img.width}x{img.height}", pixhost_diag
             errors.append(f"proxy tiny {img.size}")
     except Exception as e:
         errors.append(f"proxy {type(e).__name__} {str(e)[:100]}")
@@ -183,7 +298,7 @@ def download_cover_url(payload):
                        + " | ".join(errors[:3]))
 
 def load_cover(payload, token):
-    """(image, source_size) from Carter's photo file_id or cover_url."""
+    """(image, source_size, cover_diag) from photo file_id or cover_url."""
     if payload.get("cover_file_id"):
         info = tg_api(token, "getFile", data={"file_id": payload["cover_file_id"]})
         url = f"https://api.telegram.org/file/bot{token}/{info['file_path']}"
@@ -191,7 +306,7 @@ def load_cover(payload, token):
         raw.raise_for_status()
         img = Image.open(io.BytesIO(raw.content))
         img.load()
-        return img, f"{img.width}x{img.height}"
+        return img, f"{img.width}x{img.height}", ""
     if payload.get("cover_url"):
         return download_cover_url(payload)
     raise RuntimeError("نه cover_file_id هست نه cover_url")
@@ -207,7 +322,7 @@ def run_job(payload: dict) -> None:
     wm_pos, _, wm_spoiler = wm_raw.partition(":")
     spoiler = payload.get("spoiler") == "1" or wm_spoiler == "1"
     try:
-        cover, source_size = load_cover(payload, token)
+        cover, source_size, cover_diag = load_cover(payload, token)
         print(f"cover source {source_size} -> native size + watermark")
         out = process_cover(cover, watermark=load_watermark(), wm_pos=wm_pos or "tl")
         buf = io.BytesIO()
@@ -228,7 +343,7 @@ def run_job(payload: dict) -> None:
                           "cover_job": payload.get("cover_job") or "",
                           "file_id": file_id, "message_id": msg["message_id"],
                           "temp_message_id": msg["message_id"],
-                          "source_size": source_size},
+                          "source_size": source_size, "cover_diag": cover_diag},
                     headers={"X-Runner-Key": os.environ.get("RUNNER_KEY", "")},
                     timeout=30,
                 )
@@ -272,7 +387,7 @@ def run_job(payload: dict) -> None:
                       "chat_id": chat_id,
                       "cover_job": payload.get("cover_job") or "",
                       "file_id": file_id, "message_id": msg["message_id"],
-                      "source_size": source_size},
+                      "source_size": source_size, "cover_diag": cover_diag},
                 headers={"X-Runner-Key": os.environ.get("RUNNER_KEY", "")},
                 timeout=30,
             )
