@@ -8179,13 +8179,19 @@ export function transformRetroCaption(html, { duration = 0, sizeBytes = 0 } = {}
 }
 
 const RETRO_KEY = 'retro:cap20261222';
-async function retroDurationFor(env, jobId) {
+async function retroDurationFor(env, draft) {
+  const jobId = draft?.jobId || '';
   if (!jobId || !env.AUTO_KEY) return null;
   try {
     const init = {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-auto-key': env.AUTO_KEY },
-      body: JSON.stringify({ job_id: jobId }),
+      // Brain drafts carry a brain jobId; the downloader record is
+      // keyed by its own job id, so film_key/nb_url ride along.
+      body: JSON.stringify({
+        job_id: jobId, film_key: draft.filmKey || '',
+        nb_url: draft.nbUrl || '', title: draft.meta?.title || draft.title || '',
+      }),
     };
     const r = env.DOWNLOADER
       ? await env.DOWNLOADER.fetch('https://internal/internal/duration', init)
@@ -8271,7 +8277,7 @@ export async function driveRetroCaption(env) {
       let duration = sanitizeDuration(draft?.duration);
       let sizeBytes = sanitizeFileSize(draft?.fileSize);
       if ((!duration || !sizeBytes) && draft?.jobId) {
-        const info = await retroDurationFor(env, draft.jobId);
+        const info = await retroDurationFor(env, draft);
         if (info) {
           duration = duration || sanitizeDuration(info.duration);
           sizeBytes = sizeBytes || sanitizeFileSize(info.file_size);
