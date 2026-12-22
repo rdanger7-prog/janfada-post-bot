@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildCaption, formatDuration, sanitizeDuration, parseDurationInput,
-  sizeTimeLine, parseCaptionFields, transformRetroCaption,
+  sizeTimeLine, parseCaptionFields, transformRetroCaption, restorePayload,
   handleInternalDraft, draftKey, hydrateDataLinks,
 } from '../worker.js';
 
@@ -172,4 +172,34 @@ test('all layouts retain independent code values and omit unknowns', () => {
     assert.ok(c.includes(sizeTimeLine(fileSize,duration)));
     if (duration) assert.equal(parseCaptionFields(c).data.duration,duration);
   }
+});
+
+test('restore legacy Telegram entities and HTML with the same stats and keyboard', () => {
+  const block = sizeTimeLine(256 * MB, 1838);
+  const inline = '📦 Size | حجم: <code>256MB</code> • ⏱️ Time | زمان: <code>30:38</code>';
+  const expected = buildCaption(shot);
+  const old = expected.replace(block, inline);
+  const plain = old.replace(/<\/?code>/g, '');
+  const captionEntities = [...old.matchAll(/<code>(.*?)<\/code>/g)].map(m => ({
+    type:'code', offset:old.slice(0,m.index).replace(/<\/?code>/g,'').length, length:m[1].length
+  }));
+  assert.equal(parseCaptionFields(plain).data.date, shot.date);
+  for (const [caption,entities] of [[plain,captionEntities],[old,[]],[expected,[]]]) {
+    const buttons = [[{text:'A',url:'https://example.com',style:'primary'}]];
+    const {payload} = restorePayload({caption,captionEntities:entities,buttons,spoiler:true,media:{type:'photo',fileId:'photo'}},'mock');
+    assert.equal(payload.caption,expected);
+    assert.equal(payload.parse_mode,'HTML');
+    assert.deepEqual(payload.reply_markup.inline_keyboard,buttons);
+    assert.equal(payload.has_spoiler,true);
+  }
+});
+test('multi-quality round trip keeps the first file size and time only once', () => {
+  const downloads = [{label:'480p',fileSize:256*MB},{label:'720p',fileSize:1200*MB}];
+  const d = hydrateDataLinks({...shot,downloads,layout:2},{links:{video:'https://example.com'}});
+  const html = buildCaption(d);
+  assert.equal(html.split('⏱️').length,2);
+  const fields = parseCaptionFields(html).data;
+  assert.equal(fields.layout,2);
+  assert.deepEqual(fields.downloads.map(q=>q.fileSize),downloads.map(q=>q.fileSize));
+  assert.equal(buildCaption(fields),html);
 });
