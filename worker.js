@@ -745,6 +745,28 @@ function decodeEntities(s) {
 
 const cleanLine = (s) => decodeEntities(s).replace(/\s+/g, ' ').trim();
 
+// NaughtyBlog re-posts carry an UPDATED marker in front of the
+// under-cover line / headline (live 2026-12-23: «UPDATED Estela Osorio
+// - Hiring A Milf For Christmas» polluted stars, label and filename,
+// and the magnet search then missed). Strip a LEADING marker only —
+// UPDATED in any case, UPDATE when shouted or separator-delimited —
+// with brackets/separators; a legitimate mid-string 'Updated' stays.
+export function stripUpdatedMarker(s) {
+  let t = String(s ?? '').trim();
+  for (let i = 0; i < 3; i++) {
+    const m = t.match(/^[\[\(\{<"'*•·]*\s*(UPDATED|UPDATE)\b([\s\]\)\}>]*\s*(?:[-–—:|•·]\s*)?)(?=\S)/i);
+    if (!m) break;
+    const token = m[1];
+    const sep = m[2] || '';
+    // 'Update Your ...' (title-case, no separator) is a real title.
+    if (/^update$/i.test(token) && token !== 'UPDATE' && !/[-–—:|•·\]\)\}]/.test(sep)) break;
+    const rest = t.slice(m[0].length).trim();
+    if (!rest) break;
+    t = rest;
+  }
+  return t;
+}
+
 function htmlToLines(html) {
   let h = String(html ?? '')
     .replace(/<script[\s\S]*?<\/script>/gi, '\n')
@@ -975,19 +997,20 @@ function labelValue(lines, labels) {
 
 const splitStars = (s) => String(s ?? '')
   .split(/\s*,\s*|\s+&\s+/)
-  .map((x) => x.trim().replace(/\.$/, '')).filter(Boolean);
+  .map((x) => stripUpdatedMarker(x.trim().replace(/\.$/, ''))).filter(Boolean);
 
 // Under-cover line: 'Star A, Star B & Star C - Title'. When the Cast line
 // is known, the left side must contain at least one cast name (rejects
 // nav/related-post lines); star order = this line's order (rule 9).
 function findUnderCoverLine(lines, castStars) {
   let best = null;
-  for (const line of lines) {
-    if (new RegExp(`^(?:${NB_LABELS}|Title|URL Source|Markdown Content)\\s*:`, 'i').test(line)) continue;
+  for (const rawLine of lines) {
+    if (new RegExp(`^(?:${NB_LABELS}|Title|URL Source|Markdown Content)\\s*:`, 'i').test(rawLine)) continue;
+    const line = stripUpdatedMarker(rawLine);
     const m = line.match(/^(.+?)\s+[-–—]\s+(.+)$/);
     if (!m) continue;
-    const left = m[1].trim();
-    const right = m[2].trim();
+    const left = stripUpdatedMarker(m[1].trim());
+    const right = stripUpdatedMarker(m[2].trim());
     if (left.length > 220 || right.length < 2 || right.length > 160) continue;
     const matched = castStars.filter((s) => left.toLowerCase().includes(s.toLowerCase())).length;
     const leftStars = splitStars(left);
@@ -996,7 +1019,7 @@ function findUnderCoverLine(lines, castStars) {
     if (castStars.length ? matched === 0 : !nameShape) continue;
     const score = matched * 10 + (nameShape ? 1 : 0);
     if (!best || score > best.score) {
-      best = { score, line, stars: leftStars, title: right };
+      best = { score, line: `${left} - ${right}`, stars: leftStars, title: right };
     }
   }
   return best;
@@ -1005,10 +1028,11 @@ function findUnderCoverLine(lines, castStars) {
 // Fallback title/studio from og:title / h1 / jina 'Title:' line:
 // 'Studio - Stars - Title' or 'Stars - Title' or 'Studio - Title'.
 function parseTitleFallback(raw, castStars) {
-  const t = cleanLine(raw)
-    .replace(/\s*[-|]\s*(naughty\s*blog.*|nablog.*)$/i, '').trim();
+  const t = stripUpdatedMarker(cleanLine(raw)
+    .replace(/\s*[-|]\s*(naughty\s*blog.*|nablog.*)$/i, '').trim());
   if (!t) return { studio: '', title: '' };
-  const parts = t.split(/\s+[-–—|]\s+/).map((p) => p.trim()).filter(Boolean);
+  const parts = t.split(/\s+[-–—|]\s+/)
+    .map((p) => stripUpdatedMarker(p.trim())).filter(Boolean);
   const hasStar = (p) => castStars.some((s) => p.toLowerCase().includes(s.toLowerCase()));
   if (parts.length >= 3) {
     return { studio: parts[0], title: parts.slice(2).join(' - ') };
@@ -1033,13 +1057,17 @@ export function computeMissing(meta, { underCover = true } = {}) {
 }
 
 export function filmFilename(stars, title, underCoverLine) {
-  let line = String(underCoverLine ?? '').trim();
+  let line = stripUpdatedMarker(String(underCoverLine ?? '').trim());
+  // A marker can also sit between stars and title in a stored line.
+  line = line.replace(/\s+[-–—]\s+(?:\[\s*)?UPDATED\b[\s\]\)]*\s*(?:[-–—:|]\s*)?/i, ' - ');
   if (!line) {
-    const names = (stars || []).map((s) => String(s).trim()).filter(Boolean);
+    const names = (stars || [])
+      .map((s) => stripUpdatedMarker(String(s).trim())).filter(Boolean);
     const starPart = names.length > 1
       ? `${names.slice(0, -1).join(', ')} & ${names.at(-1)}`
       : (names[0] || '');
-    line = [starPart, String(title ?? '').trim()].filter(Boolean).join(' - ');
+    line = [starPart, stripUpdatedMarker(String(title ?? '').trim())]
+      .filter(Boolean).join(' - ');
   }
   if (!line) return '';
   const safe = line.replace(/[\\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim();
@@ -1053,7 +1081,8 @@ export function parseNaughtyBlogPage(input, url = '') {
   const lines = isHtml ? htmlToLines(raw) : markdownToLines(raw);
 
   const siteRaw = labelValue(lines, 'Site|Studio');
-  const siteNames = siteRaw.split(',').map((s) => s.trim()).filter(Boolean);
+  const siteNames = siteRaw.split(',')
+    .map((s) => stripUpdatedMarker(s.trim())).filter(Boolean);
   let studio = '';
   let series = '';
   if (siteNames.length === 1) studio = joinSiteName(siteNames[0]);
@@ -1074,8 +1103,10 @@ export function parseNaughtyBlogPage(input, url = '') {
     : (lines.find((l) => /^Title\s*:/i.test(l))?.replace(/^Title\s*:\s*/i, '') || '');
   const fallback = parseTitleFallback(titleRaw, castStars);
 
-  const title = under?.title || fallback.title || '';
-  if (!studio && fallback.studio) studio = joinSiteName(fallback.studio);
+  const title = stripUpdatedMarker(under?.title || fallback.title || '');
+  if (!studio && fallback.studio) {
+    studio = joinSiteName(stripUpdatedMarker(fallback.studio));
+  }
   const stars = under?.stars?.length ? under.stars : castStars;
   const underCoverLine = under?.line || '';
   const coverCtx = { underCoverLine, slug: slugFromNbUrl(url) };
@@ -1396,13 +1427,18 @@ export function hydrateDataLinks(data, draft) {
   return out;
 }
 function draftDataSnapshot(draft) {
-  if (draft?.pendingPublish?.data) {
-    return hydrateDataLinks(draft.pendingPublish.data, draft);
-  }
-  if (draft?.publishData?.data) {
-    return hydrateDataLinks(draft.publishData.data, draft);
-  }
-  const meta = draft?.meta || {};
+  const cleanData = (data) => {
+    const out = hydrateDataLinks(data, draft);
+    out.studio = stripUpdatedMarker(out.studio || '');
+    out.series = stripUpdatedMarker(out.series || '');
+    out.title = stripUpdatedMarker(out.title || '');
+    out.stars = (out.stars || [])
+      .map((s) => stripUpdatedMarker(String(s).trim())).filter(Boolean);
+    return out;
+  };
+  if (draft?.pendingPublish?.data) return cleanData(draft.pendingPublish.data);
+  if (draft?.publishData?.data) return cleanData(draft.publishData.data);
+  const meta = cleanMetaFields(draft?.meta || {});
   return {
     ...freshData(),
     studio: meta.studio || '', series: meta.series || '',
@@ -3121,6 +3157,7 @@ function mergeMetaFields(base = {}, incoming = {}) {
   if (incoming.newRelease !== undefined) merged.newRelease = incoming.newRelease;
   if (incoming.spoiler !== undefined) merged.spoiler = incoming.spoiler;
   if (incoming.watermark !== undefined) merged.watermark = incoming.watermark !== false;
+  Object.assign(merged, cleanMetaFields(merged));
   merged.missing = computeMissing(merged);
   return merged;
 }
@@ -3132,6 +3169,7 @@ function fillMetaEmptyOnly(base = {}, incoming = {}) {
     merged.stars = incoming.stars;
   }
   if (merged.coverFileId) merged.coverUrl = base.coverUrl || '';
+  Object.assign(merged, cleanMetaFields(merged));
   merged.missing = computeMissing(merged);
   return merged;
 }
@@ -3161,6 +3199,31 @@ async function upsertMeta(env, { filmKey, slug, nbUrl, meta }) {
   return { rec, deduped: !!existing };
 }
 
+// Repair a stored meta whose fields absorbed the UPDATED marker
+// (pre-fix drafts): clean studio/series/title/stars/under-cover line
+// in place and rebuild a polluted filename from the cleaned fields.
+// Everything else (cover, edits, queue state) is untouched.
+export function cleanMetaFields(meta) {
+  if (!meta || typeof meta !== 'object') return meta;
+  const out = { ...meta };
+  for (const k of ['studio', 'series', 'title', 'underCoverLine']) {
+    if (typeof out[k] === 'string') out[k] = stripUpdatedMarker(out[k]);
+  }
+  if (Array.isArray(out.stars)) {
+    out.stars = out.stars
+      .map((s) => stripUpdatedMarker(String(s).trim())).filter(Boolean);
+  }
+  if (typeof out.filename === 'string' && out.filename) {
+    const cleaned = out.filename.replace(
+      /^(@Janfadaxxx\s+)[\[\(\{]*\s*UPDATED\b[\s\]\)\}>]*\s*(?:[-–—:|]\s*)?/i, '$1');
+    out.filename = cleaned !== out.filename
+      ? (filmFilename(out.stars || [], out.title || '', out.underCoverLine || '')
+        || cleaned)
+      : out.filename;
+  }
+  return out;
+}
+
 export function sanitizeMetadata(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const m = (raw.meta && typeof raw.meta === 'object') ? raw.meta : raw;
@@ -3182,6 +3245,7 @@ export function sanitizeMetadata(raw) {
     watermark: m.watermark !== false,
     wmPos: WM_POSITIONS.includes(m.wmPos) ? m.wmPos : 'tl',
   };
+  Object.assign(meta, cleanMetaFields(meta));
   if (!meta.filename) meta.filename = filmFilename(meta.stars, meta.title, meta.underCoverLine);
   meta.missing = computeMissing(meta);
   const empty = !meta.studio && !meta.title && !meta.stars.length && !meta.date && !meta.coverUrl;
@@ -3298,10 +3362,18 @@ async function syncMetaFromSession(env, userId, sess) {
   }
 }
 
-// Render (or re-render) the editable preview instantly with the
-// original cover while watermark processing (started early, native
-// dimensions, no upscale) runs in the background; when it lands the
-// preview media is swapped to the watermarked photo.
+// One clean preview for NaughtyBlog covers (Reza live 2026-12-23):
+// the preview used to appear with the low-quality Pixhost thumb and
+// swap to the HQ JPG seconds later. Now, when the HQ cover is still
+// processing, the same message shows a waiting state and the preview
+// is presented ONCE with the HQ cover. Bounded wait: 45s from cover
+// processing start (runner typically lands ~22s); on failure/timeout
+// the preview presents with the previous thumb + Persian diagnostic,
+// so posting is never blocked. A cover Reza replaces meanwhile, or
+// any newer screen, wins — the wait aborts silently.
+export const COVER_WAIT_MS = 45 * 1000;
+const COVER_WAIT_POLL_MS = 2000;
+const COVER_WAIT_TEXT = '⏳ در حال خواندن ناتی‌بلاگ و آماده‌سازی کاور باکیفیت…\nچند ثانیه صبر کن؛ پیش‌نمایش یکجا با کاور کامل میاد 👀';
 function previewOpts(sess) {
   return {
     retry: !!(sess.auto?.extractFailed || sess.auto?.nbUrl),
@@ -3315,16 +3387,16 @@ function previewOpts(sess) {
 }
 
 async function renderEditPreview(env, origin, userId, sess, opts = {}) {
-  const d = sess.data;
+  let d = sess.data;
   if(d.layout==null&&d.studio)d.layout=await opGet(env,'style:'+opNorm(d.studio),0);
   sess.step = 'edit_preview';
   sess.editFlow = true;
   sess.caption = buildCaption(d);
   sess.previewPending = false;
-  const kb = editPreviewKeyboard(d, linksComplete(d), previewOpts(sess));
-  const hasCover = !!(d.coverFileId || d.coverUrl);
-  const coverKey = coverSourceKey(d);
-  const ui = opts.ui || null;
+  let kb = editPreviewKeyboard(d, linksComplete(d), previewOpts(sess));
+  let hasCover = !!(d.coverFileId || d.coverUrl);
+  let coverKey = coverSourceKey(d);
+  let ui = opts.ui || null;
   let notice = opts.notice || '';
   if (!notice && sess.coverDiag && /Pixhost/.test(sess.coverDiag)) {
     notice = `🖼 <code>${escapeHtml(sess.coverDiag)}</code>`;
@@ -3338,6 +3410,94 @@ async function renderEditPreview(env, origin, userId, sess, opts = {}) {
       if (stored) {
         sess.watermarkPhotoId = stored;
         sess.watermarkCoverKey = coverKey;
+      }
+    }
+  }
+  // HQ cover still processing for an NB film: wait in place (bounded)
+  // instead of flashing the thumb first. Manual covers (coverFileId)
+  // and watermark-off never wait; each cover waits at most once per
+  // session, so later edit renders stay instant.
+  const proc0 = draft?.coverProcessing || sess.coverProcessing || {};
+  const hqPending = hasCover && watermarkOn(d) && !d.coverFileId
+    && !!(d.coverPixhostUrl || pixhostShowUrl(d.coverUrl || ''))
+    && !!sess.auto?.nbUrl && opts.coverWait !== false
+    && sess.coverWaitedKey !== coverKey
+    && !selectedCoverPhoto(d, draft, sess)
+    && proc0.status !== 'failed';
+  if (hqPending) {
+    const waitMs = Number(env.COVER_WAIT_MS) || COVER_WAIT_MS;
+    const pollMs = Number(env.COVER_WAIT_POLL_MS) || COVER_WAIT_POLL_MS;
+    const startedAt = proc0.startedAt || Date.now();
+    const deadline = startedAt + waitMs;
+    if (deadline > Date.now()) {
+      sess.coverWaitedKey = coverKey;
+      sess.previewPending = true;
+      const waitUi = ui || (sess.previewMsgId ? {
+        chatId: sess.chatId, messageId: sess.previewMsgId,
+        isPhoto: !!sess.previewIsPhoto,
+      } : null);
+      const waitMsg = await showText(env, sess.chatId, COVER_WAIT_TEXT, kb, waitUi)
+        .catch(() => null);
+      const waitMsgId = waitMsg?.message_id || waitUi?.messageId || null;
+      sess.previewMsgId = waitMsgId;
+      sess.previewIsPhoto = false;
+      await saveSession(env, userId, sess).catch(() => {});
+      let outcome = 'timeout';
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, pollMs));
+        const fresh = await loadSession(env, userId).catch(() => null);
+        // Reza moved on / replaced the cover / edited into a new
+        // screen: that newer state owns the chat, abort silently.
+        if (!fresh || fresh.draftJobId !== sess.draftJobId
+          || fresh.step !== 'edit_preview'
+          || coverSourceKey(fresh.data || {}) !== coverKey) {
+          return { message_id: waitMsgId, waitingAborted: true };
+        }
+        Object.assign(sess, fresh);
+        sess.coverWaitedKey = coverKey;
+        sess.previewPending = true;
+        sess.previewMsgId = waitMsgId;
+        sess.previewIsPhoto = false;
+        if (sess.draftJobId) {
+          draft = await loadDraft(env, sess.draftJobId).catch(() => draft);
+        }
+        const stored = storedCoverPhotoId(draft, sess.data)
+          || (sess.watermarkPhotoId
+            && sess.watermarkCoverKey === coverKey ? sess.watermarkPhotoId : '');
+        if (stored) {
+          sess.watermarkPhotoId = stored;
+          sess.watermarkCoverKey = coverKey;
+          outcome = 'ready';
+          break;
+        }
+        const proc = draft?.coverProcessing || sess.coverProcessing || {};
+        if (proc.status === 'failed' && proc.coverKey === coverKey) {
+          outcome = 'failed';
+          break;
+        }
+      }
+      // Present once, with Reza's latest edits and the waiting
+      // message as the in-place target.
+      d = sess.data;
+      hasCover = !!(d.coverFileId || d.coverUrl);
+      coverKey = coverSourceKey(d);
+      sess.caption = buildCaption(d);
+      sess.previewPending = false;
+      kb = editPreviewKeyboard(d, linksComplete(d), previewOpts(sess));
+      ui = waitMsgId
+        ? { chatId: sess.chatId, messageId: waitMsgId, isPhoto: false }
+        : ui;
+      if (outcome === 'failed') {
+        const err = (draft?.coverProcessing?.error
+          || sess.coverProcessing?.error || '').slice(0, 200);
+        notice = '⚠️ کاور باکیفیت آماده نشد؛ کاور قبلی رو گذاشتم تا پست گیر نکنه.'
+          + (err ? `\n🔍 <code>${escapeHtml(err)}</code>` : '');
+      } else if (outcome === 'timeout') {
+        notice = '⏳ کاور باکیفیت دیر رسید؛ فعلاً کاور قبلی رو گذاشتم و وقتی آماده شد خودش جایگزین می‌شه.';
+      }
+      if (sess.coverDiag && /Pixhost/.test(sess.coverDiag)
+        && outcome === 'ready' && !notice) {
+        notice = `🖼 <code>${escapeHtml(sess.coverDiag)}</code>`;
       }
     }
   }
@@ -4393,9 +4553,10 @@ function queueItemTitle(draft) {
 // studio name fallback. Never the film title.
 export function magnetItemLabel(draft) {
   const meta = draft?.meta || {};
-  const left = String(draft?.brainSub || meta.series || meta.studio
-    || draft?.brainCompany || '').trim();
-  const stars = (meta.stars || []).map((x) => String(x).trim()).filter(Boolean);
+  const left = stripUpdatedMarker(String(draft?.brainSub || meta.series
+    || meta.studio || draft?.brainCompany || '').trim());
+  const stars = (meta.stars || [])
+    .map((x) => stripUpdatedMarker(String(x).trim())).filter(Boolean);
   const right = stars.length > 2
     ? `${stars.slice(0, 2).join(', ')} & ${stars.length - 2} نفر دیگه`
     : stars.join(' & ');
@@ -7482,17 +7643,25 @@ async function manualNbAdd(env, origin, userId, chatId, nbUrl, opts = {}) {
     claimedBy: null, createdAt: Date.now(),
   };
   await saveDraft(env, draft);
+  // One in-place waiting message while NB is read; the queue list
+  // replaces it on the same message (no silent gap, no spam).
+  const waitMsg = await showText(env, chatId, COVER_WAIT_TEXT,
+    { inline_keyboard: [[btn('🧲 صف انتظار مگنت', 'magnet_list')]] })
+    .catch(() => null);
+  const waitUi = waitMsg?.message_id
+    ? { chatId, messageId: waitMsg.message_id, isPhoto: false } : null;
   const out = await extractMeta(env, origin, nbUrl, {
     purpose: 'manual_nb', draftJobId: jobId, userId, chatId,
   }).catch(() => null);
   if (out?.status === 'ok' && out.rec?.meta) {
-    draft.meta = out.rec.meta;
+    draft.meta = cleanMetaFields(out.rec.meta);
     draft.metaStatus = 'ok';
-    if (out.rec.meta.title) draft.title = out.rec.meta.title;
+    if (draft.meta.title) draft.title = draft.meta.title;
     await saveDraft(env, draft);
     await ensureDraftWatermark(env, origin, draft).catch(() => null);
     return showMagnetQueue(env, chatId,
-      `✅ فیلم با اطلاعات کامل رفت توی صف انتظار مگنت: <b>${escapeHtml(magnetItemLabel(draft))}</b>\nبازش کن و «🧲 دادن مگنت» رو بزن؛ دانلود خودش شروع می‌شه 👀`);
+      `✅ فیلم با اطلاعات کامل رفت توی صف انتظار مگنت: <b>${escapeHtml(magnetItemLabel(draft))}</b>\nبازش کن و «🧲 دادن مگنت» رو بزن؛ دانلود خودش شروع می‌شه 👀`,
+      null, waitUi);
   }
   if (out?.status === 'failed') {
     draft.metaStatus = 'failed';
@@ -7502,10 +7671,12 @@ async function manualNbAdd(env, origin, userId, chatId, nbUrl, opts = {}) {
     await saveDraft(env, draft);
     return showMagnetQueue(env, chatId,
       '⚠️ فیلم رفت توی صف انتظار مگنت ولی اطلاعاتش از ناتی‌بلاگ خونده نشد (کپچای سایت). ' +
-      'بازش کن؛ دکمه‌ی «🔁 تلاش دوباره خواندن ناتی‌بلاگ» هست و خودم هم هر ۳ ساعت دوباره چک می‌کنم 👀');
+      'بازش کن؛ دکمه‌ی «🔁 تلاش دوباره خواندن ناتی‌بلاگ» هست و خودم هم هر ۳ ساعت دوباره چک می‌کنم 👀',
+      null, waitUi);
   }
   return showMagnetQueue(env, chatId,
-    '⏳ فیلم رفت توی صف انتظار مگنت و دارم اطلاعاتش رو از ناتی‌بلاگ می‌خونم؛ حدود یک دقیقه دیگه آماده‌ست و خبرت می‌کنم 👀');
+    '⏳ فیلم رفت توی صف انتظار مگنت و دارم اطلاعاتش رو از ناتی‌بلاگ می‌خونم؛ حدود یک دقیقه دیگه آماده‌ست و خبرت می‌کنم 👀',
+    null, waitUi);
 }
 
 async function handleMessage(env, origin, msg, ctx) {
@@ -8195,11 +8366,19 @@ export async function handleRunnerDone(request, env) {
       };
       pending = draft.pendingPublish || null;
       await saveDraft(env, draft).catch(() => {});
-      const chatId = pending?.chatId || body.chat_id
-        || pending?.userId || body.user_id || admins(env)[0];
-      await sendWatermarkWait(env, chatId, draft.jobId, {
-        error, pending: !!pending, action: pending?.action,
-      }).catch(() => {});
+      // A preview in the bounded HQ-cover wait renders the thumb +
+      // diagnostic itself; no separate watermark-wait message.
+      const waitSess = await loadSession(env, body.user_id).catch(() => null);
+      const inCoverWait = !pending && waitSess?.previewPending
+        && waitSess.draftJobId === draft.jobId
+        && waitSess.coverWaitedKey === coverSourceKey(data);
+      if (!inCoverWait) {
+        const chatId = pending?.chatId || body.chat_id
+          || pending?.userId || body.user_id || admins(env)[0];
+        await sendWatermarkWait(env, chatId, draft.jobId, {
+          error, pending: !!pending, action: pending?.action,
+        }).catch(() => {});
+      }
     }
     const sess = await loadSession(env, body.user_id).catch(() => null);
     if (sess && (!draftJobId || draftJobId === 'manual'
