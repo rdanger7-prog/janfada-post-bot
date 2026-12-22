@@ -351,9 +351,7 @@ export function sanitizeFileSize(v) {
   const n = Math.floor(Number(v));
   return Number.isFinite(n) && n > 0 && n <= 20000000000 ? n : 0;
 }
-// Reza 2026-12-22: film duration beside size on ONE caption line
-// («📦 Size | حجم: 256MB • ⏱️ Time | زمان: 32:15»). Seconds in,
-// mm:ss out (h:mm:ss from 1h). Unknown/invalid -> '' (omitted).
+// Seconds to mm:ss or h:mm:ss. Unknown durations are omitted.
 export function sanitizeDuration(v) {
   const n = Math.floor(Number(v));
   return Number.isFinite(n) && n > 0 && n <= 86400 ? n : 0;
@@ -362,7 +360,7 @@ export function formatDuration(v) {
   const n = sanitizeDuration(v);
   if (!n) return '';
   const h = Math.floor(n / 3600), m = Math.floor((n % 3600) / 60), sec = n % 60;
-  const mm = h ? String(m).padStart(2, '0') : String(m);
+  const mm = String(m).padStart(2, '0');
   return `${h ? h + ':' : ''}${mm}:${String(sec).padStart(2, '0')}`;
 }
 // Manual duration entry: «32:15», «1:02:03», «32» (minutes), «-» clears.
@@ -377,15 +375,24 @@ export function parseDurationInput(text) {
   if (m) return sanitizeDuration(+m[1] * 60);
   return null;
 }
-// One-line size/time block. Either value may be missing; both
-// missing -> ''. Values stay <code>-copyable like the rest.
+// Keep Persian labels and independently copyable numbers on separate lines.
 export function sizeTimeLine(sizeBytes, durationSec, label = '') {
   const size = formatFileSizeMB(sizeBytes);
   const time = formatDuration(durationSec);
-  const parts = [];
-  if (size) parts.push(`📦 Size | حجم${label}: <code>${size}</code>`);
-  if (time) parts.push(`⏱️ Time | زمان: <code>${time}</code>`);
-  return parts.join(' • ');
+  const labels = [size && `📦 Size | حجم${label}:`, time && '⏱️ Time | زمان:'].filter(Boolean);
+  const values = [size, time].filter(Boolean).map(x => `<code>${x}</code>`);
+  return labels.length ? labels.join(' • ') + '\n' + values.join(' • ') : '';
+}
+
+// Normalize cached HTML without rebuilding unrelated fields or custom captions.
+export function refreshStats(html) {
+  return String(html || '').replace(/^(?:📦 Size \| حجم(?: \([^)\n]+\))?:|⏱️ Time \| زمان:)[^\n]*(?:\n(?=(?:<code>)?\d+(?:MB|:))[^\n]*)?/gm, block => {
+    const m = block.replace(/<\/?code>/g, '').match(/^(?:📦 Size \| حجم( \([^)\n]+\))?:[ \n](?:(\d+)MB(?: • )?)?)?(?:⏱️ Time \| زمان:[ \n](?:(\d+)MB • )?(\d+:[0-5]\d(?::[0-5]\d)?))?$/);
+    if (!m || (!!m[2] && !!m[3]) || (block.startsWith('📦') && !(m[2] || m[3]))) return block;
+    const duration = m[4] && parseDurationInput(m[4]);
+    if (m[4] && !duration) return block;
+    return sizeTimeLine(Number(m[2] || m[3] || 0) * 1048576, duration, m[1] || '') || block;
+  });
 }
 
 export function buildCaption(data) {
@@ -407,7 +414,7 @@ export function buildCaption(data) {
   if (!newRelease && data.date) {
     blocks.push(`📅 Date | تاریخ:\n<code>${escapeHtml(slashDate(data.date))}</code>`);
   }
-  // Size•Time on ONE line (Reza 2026-12-22). Per-quality size lines
+  // Per-quality size blocks
   // only when several downloads carry their own size (time rides on
   // the first); otherwise the single film size. Unknown = omitted.
   const sized = (data.downloads || []).filter((q) => formatFileSizeMB(q?.fileSize));
@@ -423,7 +430,13 @@ export function buildCaption(data) {
   }
   const tags = [data.studio, data.series, ...stars].map(hashtag).filter(Boolean);
   if (tags.length) blocks.push(tags.join(' '));
-  if(data.layout===1){const st=sizeTimeLine(data.fileSize||sized[0]?.fileSize,data.duration);return [data.date,data.series||data.studio,stars.join(' & '),data.title,st?st.replace(/<\/?code>/g,''):'',data.note].filter(Boolean).map(x=>escapeHtml(String(x))).join('\n')+'\n\n🆔 @Janfadaxxx';}
+  if (data.layout === 1) {
+    const short = [data.date, data.series || data.studio, stars.join(' & '), data.title]
+      .filter(Boolean).map(x => escapeHtml(String(x)));
+    short.push(...blocks.filter(x => /^(📦 Size|⏱️ Time)/.test(x)));
+    if (data.note) short.push(escapeHtml(String(data.note)));
+    return short.join('\n') + '\n\n🆔 @Janfadaxxx';
+  }
   if(data.layout===2){const n=blocks.findIndex(x=>x.startsWith('⭐'));if(n>=0)blocks.unshift(blocks.splice(n,1)[0]);}
   const caption = blocks.length ? blocks.join('\n\n') : '😈 جانفدا | Janfada';
   // Carter 2026-12-18: every caption ends with the backup channel id line.
@@ -1988,10 +2001,16 @@ export function restorePayload(snap, target) {
     video_note: 'sendVideoNote', sticker: 'sendSticker',
   }[snap.media.type];
   const field = snap.media.type;
+  /** @type {Record<string, any>} */
   const payload = { ...base, [field]: snap.media.fileId };
   if (snap.caption && !['video_note', 'sticker'].includes(snap.media.type)) {
-    payload.caption = snap.caption;
-    payload.caption_entities = cleanEntities(snap.captionEntities);
+    if (snap.caption.includes('<code>') && !snap.captionEntities?.length && /📦 Size|⏱️ Time/.test(snap.caption)) {
+      payload.caption = refreshStats(snap.caption);
+      payload.parse_mode = 'HTML';
+    } else {
+      payload.caption = snap.caption;
+      payload.caption_entities = cleanEntities(snap.captionEntities);
+    }
   }
   if (snap.spoiler && ['photo', 'video', 'animation'].includes(snap.media.type)) {
     payload.has_spoiler = true;
@@ -3393,7 +3412,7 @@ async function executeStoredPending(env, origin, draft, userId, chatId, opts = {
   }
   const photoId = selectedCoverPhoto(data, draft) || originalCoverPhoto(data);
   draft.publishData = {
-    data, caption: pending.caption || buildCaption(data),
+    data, caption: refreshStats(pending.caption) || buildCaption(data),
     spoiler: !!pending.spoiler, photoId,
   };
   if (draft.meta) draft.meta = { ...draft.meta, watermark: data.watermark !== false };
@@ -3542,7 +3561,7 @@ async function publishSession(env, origin, userId, chatId, sess, cqMessage, opts
     || originalCoverPhoto(d);
   const caption = opts.authoritative
     ? buildCaption(d)
-    : (sess.caption || captionFromMessage(cqMessage));
+    : refreshStats(sess.caption || captionFromMessage(cqMessage));
   const spoiler = opts.authoritative ? !!d.spoiler : (d.spoiler || !!cqMessage?.has_media_spoiler);
   const retryCb = opts.authoritative ? 'edit_submit' : 'publish';
   if (!caption) {
@@ -4607,7 +4626,7 @@ export async function publishQueuedDraft(env, draft, now = Date.now(), opts = {}
     const caption = ((data.fileSize && !(payload.caption || '').includes('Size | حجم'))
       || (data.duration && !(payload.caption || '').includes('Time | زمان')))
       ? buildCaption(data)
-      : (payload.caption || buildCaption(data));
+      : (refreshStats(payload.caption) || buildCaption(data));
     if (watermarkOn(data) && originalCoverPhoto(data)
       && !storedCoverPhotoId(fresh, data)) {
       const out = await ensureDraftWatermark(env, opts.origin || env.WORKER_URL || '',
@@ -5629,18 +5648,18 @@ export function parseCaptionFields(caption) {
     data.stars = coded.length ? coded
       : stars[1].split(' • ').map((x) => decodeEntities(x).trim()).filter(Boolean);
   }
-  // Size: new one-line «📦 Size | حجم: <code>256MB</code> • ⏱️ Time…»
-  // and old two-line «📦 Size | حجم:\n<code>256MB</code>» both parse.
-  const sizes = [...c.matchAll(/📦 Size \| حجم(?: \(([^)]+)\))?:[ \n]<code>(\d+)MB<\/code>/g)];
+  // Legacy size, inline pair, stacked pair and either single value.
+  const stats = refreshStats(c).replace(/<\/?code>/g, '');
+  const sizes = [...stats.matchAll(/^📦 Size \| حجم(?: \(([^)\n]+)\))?:(?: • ⏱️ Time \| زمان:)?\n(\d+)MB/gm)];
   if (sizes.length === 1 && !sizes[0][1]) {
     data.fileSize = Number(sizes[0][2]) * 1024 * 1024;
   } else if (sizes.length) {
     data.downloads = sizes.map((x) => ({
-      label: x[1] || '', fileUrl: '', directUrl: '',
+      label: decodeEntities(x[1] || ''), fileUrl: '', directUrl: '',
       fileSize: Number(x[2]) * 1024 * 1024,
     }));
   }
-  const time = c.match(/⏱️ Time \| زمان: <code>(\d+):([0-5]\d)(?::([0-5]\d))?<\/code>/);
+  const time = stats.match(/⏱️ Time \| زمان:\n(?:\d+MB • )?(\d+):([0-5]\d)(?::([0-5]\d))?/);
   if (time) {
     data.duration = time[3] !== undefined
       ? Number(time[1]) * 3600 + Number(time[2]) * 60 + Number(time[3])
@@ -5798,6 +5817,9 @@ async function loadChanEdit(env, origin, userId, chatId, parsed, ui = null) {
   let ce;
   if (draft) {
     data = draftDataSnapshot(draft);
+    const savedStats = parseCaptionFields(snap?.caption || draft.publishData?.caption).data;
+    if (!data.duration && savedStats.duration) data.duration = savedStats.duration;
+    if (!data.fileSize && savedStats.fileSize) data.fileSize = savedStats.fileSize;
     const origId = originalCoverPhoto(data);
     const wmId = draft.coverPhotoId
       || storedCoverPhotoId(draft, { ...data, watermark: true }) || '';
@@ -8143,7 +8165,7 @@ export function transformRetroCaption(html, { duration = 0, sizeBytes = 0 } = {}
   const blocks = String(html || '').split('\n\n');
   const isTitle = (b) => b.startsWith('🎬 Title');
   const isStars = (b) => b.startsWith('⭐ Porn Star');
-  const isSize = (b) => b.startsWith('📦 Size');
+  const isSize = (b) => b.startsWith('📦 Size') || b.startsWith('⏱️ Time');
   const film = blocks.some((b) => b.startsWith('🏢 Studio') || isTitle(b) || isStars(b));
   if (!film) return { caption: html, changed: false, film: false };
   const ti = blocks.findIndex(isTitle);
@@ -8152,7 +8174,7 @@ export function transformRetroCaption(html, { duration = 0, sizeBytes = 0 } = {}
     const [stars] = blocks.splice(si, 1);
     blocks.splice(ti, 0, stars);
   }
-  const dur = sanitizeDuration(duration);
+  const dur = sanitizeDuration(duration) || parseCaptionFields(html).data.duration;
   const sizeIdx = blocks.map((b, i) => (isSize(b) ? i : -1)).filter((i) => i >= 0);
   if (sizeIdx.length) {
     sizeIdx.forEach((idx, k) => {
