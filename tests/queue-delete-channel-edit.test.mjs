@@ -281,7 +281,7 @@ test('parseCaptionFields: round-trips buildCaption incl. MB size line', () => {
   assert.deepEqual(data.stars, ['Anissa Kate']);
   assert.equal(data.date, '2026-12-18');
   assert.equal(data.newRelease, true);
-  assert.match(buildCaption(data), /📦 Size \| حجم: <code>450MB<\/code>/);
+  assert.match(buildCaption(data), /📦 Size \| حجم:\n<code>450MB<\/code>/);
   assert.equal(parseCaptionFields('some foreign caption').parsed, false);
 });
 

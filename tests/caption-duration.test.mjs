@@ -1,4 +1,4 @@
-// Reza 2026-12-22: Porn Star above Title; Size•Time on ONE line.
+// Reza 2026-12-22: Porn Star above Title; Size•Time on two lines.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -12,28 +12,28 @@ const MB = 1024 * 1024;
 const shot = {
   studio: 'OyeMami', series: 'Mylf', title: 'Sienna Santana',
   stars: ['Rosy'], date: '2026-12-22', newRelease: true, note: '',
-  fileSize: 256 * MB, duration: 32 * 60 + 15, downloads: [],
+  fileSize: 256 * MB, duration: 30 * 60 + 38, downloads: [],
 };
 
-test('caption: star above title, size•time one line (screenshot fixture)', () => {
+test('caption: star above title, size•time two lines (screenshot fixture)', () => {
   const c = buildCaption(shot);
   assert.ok(c.indexOf('⭐ Porn Star') < c.indexOf('🎬 Title'));
   assert.ok(c.indexOf('🏢 Studio') < c.indexOf('⭐ Porn Star'));
-  assert.match(c, /📦 Size \| حجم: <code>256MB<\/code> • ⏱️ Time \| زمان: <code>32:15<\/code>/);
+  assert.match(c, /📦 Size \| حجم: • ⏱️ Time \| زمان:\n<code>256MB<\/code> • <code>30:38<\/code>/);
   assert.ok(c.indexOf('📦 Size') < c.indexOf('#OyeMami'));
   assert.ok(!c.includes('GB'));
 });
 
 test('duration format: mm:ss, h:mm:ss from 1h, invalid omitted', () => {
-  assert.equal(formatDuration(1935), '32:15');
+  assert.equal(formatDuration(1838), '30:38');
   assert.equal(formatDuration(3723), '1:02:03');
-  assert.equal(formatDuration(59), '0:59');
+  assert.equal(formatDuration(59), '00:59');
   assert.equal(formatDuration(3600), '1:00:00');
   assert.equal(formatDuration(0), '');
   assert.equal(formatDuration(-1), '');
   assert.equal(formatDuration('x'), '');
   assert.equal(sanitizeDuration(999999), 0);
-  assert.equal(parseDurationInput('32:15'), 1935);
+  assert.equal(parseDurationInput('30:38'), 1838);
   assert.equal(parseDurationInput('1:02:03'), 3723);
   assert.equal(parseDurationInput('32'), 1920);
   assert.equal(parseDurationInput('-'), 0);
@@ -41,11 +41,11 @@ test('duration format: mm:ss, h:mm:ss from 1h, invalid omitted', () => {
 });
 
 test('size/time line: only one known, neither known', () => {
-  assert.equal(sizeTimeLine(256 * MB, 0), '📦 Size | حجم: <code>256MB</code>');
-  assert.equal(sizeTimeLine(0, 1935), '⏱️ Time | زمان: <code>32:15</code>');
+  assert.equal(sizeTimeLine(256 * MB, 0), '📦 Size | حجم:\n<code>256MB</code>');
+  assert.equal(sizeTimeLine(0, 1838), '⏱️ Time | زمان:\n<code>30:38</code>');
   assert.equal(sizeTimeLine(0, 0), '');
   const timeOnly = buildCaption({ ...shot, fileSize: 0 });
-  assert.match(timeOnly, /⏱️ Time \| زمان: <code>32:15<\/code>/);
+  assert.match(timeOnly, /⏱️ Time \| زمان:\n<code>30:38<\/code>/);
   assert.ok(!timeOnly.includes('Size | حجم'));
   const neither = buildCaption({ ...shot, fileSize: 0, duration: 0 });
   assert.ok(!neither.includes('Size | حجم') && !neither.includes('Time | زمان'));
@@ -58,7 +58,7 @@ test('parser: new format round-trip + old format (title first, two-line size)', 
   assert.deepEqual(rt.data.stars, ['Rosy']);
   assert.equal(rt.data.title, 'Sienna Santana');
   assert.equal(rt.data.fileSize, 256 * MB);
-  assert.equal(rt.data.duration, 1935);
+  assert.equal(rt.data.duration, 1838);
   const old = [
     '📅 <code>2026/12/22</code>', '🔥 New Release | فیلم جدید',
     '🏢 Studio | شرکت:\n<code>OyeMami</code> • <code>Mylf</code>',
@@ -80,7 +80,7 @@ test('parser: new format round-trip + old format (title first, two-line size)', 
   assert.equal(pp.data.title, 'Sienna Santana');
 });
 
-test('retro transform: reorder + one line, idempotent, non-film untouched', () => {
+test('retro transform: reorder + two lines, idempotent, non-film untouched', () => {
   const old = [
     '📅 <code>2026/12/22</code>', '🔥 New Release | فیلم جدید',
     '🏢 Studio | شرکت:\n<code>OyeMami</code> • <code>Mylf</code>',
@@ -89,25 +89,25 @@ test('retro transform: reorder + one line, idempotent, non-film untouched', () =
     '📦 Size | حجم:\n<code>256MB</code>',
     '#OyeMami #Mylf #Rosy', '🆔 @Janfadaxxx',
   ].join('\n\n');
-  const out = transformRetroCaption(old, { duration: 1935, sizeBytes: 268907758 });
+  const out = transformRetroCaption(old, { duration: 1838, sizeBytes: 268907758 });
   assert.equal(out.changed, true);
   assert.ok(out.caption.indexOf('⭐ Porn Star') < out.caption.indexOf('🎬 Title'));
-  assert.match(out.caption, /📦 Size \| حجم: <code>256MB<\/code> • ⏱️ Time \| زمان: <code>32:15<\/code>/);
-  const again = transformRetroCaption(out.caption, { duration: 1935, sizeBytes: 268907758 });
+  assert.match(out.caption, /📦 Size \| حجم: • ⏱️ Time \| زمان:\n<code>256MB<\/code> • <code>30:38<\/code>/);
+  const again = transformRetroCaption(out.caption, { duration: 1838, sizeBytes: 268907758 });
   assert.equal(again.changed, false);
-  // no duration known: reorder + one-line size only, no invented time
+  // no duration known: reorder + two-line size only, no invented time
   const noDur = transformRetroCaption(old, {});
-  assert.match(noDur.caption, /📦 Size \| حجم: <code>256MB<\/code>/);
+  assert.match(noDur.caption, /📦 Size \| حجم:\n<code>256MB<\/code>/);
   assert.ok(!noDur.caption.includes('Time | زمان'));
   // welcome/pinned post untouched
   const welcome = '📌 به جانفدا خوش اومدی! 🔥\n\n✅ همه‌چیز رایگانه';
-  const w = transformRetroCaption(welcome, { duration: 1935, sizeBytes: 256 * MB });
+  const w = transformRetroCaption(welcome, { duration: 1838, sizeBytes: 256 * MB });
   assert.equal(w.changed, false);
   assert.equal(w.caption, welcome);
   // no size block yet: insert size•time before hashtags
   const noSize = old.replace('\n\n📦 Size | حجم:\n<code>256MB</code>', '');
   const ins = transformRetroCaption(noSize, { duration: 3723, sizeBytes: 450 * MB });
-  assert.match(ins.caption, /📦 Size \| حجم: <code>450MB<\/code> • ⏱️ Time \| زمان: <code>1:02:03<\/code>\n\n#OyeMami/);
+  assert.match(ins.caption, /📦 Size \| حجم: • ⏱️ Time \| زمان:\n<code>450MB<\/code> • <code>1:02:03<\/code>\n\n#OyeMami/);
 });
 
 test('intake: file_duration lands on draft + hydrate', async () => {
@@ -143,15 +143,33 @@ test('intake: file_duration lands on draft + hydrate', async () => {
   try {
     let r = await handleInternalDraft(req({
       job_id: 'jobdur1', links, title: 'Sienna Santana',
-      file_size: 256 * MB, file_duration: 1935,
+      file_size: 256 * MB, file_duration: 1838,
     }), env, 'https://example.workers.dev');
     assert.equal(r.status, 200);
   } finally { globalThis.fetch = realFetch; }
   const draft = JSON.parse(store.get(draftKey('jobdur1')));
   assert.equal(draft.fileSize, 256 * MB);
-  assert.equal(draft.duration, 1935);
+  assert.equal(draft.duration, 1838);
   const data = hydrateDataLinks({}, draft);
-  assert.equal(data.duration, 1935);
+  assert.equal(data.duration, 1838);
   assert.match(buildCaption({ ...shot, fileSize: data.fileSize, duration: data.duration }),
-    /256MB<\/code> • ⏱️ Time/);
+    /⏱️ Time \| زمان:\n<code>256MB<\/code> • <code>30:38<\/code>/);
+});
+
+test('legacy inline and stacked stats preserve duration and size with or without entities', () => {
+  const block = sizeTimeLine(256 * MB, 1838);
+  const inline = '📦 Size | حجم: <code>256MB</code> • ⏱️ Time | زمان: <code>30:38</code>';
+  for (const html of [block, inline]) for (const x of [html, html.replace(/<\/?code>/g, '')]) {
+    const { data } = parseCaptionFields(buildCaption(shot).replace(block, x));
+    assert.deepEqual([data.fileSize, data.duration], [256 * MB, 1838]);
+  }
+});
+test('all layouts retain independent code values and omit unknowns', () => {
+  for (const layout of [0,1,2]) for (const [fileSize,duration] of [[256*MB,1838],[0,59],[256*MB,0],[0,0]]) {
+    const c = buildCaption({...shot,layout,fileSize,duration});
+    assert.equal(c.includes('📦 Size'),!!fileSize);
+    assert.equal(c.includes('⏱️ Time'),!!duration);
+    assert.ok(c.includes(sizeTimeLine(fileSize,duration)));
+    if (duration) assert.equal(parseCaptionFields(c).data.duration,duration);
+  }
 });
