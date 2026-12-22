@@ -1333,6 +1333,7 @@ export function hydrateDataLinks(data, draft) {
     out.qualityMode = out.qualityMode || 'single';
     out.downloads = [{
       label: d0.label || draft?.label || '',
+      ...(sanitizeFileSize(d0.fileSize) ? { fileSize: sanitizeFileSize(d0.fileSize) } : {}),
       fileUrl: links.video || d0.fileUrl || d0.url || '',
       directUrl: links.direct || d0.directUrl || '',
     }, ...(out.downloads || []).slice(1)];
@@ -2004,8 +2005,16 @@ export function restorePayload(snap, target) {
   /** @type {Record<string, any>} */
   const payload = { ...base, [field]: snap.media.fileId };
   if (snap.caption && !['video_note', 'sticker'].includes(snap.media.type)) {
-    if (snap.caption.includes('<code>') && !snap.captionEntities?.length && /📦 Size|⏱️ Time/.test(snap.caption)) {
-      payload.caption = refreshStats(snap.caption);
+    // Bot snapshots may contain HTML, or plain text with Telegram entities.
+    const htmlSource = snap.caption.includes('<code>') && !snap.captionEntities?.length;
+    const knownEntities = (snap.captionEntities || []).every(e =>
+      ['code','hashtag','mention','url','bold','italic','underline','strikethrough','spoiler','text_link'].includes(e.type));
+    const statsBlock = /^(?:📦 Size \| حجم|⏱️ Time \| زمان):?/m.test(snap.caption);
+    if (statsBlock && (htmlSource || knownEntities)) {
+      const html = htmlSource ? snap.caption : captionFromMessage({
+        caption: snap.caption, caption_entities: snap.captionEntities || [],
+      });
+      payload.caption = refreshStats(html);
       payload.parse_mode = 'HTML';
     } else {
       payload.caption = snap.caption;
@@ -5630,7 +5639,7 @@ export function parseCaptionFields(caption) {
   const c = String(caption || '');
   const data = { ...freshData(), downloads: [] };
   data.newRelease = c.includes('🔥 New Release');
-  const date = c.match(/📅 (?:<code>|Date \| تاریخ:\n<code>)(\d{4})\/(\d{2})\/(\d{2})<\/code>/);
+  const date = c.match(/📅 (?:Date \| تاریخ:\n)?(?:<code>)?(\d{4})\/(\d{2})\/(\d{2})(?:<\/code>)?(?=\n|$)/);
   if (date) data.date = `${date[1]}-${date[2]}-${date[3]}`;
   const note = c.match(/📌 Note \| نکته: ([^\n]+)/);
   if (note) data.note = decodeEntities(note[1]).trim();
@@ -5665,6 +5674,7 @@ export function parseCaptionFields(caption) {
       ? Number(time[1]) * 3600 + Number(time[2]) * 60 + Number(time[3])
       : Number(time[1]) * 60 + Number(time[2]);
   }
+  if (stars && studio && stars.index < studio.index) data.layout = 2;
   const parsed = !!(data.studio || data.title || data.stars.length);
   return { parsed, data };
 }
