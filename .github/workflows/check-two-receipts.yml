@@ -1,0 +1,85 @@
+name: Check Two Receipts
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency: janfada-report-maintenance
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check existing receipts without intake
+        env:
+          CF: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import {appendFileSync} from 'node:fs';
+          import {spawnSync} from 'node:child_process';
+          import assert from 'node:assert/strict';
+          const {CF,ACCOUNT,TARGET,GITHUB_STEP_SUMMARY}=process.env;
+          const note=s=>appendFileSync(GITHUB_STEP_SUMMARY,s+'\n\n');
+          let stage='credentials';
+          function check(ok,label){stage=label;if(!ok)throw Error('check')}
+          const base='https://api.cloudflare.com/client/v4/accounts/'+ACCOUNT+'/workers/scripts/janfada-post-bot';
+          async function api(path,body,raw=false){
+           stage='Cloudflare '+path.split('/')[1];
+           const r=await fetch(base+path,{headers:{Authorization:'Bearer '+CF,...(typeof body==='string'?{'Content-Type':'application/json'}:{})},method:body?'POST':'GET',body,redirect:'error',signal:AbortSignal.timeout(20000)});
+           if(raw&&r.ok)return r;
+           const j=await r.json();
+           if(!j.success||!r.ok){note(stage+' HTTP '+r.status+' code '+Number(j.errors?.[0]?.code));throw Error()}
+           return j.result;
+          }
+          async function active(){const a=(await api('/deployments')).deployments[0].versions;check(a.length===1&&a[0].percentage===100,'single deployment');return a[0].version_id}
+          async function source(){const r=await api('/content/v2',undefined,true);if(!r.headers.get('content-type')?.includes('multipart'))return ['worker.js',await r.text()];const parts=[...await r.formData()].filter(([k])=>k!=='metadata');check(parts.length===1,'single module');const [name,val]=parts[0];return [name,typeof val==='string'?val:await val.text()]}
+          const deploy=id=>api('/deployments',JSON.stringify({strategy:'percentage',versions:[{version_id:id,percentage:100}]}));
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          async function run(){
+           check(CF&&/^[a-f0-9]{32}$/i.test(ACCOUNT),'credentials');
+           const old=await active();note('Rollback / current: '+old);
+           const [name,live]=await source();const before=await api('/versions/'+old);const meta=before.resources;
+           const bindings=b=>b.map(x=>x.type+':'+x.name).sort().join('|');
+           const b=meta.bindings;const types=[...new Set(b.map(x=>x.type))];
+           note('Bindings '+b.length+' / '+types.join(', ')+' / source chars '+live.length);
+           const schedules=async()=>JSON.stringify((await api('/schedules')).schedules.map(s=>s.cron).sort());
+           const cron=await schedules();note('Schedules '+cron);
+           const health=async()=>{const u=b.find(x=>x.name==='WORKER_URL')?.text||'https://janfada-post-bot.r-danger7.workers.dev';check(/^https:\/\/janfada-post-bot\.[a-z0-9-]+\.workers\.dev\/?$/.test(u),'health host');return (await (await fetch(new URL('/health',u),{redirect:'error',signal:AbortSignal.timeout(6000)})).text()).trim()==='ok'};
+           check(old==='be5f21b2-7ecd-47d8-ad3d-ecf0843ffd8b'&&live.includes('async function rssReport10('),'expected release');
+           check(await health(),'baseline health');
+           const enabled=(await api('/subdomain')).previews_enabled;note('Preview enabled '+!!enabled);
+           check(enabled,'preview disabled');
+           const nonce=crypto.randomUUID()+crypto.randomUUID();
+           const path='/__check/'+nonce;
+           const target="if (url.pathname === '/health') return new Response('ok');";
+           check(live.split(target).length===2,'anchor');
+           const code=live.replace(target,()=>target+"\nif(request.method==='GET'&&url.pathname==='"+path+"'&&Date.now()<"+(Date.now()+120000)+")return await checkTwo(env);")+"\n"+"async function checkTwo(env){\n const db=env.POSTBOT_DB;\n const rows=(await db.prepare(\"SELECT value FROM kv_store WHERE key GLOB 'draft:*' AND (expires_at IS NULL OR expires_at>?) AND (lower(value) LIKE '%paige%' OR lower(value) LIKE '%melons%')\").bind(Date.now()).all()).results;\n const clean=s=>String(s).toLowerCase().replace(/[^a-z0-9]/g,'');\n const out=[];\n for(const pair of [['roccosiffredi','sashapaige'],['bigcockbully','melonymelons']]){\n  const matches=rows.map(r=>JSON.parse(r.value)).filter(d=>pair.every(k=>clean(magnetItemLabel(d)).includes(k)));\n  if(matches.length!==1){out.push({matches:matches.length});continue}\n  const d=matches[0];\n  const rec=await db.prepare('SELECT state,stamp,hash FROM rss5_jobs WHERE film=?').bind(d.filmKey).first();\n  const res=await env.DOWNLOADER.fetch('https://internal/internal/rss-busy',{method:'POST',headers:{'content-type':'application/json','x-auto-key':env.AUTO_KEY},body:JSON.stringify({film_key:d.filmKey,nb_url:d.nbUrl,hash:rec?.hash})});\n  const busy=await res.json();\n  const report=await rssReport10(env,d,{total:1,failed:1},Date.now());\n  out.push({matches:1,waiting:!!isWaitingMagnet(d),eligible:!!rssEligible9(d),given:!!d.magnetGivenAt,video:!!d.links?.video,receipt:rec?.state||'absent',busy:res.ok&&busy.ok?busy.busy:null,report:report.split(' ')[0],date:rec?Number(rec.stamp):0});\n }\n return Response.json(out, {headers:{'Cache-Control':'no-store'}});\n}";
+           check(spawnSync('node',['--input-type=module','--check'],{input:code,env:{PATH:process.env.PATH}}).status===0,'syntax');
+           const form=new FormData();
+           const runtime=r=>[r.script_runtime,r.script,r].find(x=>x?.compatibility_date);
+           const opts=runtime(meta)||await api('/settings');note('Compatibility date '+opts.compatibility_date);
+           check(opts.compatibility_date&&b.length&&types.includes('secret_text')&&types.includes('d1'),'settings');
+           form.set('metadata',JSON.stringify({main_module:name,keep_bindings:types,compatibility_date:opts.compatibility_date,compatibility_flags:opts.compatibility_flags||[],annotations:{'workers/message':'Preview only - two receipt checks - do not deploy'}}));
+           form.set(name,new Blob([code],{type:'application/javascript+module'}),name);
+           const id=(await api('/versions',form)).id;note('Candidate: '+id);
+           const after=(await api('/versions/'+id)).resources;
+           check(bindings(b)===bindings(after.bindings)&&(!runtime(after)||runtime(after).compatibility_date===opts.compatibility_date),'candidate bindings');
+           check(await active()===old&&await schedules()===cron,'preflight');
+           const host=new URL(b.find(x=>x.name==='WORKER_URL')?.text||'https://janfada-post-bot.r-danger7.workers.dev').host;
+           const url='https://'+id.slice(0,8)+'-'+host+path;
+           stage='preview';let data;
+           for(let i=0;i<4;i++){
+           await sleep(4000);const r=await fetch(url,{redirect:'manual',signal:AbortSignal.timeout(9000)});note('Preview HTTP '+r.status);if(r.ok&&r.headers.get('content-type')?.includes('application/json')){data=await r.json();break}if([401,403].includes(r.status))break;
+           }
+           check(Array.isArray(data)&&data.length===2,'preview response');
+           for(const [i,o] of data.entries()){
+           const fields=['waiting','eligible','given','video','busy'].map(k=>k+'='+ (typeof o[k]==='boolean'?o[k]:'unknown'));
+           const state=['accepted','review','absent','sending'].includes(o.receipt)?o.receipt:'unknown';
+           const status=['⚠️','📦','✅','⏳'].includes(o.report)?o.report:'other';
+           note('Item '+(i+1)+' matches '+Number(o.matches)+' '+fields.join(' ')+' receipt='+state+' report='+status+' timestamp='+Number(o.date));
+           }
+           check(await active()===old&&await health(),'unchanged');note('Production unchanged, health OK. No intake call.');
+          }
+          run().catch(()=>{note('Stopped: '+stage);process.exitCode=1});
+          JS
