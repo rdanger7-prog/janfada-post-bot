@@ -12,7 +12,7 @@ jobs:
   check:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 24
+    timeout-minutes: 54
     steps:
       - name: Check and repair downloader
         env:
@@ -57,13 +57,10 @@ jobs:
            note('Base health '+await health());
            for(const a of ['function progressButtons','async handleOutputTap','async handleInternalIntake','async startFixOutput','async failFixOutput','async retryAllInternal','async handleUpdate'])note(a+' offset '+live.indexOf(a));
            note('Module count check '+(live.includes('export default')?'source':'bundled'));
-          check(old==='0ad0cf15-de85-41c1-a27f-0ce947991352'&&live.includes('stopLink(cq,')&&live.includes('/internal/rss-busy'),'baseline');
+          check(old==='2dc6cdf8-1807-49db-bc02-c9f9e79237d7'&&live.includes('stopLink(cq,')&&live.includes('/internal/rss-busy'),'baseline');
            const token=crypto.randomUUID()+crypto.randomUUID();const digest=crypto.createHash?crypto.createHash('sha256').update(token).digest('hex'):Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(token))).toString('hex');
-           const authCheck="if(url.pathname==='/internal/link-check'&&request.method==='POST'&&Date.now()<EXPIRY){\n const token=request.headers.get('x-check')||'';\n const sum=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(token))),v=>v.toString(16).padStart(2,'0')).join('');\n if(sum!=='DIGEST')return new Response('',{status:403});\n const candidates=this.recoveryItems().filter(r=>['2c0a7fff41e9','fd48bd83ca03'].includes(r.jobId)&&String(r.chatId)===String(this.env.ADMIN_ID)&&r.film_key&&r.outputs?.video_file_id&&r.outputs?.screenshot_msg_id&&r.outputs?.teaser_msg_id);\n const pending=candidates.filter(r=>this.linkPending(r)&&r.status==='error');\n if(request.headers.get('x-action')==='repair'&&pending.length===1){const r=pending[0];\n if(!this.getJSON('repair27:'+r.jobId,null)&&!r.fix&&!r.retry_job_id&&!r.fix_queue?.length&&![...this.jobs.values()].some(j=>j.id===r.jobId||j.fix_for===r.jobId||j.retry_for===r.jobId||j.film_key===r.film_key)){\n this.setJSON('repair27:'+r.jobId,{attempted:true});const attempt=await this.startFixOutput(r,'direct');return Response.json([{started:!!attempt.ok,already:!!attempt.already}]);}}\n return Response.json(candidates.map(r=>({pending:this.linkPending(r),active:!!(r.fix&&this.jobs.has(r.fix.job_id)),link:!!r.outputs.direct_url,message:!!r.outputs.direct_msg_id,done:r.status==='done',error:r.status==='error',attempted:!!this.getJSON('repair27:'+r.jobId,null)})));}\n".replace('EXPIRY',String(Date.now()+1500000)).replace('DIGEST',digest);
-           const a=live.indexOf("if(url.pathname==='/internal/link-check'");const z=live.indexOf("if(url.pathname==='/internal/rss-busy'",a);check(a>0&&z>a&&z-a<4000,'diagnostic anchor');
-           const clean=live.slice(0,a)+live.slice(z);
-           const code=live.slice(0,a)+authCheck+live.slice(z);
-           for(const c of [clean,code])check(spawnSync('node',['--input-type=module','--check'],{input:c,env:{PATH:process.env.PATH}}).status===0,'syntax');
+           const authCheck="if(url.pathname==='/internal/link-check'&&request.method==='POST'&&Date.now()<EXPIRY){\n const token=request.headers.get('x-check')||'';\n const sum=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(token))),v=>v.toString(16).padStart(2,'0')).join('');\n if(sum!=='DIGEST')return new Response('',{status:403});\n const r=this.recoveryItems().find(r=>this.getJSON('repair27:'+r.jobId,null));if(!r)return Response.json([]);\n const j=r.fix&&this.jobs.get(r.fix.job_id),p=r.prog?.direct||{};\n const err=String(r.error||'');\n return Response.json([{active:!!j,heartbeatSeconds:j?Math.floor((Date.now()-j.hb)/1000):null,sizeMB:Math.round((r.outputs.video_size||0)/1048576),upload:String(p.stage).includes('آپلود'),pct:Number(p.pct),link:!!r.outputs.direct_url,message:!!r.outputs.direct_msg_id,done:r.status==='done',code:['sendDocument','getFile','Timeout','timeout','write','expired','Bad Request','قطع شد','429','connection','413','400','خطا','لینک مستقیم','ناموفق'].filter(x=>err.includes(x))}]);}\n".replace('EXPIRY',String(Date.now()+3500000)).replace('DIGEST',digest);
+           const clean=live;const target="if(url.pathname==='/internal/rss-busy'";check(clean.split(target).length===2,'anchor');const code=live.replace(target,()=>authCheck+target);check(spawnSync('node',['--input-type=module','--check'],{input:code,env:{PATH:process.env.PATH}}).status===0,'syntax');
            stage='mock tests';
            const messages=[];const tg=(_,m,p)=>messages.push(p.text);
            class Test {  recoveryItems(){return Object.keys(this.kv).filter(k=>k.startsWith('auto:')).map(k=>this.getJSON(k,null)).filter(Boolean)}
@@ -107,12 +104,8 @@ jobs:
            }catch(e){note('Postcheck failed: '+stage);if(await active()===id){await deploy(old);note('Rollback requested: '+old)}throw e}
            const query=async action=>{const rr=await fetch('https://tg-dl-bot.r-danger7.workers.dev/internal/link-check',{method:'POST',headers:{'x-check':token,'x-action':action},redirect:'error',signal:AbortSignal.timeout(30000)});check(rr.ok,'receipt '+rr.status);const rows=await rr.json();check(Array.isArray(rows),'receipts');return rows};
            try{
-           const initial=await query('status');note('Before '+JSON.stringify(initial));
-           if(initial.filter(r=>r.pending&&r.error&&!r.active).length===1&&!initial.some(r=>r.active)){
-           const triggered=await query('repair');note('Repair '+JSON.stringify(triggered));
-           if(triggered.some(r=>r.started)){
-           for(let i=0;i<42;i++){await sleep(25000);const rows=await query('status');const rec=rows.find(r=>r.attempted);if(!rec||rec.done||(!rec.active&&rec.error&&!rec.link)||i===41){note('Final '+JSON.stringify(rows));break}if(i%4===0)console.log('Archive only: active='+rec.active+' direct='+rec.link)}
-           }
+           for(let n=0;n<94;n++){
+           const rows=await query('status');const rec=rows[0];console.log('Check result '+JSON.stringify(rec));if(!rec||rec.done||(!rec.active&&!rec.link)||n===93){note('Final '+JSON.stringify(rows));break}await sleep(30000);
            }
            }finally{
            check(await active()===id&&(await source())[1]===code,'cleanup lock');
