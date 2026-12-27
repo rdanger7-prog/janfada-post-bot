@@ -1,0 +1,63 @@
+name: Downloader Recovery
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Active version UUID to patch (empty for audit only)
+        required: false
+        type: string
+permissions: {}
+concurrency: downloader-recovery
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check and repair downloader
+        env:
+          CF: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TARGET: ${{ inputs.version }}
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import {appendFileSync} from 'node:fs';
+          import {spawnSync} from 'node:child_process';
+          import assert from 'node:assert/strict';
+          const {CF,ACCOUNT,TARGET,GITHUB_STEP_SUMMARY}=process.env;
+          const note=s=>appendFileSync(GITHUB_STEP_SUMMARY,s+'\n\n');
+          let stage='credentials';
+          function check(ok,label){stage=label;if(!ok)throw Error('check')}
+          const base='https://api.cloudflare.com/client/v4/accounts/'+ACCOUNT+'/workers/scripts/tg-dl-bot';
+          async function api(path,body,raw=false){
+           stage='Cloudflare '+path.split('/')[1];
+           const r=await fetch(base+path,{headers:{Authorization:'Bearer '+CF,...(typeof body==='string'?{'Content-Type':'application/json'}:{})},method:body?'POST':'GET',body,redirect:'error',signal:AbortSignal.timeout(20000)});
+           if(raw&&r.ok)return r;
+           const j=await r.json();
+           if(!j.success||!r.ok){note(stage+' HTTP '+r.status+' code '+Number(j.errors?.[0]?.code));throw Error()}
+           return j.result;
+          }
+          async function active(){const a=(await api('/deployments')).deployments[0].versions;check(a.length===1&&a[0].percentage===100,'single deployment');return a[0].version_id}
+          async function source(){const r=await api('/content/v2',undefined,true);if(!r.headers.get('content-type')?.includes('multipart'))return ['worker.js',await r.text()];const parts=[...await r.formData()].filter(([k])=>k!=='metadata');check(parts.length===1,'single module');const [name,val]=parts[0];return [name,typeof val==='string'?val:await val.text()]}
+          const deploy=id=>api('/deployments',JSON.stringify({strategy:'percentage',versions:[{version_id:id,percentage:100}]}));
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          async function run(){
+           check(CF&&/^[a-f0-9]{32}$/i.test(ACCOUNT),'credentials');
+           const old=await active();note('Rollback / current: '+old);
+           const [name,live]=await source();const before=await api('/versions/'+old);const meta=before.resources;
+           const bindings=b=>b.map(x=>x.type+':'+x.name).sort().join('|');
+           const b=meta.bindings;const types=[...new Set(b.map(x=>x.type))];
+           note('Bindings '+b.length+' / '+types.join(', ')+' / source chars '+live.length);
+           const schedules=async()=>JSON.stringify((await api('/schedules')).schedules.map(s=>s.cron).sort());
+           const cron=await schedules();note('Schedules '+cron);
+           const health=async()=> (await (await fetch('https://tg-dl-bot.r-danger7.workers.dev/',{redirect:'error'})).text()).includes('Telegram Downloader');
+           const flags=['progressButtons','handleOutputTap','failFixOutput','rss-busy','rssBusy','auto_retry:','async fetch(request)','/internal/intake','retryAllInternal','class BotDO','__name','fixout','rss_guard','/internal/duration'];
+           note('Present '+flags.filter(k=>live.includes(k)).join(', '));note('DO '+b.filter(x=>x.type==='durable_object_namespace').map(x=>x.name).join(','));
+           note('Base health '+await health());
+           for(const a of ['function progressButtons','async handleOutputTap','async handleInternalIntake','async startFixOutput','async failFixOutput','async retryAllInternal','async handleUpdate'])note(a+' offset '+live.indexOf(a));
+           note('Module count check '+(live.includes('export default')?'source':'bundled'));
+          
+          }
+          run().catch(()=>{note('Stopped: '+stage);process.exitCode=1});
+          JS
