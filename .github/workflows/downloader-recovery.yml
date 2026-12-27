@@ -57,7 +57,67 @@ jobs:
            note('Base health '+await health());
            for(const a of ['function progressButtons','async handleOutputTap','async handleInternalIntake','async startFixOutput','async failFixOutput','async retryAllInternal','async handleUpdate'])note(a+' offset '+live.indexOf(a));
            note('Module count check '+(live.includes('export default')?'source':'bundled'));
+          check(old==='a64174ba-8afb-4b24-952f-458c55f6e321','target');
+           check(!live.includes('stopLink(cq,')&&!live.includes('/internal/rss-busy'),'baseline');
+           let code=live;
+           let seq=0;function edit(a,t){check(code.split(a).length===2,'anchor '+(++seq));code=code.replace(a,()=>t)}
+           function insert(a,t){edit(a,t+'\n'+a)}
+           const token=crypto.randomUUID()+crypto.randomUUID();const digest=crypto.createHash?crypto.createHash('sha256').update(token).digest('hex'):Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(token))).toString('hex');
+           const authCheck="if(url.pathname==='/internal/link-check'&&request.method==='POST'&&Date.now()<EXPIRY){\n const token=request.headers.get('x-check')||'';\n const sum=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(token))),v=>v.toString(16).padStart(2,'0')).join('');\n if(sum!=='DIGEST')return new Response('',{status:403});\n return Response.json(this.recoveryItems().filter(r=>r.outputs?.video_msg_id&&r.outputs.screenshot_msg_id&&r.outputs.teaser_msg_id).sort((a,b)=>b.updated-a.updated).slice(0,3).map(r=>{\n const err=[r.error,r.outputs.direct_msg_error,JSON.stringify(r.outputs.diagnostics)].join(' ');\n return {pending:this.linkPending(r),link:!!r.outputs.direct_url,active:!!(r.fix&&this.jobs.has(r.fix.job_id)),file:!!r.outputs.video_file_id,film:!!r.film_key,done:r.status==='done',code:['429','timeout','timed out','too many','getFile','sendDocument','FILE_REFERENCE','expired','chat not found','forbidden','file is too big','Bad Request','قطع شد','ذخیره‌سازی','منقضی','Flood','network','502','503','504','connection','413','file name too long','400','401','403','404','write','disk'].filter(x=>err.toLowerCase().includes(x.toLowerCase()))}\n }));}\n".replace('EXPIRY',String(Date.now()+180000)).replace('DIGEST',digest);
+           insert('async handleInternalIntake(request) {',"  recoveryItems(){return Object.keys(this.kv).filter(k=>k.startsWith('auto:')).map(k=>this.getJSON(k,null)).filter(Boolean)}\n  linkPending(r){return !!(r&&r.outputs?.video_msg_id&&r.outputs.screenshot_msg_id&&r.outputs.teaser_msg_id&&!r.outputs.direct_url&&['error','awaiting_outputs','retrying'].includes(r.status))}\n  recoveryRows(){return this.recoveryItems().filter(r=>this.linkPending(r)&&String(r.chatId)===String(this.env.ADMIN_ID)).sort((a,b)=>b.updated-a.updated).slice(0,8).map(r=>[{text:'🔗 '+String(r.title||r.jobId).slice(0,34),callback_data:'out:'+r.jobId+':direct'},{text:'❌ لغو',callback_data:'stoplink:'+r.jobId}])}\n  rssBusy(k,n,h){\n    const same=j=>j&&(j.film_key===k||(n&&n===j.nb_url)||(h&&String(j.url||j.job_spec?.url||'').toLowerCase().includes('btih:'+h)));\n    for(const j of this.jobs.values())if(same(j)||j.fix_for&&same(this.loadAuto(j.fix_for))||j.retry_for&&same(this.loadAuto(j.retry_for)))return true;\n    return this.recoveryItems().some(r=>same(r)&&r.status!=='cancelled'&&(this.linkPending(r)||r.fix||['pending','running','done','awaiting_outputs','retrying'].includes(r.status)))\n  }\n  async stopLink(cq,id){\n    const answer=text=>tg(this.env,'answerCallbackQuery',{callback_query_id:cq.id,text,show_alert:true});\n    if(!this.isAdmin(String(cq.from.id)))return answer('فقط مدیر');\n    const r=this.loadAuto(id);\n    if(!this.linkPending(r)||String(r.chatId)!==String(cq.message.chat.id))return answer('این کار دیگر در انتظار لینک نیست.');\n    if([...this.jobs.values()].some(j=>j.id===id||j.retry_for===id||j.fix_for===id)||this.linkLocks?.has(id))return answer('پردازش فعال است. ابتدا لغو روی پیام پیشرفت را بزن و بعد لغو لینک را بزن.');\n    r.status='cancelled';r.fix=null;r.fix_queue=[];r.retry_job_id='';r.error='لغو توسط مدیر';this.saveAuto(r);\n    return answer('لغو شد. سه خروجی حفظ شد. دریافت مگنت فوری را در جانفدا پست بزن.');\n  }\n");
+           insert('if (url.pathname === "/internal/intake"',authCheck+"if(url.pathname==='/internal/rss-busy'&&request.method==='POST'){if(!this.env.AUTO_KEY||request.headers.get('x-auto-key')!==this.env.AUTO_KEY)return json({ok:false},403);const q=await request.json();if(!/^[a-zA-Z0-9_-]{1,64}$/.test(q.film_key||''))return json({ok:false},400);return json({ok:true,busy:this.rssBusy(q.film_key,q.nb_url,q.hash)})}");
+           insert('if (data.startsWith("auto_retry:")) {',"if(data.startsWith('stoplink:'))return this.stopLink(cq,data.split(':')[1]);");
+           insert('const rows = outputButtons(rec);',"if(rec.status==='cancelled')return [];");
+           insert('const needsRetry = missingOutputKeys(rec)',"if(rec.outputs?.video_msg_id&&rec.outputs.screenshot_msg_id&&rec.outputs.teaser_msg_id&&!rec.outputs.direct_url)rows.push([{text:'❌ لغو ساخت لینک و آزادسازی فیلم',callback_data:'stoplink:'+rec.jobId,style:'danger'}]);");
+           const q=/text: this\.queueStatusText\(\),\s*reply_markup: \{ inline_keyboard: \[/g;check((code.match(q)||[]).length===2,'queue');code=code.replace(q,m=>m+'...this.recoveryRows(),');
+           edit('async retryAllInternal(rec) {',"async retryAllInternal(rec) {if(rec.status==='cancelled')return 'این کار لغو شده.';");
+           edit('async handleOutputTap(cq, uid, jobId, key) {',"async handleOutputTap(cq, uid, jobId, key) {if(this.loadAuto(jobId)?.status==='cancelled')return tg(this.env,'answerCallbackQuery',{callback_query_id:cq.id,text:'این کار لغو شده.'});");
+           edit('async startFixOutput(rec, key) {',"async startFixOutput(rec,key){this.linkLocks??=new Set();if(this.linkLocks.has(rec.jobId))return {already:true,key};if(this.loadAuto(rec.jobId)?.status==='cancelled')return {error:'لغو شده'};this.linkLocks.add(rec.jobId);try{return await this.startFixLocked(rec,key)}finally{this.linkLocks.delete(rec.jobId)}} async startFixLocked(rec,key){");
+           insert('const direct = String(body.direct_url || "");',"if(body.rss_guard&&this.rssBusy(body.film_key,nbUrl,body.rss_guard))return json({ok:false,error:'rss_busy'},409);");
+           for(const a of ['async finishFixOutput(job, outputs, prog = null) {','async failFixOutput(job, error, prog = null) {']) edit(a,a+"if(job.fix_for&&this.loadAuto(job.fix_for)?.status==='cancelled')return;");
+           check(spawnSync('node',['--input-type=module','--check'],{input:code,env:{PATH:process.env.PATH}}).status===0,'syntax');
+           stage='mock tests';
+           const messages=[];const tg=(_,m,p)=>messages.push(p.text);
+           class Test {  recoveryItems(){return Object.keys(this.kv).filter(k=>k.startsWith('auto:')).map(k=>this.getJSON(k,null)).filter(Boolean)}
+            linkPending(r){return !!(r&&r.outputs?.video_msg_id&&r.outputs.screenshot_msg_id&&r.outputs.teaser_msg_id&&!r.outputs.direct_url&&['error','awaiting_outputs','retrying'].includes(r.status))}
+            recoveryRows(){return this.recoveryItems().filter(r=>this.linkPending(r)&&String(r.chatId)===String(this.env.ADMIN_ID)).sort((a,b)=>b.updated-a.updated).slice(0,8).map(r=>[{text:'🔗 '+String(r.title||r.jobId).slice(0,34),callback_data:'out:'+r.jobId+':direct'},{text:'❌ لغو',callback_data:'stoplink:'+r.jobId}])}
+            rssBusy(k,n,h){
+              const same=j=>j&&(j.film_key===k||(n&&n===j.nb_url)||(h&&String(j.url||j.job_spec?.url||'').toLowerCase().includes('btih:'+h)));
+              for(const j of this.jobs.values())if(same(j)||j.fix_for&&same(this.loadAuto(j.fix_for))||j.retry_for&&same(this.loadAuto(j.retry_for)))return true;
+              return this.recoveryItems().some(r=>same(r)&&r.status!=='cancelled'&&(this.linkPending(r)||r.fix||['pending','running','done','awaiting_outputs','retrying'].includes(r.status)))
+            }
+            async stopLink(cq,id){
+              const answer=text=>tg(this.env,'answerCallbackQuery',{callback_query_id:cq.id,text,show_alert:true});
+              if(!this.isAdmin(String(cq.from.id)))return answer('فقط مدیر');
+              const r=this.loadAuto(id);
+              if(!this.linkPending(r)||String(r.chatId)!==String(cq.message.chat.id))return answer('این کار دیگر در انتظار لینک نیست.');
+              if([...this.jobs.values()].some(j=>j.id===id||j.retry_for===id||j.fix_for===id)||this.linkLocks?.has(id))return answer('پردازش فعال است. ابتدا لغو روی پیام پیشرفت را بزن و بعد لغو لینک را بزن.');
+              r.status='cancelled';r.fix=null;r.fix_queue=[];r.retry_job_id='';r.error='لغو توسط مدیر';this.saveAuto(r);
+              return answer('لغو شد. سه خروجی حفظ شد. دریافت مگنت فوری را در جانفدا پست بزن.');
+            }
+          }
+           const obj=new Test(),r={chatId:'7',film_key:'x',status:'error',jobId:'a',outputs:{video_msg_id:1,teaser_msg_id:2,screenshot_msg_id:3}};
+           Object.assign(obj,{kv:{'auto:a':1},jobs:new Map(),getJSON:()=>r,env:{ADMIN_ID:'7'},loadAuto:()=>r,saveAuto:v=>Object.assign(r,v),isAdmin:u=>u==='7'});
+           const cq={message:{chat:{id:7}},from:{id:7}};
+           assert(obj.rssBusy('x'));assert.equal(obj.recoveryRows().length,1);await obj.stopLink({...cq,from:{id:6}},'a');assert.equal(r.status,'error');obj.jobs.set('z',{fix_for:'a'});await obj.stopLink(cq,'a');assert.equal(r.status,'error');obj.jobs.clear();await obj.stopLink(cq,'a');assert(!obj.rssBusy('x'));assert.equal(obj.recoveryRows().length,0);assert.equal(r.outputs.video_msg_id,1);r.status='done';assert(obj.rssBusy('x'));note('Recovery checks passed: 8');
           
+           if(!TARGET){note('Audit only. No write.');return}
+           check(TARGET===old&&await active()===old&&(await source())[1]===live,'version lock');
+           const form=new FormData();
+           const runtime=r=>[r.script_runtime,r.script,r].find(x=>x?.compatibility_date);
+           const opts=runtime(meta)||await api('/settings');note('Compatibility date '+opts.compatibility_date);
+           check(opts.compatibility_date&&b.length&&types.includes('secret_text')&&types.includes('durable_object_namespace'),'settings');
+           form.set('metadata',JSON.stringify({main_module:name,keep_bindings:types,compatibility_date:opts.compatibility_date,compatibility_flags:opts.compatibility_flags||[],annotations:{'workers/message':'Recover stalled direct links and guard RSS retry'}}));
+           form.set(name,new Blob([code],{type:'application/javascript+module'}),name);
+           const id=(await api('/versions',form)).id;note('Candidate: '+id);
+           const after=(await api('/versions/'+id)).resources;
+           check(bindings(b)===bindings(after.bindings)&&(!runtime(after)||runtime(after).compatibility_date===opts.compatibility_date),'candidate bindings');
+           check(await active()===old&&await schedules()===cron,'preflight');
+           await deploy(id);
+           try{
+            await sleep(5000);check(await active()===id,'activation');check((await source())[1]===code,'readback');check(await schedules()===cron,'cron');const settings=await api('/settings');check(settings.compatibility_date===opts.compatibility_date&&bindings(settings.bindings)===bindings(b),'settings readback');check(await health(),'health');note('Verified active '+id+' / source, bindings, schedules and health OK');
+           }catch(e){note('Postcheck failed: '+stage);if(await active()===id){await deploy(old);note('Rollback requested: '+old)}throw e}
+           const rr=await fetch('https://tg-dl-bot.r-danger7.workers.dev/internal/link-check',{method:'POST',headers:{'x-check':token},redirect:'error'});note('Diagnostic '+rr.status);const rows=await rr.json().catch(()=>[]);if(Array.isArray(rows))for(const r of rows)note('Recent '+JSON.stringify(r));
           }
           run().catch(()=>{note('Stopped: '+stage);process.exitCode=1});
           JS
