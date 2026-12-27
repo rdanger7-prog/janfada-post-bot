@@ -7185,7 +7185,7 @@ async function handleCallback(env, origin, cq, ctx) {
     const out = await handleChanEditCallback(env, origin, cq);
     if (out) return out;
   }
-  if (data.startsWith('brain_')) {
+  if (data.startsWith('brain_') || data.startsWith('manual_')) {
     const out = await handleBrainCallback(env, origin, cq);
     if (out) return out;
   }
