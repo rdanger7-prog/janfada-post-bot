@@ -590,6 +590,7 @@ export function editPreviewKeyboard(data = {}, hasLinks = false, opts = {}) {
       ...(opts.waitingMagnet
         ? [...(opts.manual ? [] : [[btn('⚡ دریافت مگنت فوری', `rss_now:${opts.draftJobId}`, 'primary')]]),
            [btn('🧲 دادن مگنت', `brain_magnet:${opts.draftJobId}`, 'success')],
+           [btn('🔗 ارسال دستی لینک‌ها', `manual_links:${opts.draftJobId}`, 'primary')],
            [btn('🗑 حذف از صف انتظار مگنت', `magnet_del_one:${opts.draftJobId}`, 'danger')]]
         : [[btn('✅ ثبت', 'edit_submit', 'success')]]),
       ...(opts.scheduledAt ? [[
@@ -5789,7 +5790,104 @@ async function handleBrainCallback(env, origin, cq) {
         [btn('🧲 صف انتظار مگنت', 'magnet_list')],
       ] }, ui);
   }
+  m = data.match(/^manual_links:([A-Za-z0-9_-]{1,40})$/);
+  if (m) {
+    const draft = await loadDraft(env, m[1]).catch(() => null);
+    if (!draft || draft.status === 'published') {
+      return showText(env, chatId, '✅ این فیلم منتشر شده یا پیدا نشد.',
+        await panelKeyboardFor(env), ui);
+    }
+    if (!draft.waitingMagnet) return openQueueItem(env, origin, userId, chatId, draft.jobId, false, ui);
+    const sess = await activateDraft(env, userId, chatId, draft, origin,
+      { fromQueue: true, render: false });
+    if (!sess?.data) return sess;
+    sess.step = 'manual_links';
+    sess.brainDraftJobId = draft.jobId;
+    sess.manualLinks = {};
+    await saveSession(env, userId, sess);
+    return ask(env, sess,
+      `🔗 <b>ارسال دستی لینک‌های این فیلم</b>\n🎬 <code>${escapeHtml(queueItemTitle(draft))}</code>\n\n`
+      + 'چهار لینک رو به همین ترتیب، هر کدوم توی یه خط، توی یه پیام بفرست:\n'
+      + '۱) 🖼 لینک اسکرین‌شات\n۲) 🎞 لینک تیزر\n۳) ⬇️ لینک فایل\n۴) 🔗 لینک مستقیم\n\n'
+      + 'یا یکی‌یکی بفرست؛ هر لینک که برسه ثبت می‌شه و بعدی رو می‌پرسم 👀',
+      { inline_keyboard: [
+        [btn('↩️ برگشت به پیش‌نمایش', 'edit_back', 'primary')],
+        [btn('🧲 صف انتظار مگنت', 'magnet_list')],
+      ] }, ui);
+  }
   return null;
+}
+
+const MANUAL_LINK_FIELDS = [
+  ['screenshot', '🖼 لینک اسکرین‌شات'],
+  ['teaser', '🎞 لینک تیزر'],
+  ['video', '⬇️ لینک فایل'],
+  ['direct', '🔗 لینک مستقیم'],
+];
+
+// Nick manually supplies the 4 output links for a waiting-magnet post
+// (screenshot, teaser, file, direct), in one message or one by one.
+// Saved into draft.links exactly like automation results; the post
+// then leaves waiting_magnet and opens the editable preview.
+async function submitManualLinks(env, origin, userId, sess, text) {
+  const draft = await loadDraft(env, sess.brainDraftJobId || sess.draftJobId)
+    .catch(() => null);
+  if (!draft || !draft.waitingMagnet) {
+    return send(env, sess.chatId,
+      '⚠️ این فیلم دیگه منتظر مگنت نیست؛ صف انتشار رو چک کن.',
+      { inline_keyboard: [[btn('🗓 صف انتشار', 'queue_list', 'primary')],
+        [btn('🧲 صف انتظار مگنت', 'magnet_list')]] });
+  }
+  const urls = (String(text || '').match(/https:\/\/[^\s]+/gi) || [])
+    .map((u) => u.replace(/[)\]}>.,،]+$/, ''))
+    .filter((u) => isHttpsUrl(u));
+  sess.manualLinks = sess.manualLinks || {};
+  for (const [key] of MANUAL_LINK_FIELDS) {
+    if (!sess.manualLinks[key] && urls.length) sess.manualLinks[key] = urls.shift();
+  }
+  const next = MANUAL_LINK_FIELDS.find(([key]) => !sess.manualLinks[key]);
+  if (next) {
+    await saveSession(env, userId, sess);
+    const done = MANUAL_LINK_FIELDS.filter(([key]) => sess.manualLinks[key])
+      .map(([, label]) => `✅ ${label}`).join('\n');
+    return ask(env, sess,
+      (done ? done + '\n\n' : '')
+      + `حالا ${next[1]} رو بفرست 👇`,
+      { inline_keyboard: [
+        [btn('↩️ برگشت به پیش‌نمایش', 'edit_back', 'primary')],
+        [btn('🧲 صف انتظار مگنت', 'magnet_list')],
+      ] });
+  }
+  draft.links = {
+    screenshot: sess.manualLinks.screenshot,
+    teaser: sess.manualLinks.teaser,
+    video: sess.manualLinks.video,
+    direct: sess.manualLinks.direct,
+  };
+  draft.waitingMagnet = false;
+  if (draft.status === 'waiting_magnet') draft.status = 'pending';
+  if (draft.publishData?.data) {
+    draft.publishData = { ...draft.publishData,
+      data: hydrateDataLinks(draft.publishData.data, draft) };
+  }
+  if (draft.pendingPublish?.data) {
+    draft.pendingPublish = { ...draft.pendingPublish,
+      data: hydrateDataLinks(draft.pendingPublish.data, draft) };
+  }
+  await saveDraft(env, draft);
+  sess.waitingMagnet = false;
+  sess.manualLinks = {};
+  sess.step = 'edit_preview';
+  if (sess.data) {
+    sess.data.screenshots = draft.links.screenshot;
+    sess.data.teaser = draft.links.teaser;
+    sess.data.downloads = [{ label: draft.label || '',
+      fileUrl: draft.links.video, directUrl: draft.links.direct }];
+  }
+  await saveSession(env, userId, sess);
+  await send(env, sess.chatId,
+    '✅ هر چهار لینک دستی ثبت شد؛ پست از انتظار مگنت اومد بیرون 🎉');
+  return renderEditPreview(env, origin, userId, sess, { forceNew: true });
 }
 
 // Carter supplied the magnet/direct link inside Janfada Post: hand it
@@ -7776,6 +7874,8 @@ async function handleMessage(env, origin, msg, ctx) {
   switch (sess.step) {
     case 'brain_magnet':
       return submitBrainMagnet(env, origin, userId, sess, text, msg.document || null);
+    case 'manual_links':
+      return submitManualLinks(env, origin, userId, sess, text);
     case 'manual_dup':
       return ask(env, sess,
         `⚠️ این فیلم تکراریه؛ ${sess.manualDupWhere || 'قبلاً ثبت شده'}\nاگه بازم می‌خوای یه نسخه جدا توی صف انتظار مگنت بشینه، دکمه زیر رو بزن 👇`,
