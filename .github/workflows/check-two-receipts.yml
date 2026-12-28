@@ -7,9 +7,9 @@ jobs:
   check:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 5
     steps:
-      - name: Run guarded instant search only for missing and idle items
+      - name: Check existing receipts without intake
         env:
           CF: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -59,9 +59,7 @@ jobs:
            const path='/__check/'+nonce;
            const target="if (url.pathname === '/health') return new Response('ok');";
            check(live.split(target).length===2,'anchor');
-           const digest=(await import('node:crypto')).createHash('sha256').update(nonce).digest('hex');
-           const route="if(request.method==='POST'&&url.pathname==='/__check/queue28'&&Date.now()<"+(Date.now()+270000)+")return await checkTwo(env,request);";
-           const code=live.replace(target,()=>target+'\n'+route).replace('async function rssReport10(env,d,x,ts){','async function rssReport10(env,d,x,ts){observed28=x;')+'\nlet observed28=null;\n'+"async function checkTwo(env,request){\n const key=request.headers.get('x-once')||'';const sig=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(key))),v=>v.toString(16).padStart(2,'0')).join('');if(sig!=='DIGEST')return new Response('',{status:403});\n const which=Number(request.headers.get('x-index'));\n let step=1;try{const db=env.POSTBOT_DB;\n const rows=(await db.prepare(\"SELECT value FROM kv_store WHERE key GLOB 'draft:*' AND (expires_at IS NULL OR expires_at>?) \").bind(Date.now()).all()).results;\n const clean=s=>String(s).toLowerCase().replace(/[^a-z0-9]/g,'');\n const out=[];\n for(const pair of [1969719810,1277250678]){\n  step=2;if(out.length!==which){out.push({});continue}const matches=rows.map(r=>{try{return JSON.parse(r.value)}catch{return null}}).filter(Boolean).filter(d=>[...clean(magnetItemLabel(d))].reduce((a,c)=>(Math.imul(a,31)+c.charCodeAt(0))>>>0,7)===pair);\n  if(matches.length!==1){out.push({matches:matches.length});continue}\n  const d=matches[0];\n  step=3;let rec=await db.prepare('SELECT state,stamp,hash FROM rss5_jobs WHERE film=?').bind(d.filmKey).first();\n  step=4;let status=0,busy={};let mode=0,first=0;const init={method:'POST',redirect:'manual',headers:{'content-type':'application/json','x-auto-key':env.AUTO_KEY},body:JSON.stringify({film_key:d.filmKey,nb_url:d.nbUrl,hash:rec?.hash})};\n for(const channel of [1,2]){\n try{\n if(channel===1&&!env.DOWNLOADER){status=-1;continue}\n const link='https://tg-dl-bot.r-danger7.workers.dev';\n if(channel===2&&env.DOWNLOADER_URL&&env.DOWNLOADER_URL!==link)continue;\n mode=channel;\n const res=channel===1?await env.DOWNLOADER.fetch('https://internal/internal/rss-busy',init):await fetch(link+'/internal/rss-busy',init);\n status=res.status;if(channel===1)first=status;busy=await res.json();if(busy.ok)break;\n }catch(e){if(!first&&channel===1)first=-5;status=status>0?status:e.name==='TypeError'?-2:e.name==='SyntaxError'?-3:-4}\n }step=5;\n  let report='',counts=[],tags=[];\n if(!rec&&status===200&&busy.ok&&busy.busy===false&&rssEligible9(d)&&isWaitingMagnet(d)&&!d.links?.video&&d.jobId){\n const result=await rssOne9(env,admins(env)[0],admins(env)[0],d.jobId,true);report=String(result);\n const x=observed28||{};counts=['total','failed','accepted','previous','matched','ambiguous','partial','feedError','deferred','retries','enabled'].map(k=>Number(x[k]??-1));\n tags=(Array.isArray(x.errors)?x.errors:[]).filter(k=>/^(worker_failed|item_unexpected|(?:plan|submit|search|feed)_[a-z0-9_]{1,25})$/.test(k));\n rec=await db.prepare('SELECT state,stamp FROM rss5_jobs WHERE film=?').bind(d.filmKey).first();}\n \n  step=6;out.push({counts,tags,matches:1,first,mode,status,waiting:!!isWaitingMagnet(d),eligible:!!rssEligible9(d),given:!!d.magnetGivenAt,video:!!d.links?.video,receipt:rec?.state||'absent',busy:status===200&&busy.ok?busy.busy:null,report:report.split(' ')[0],date:rec?Number(rec.stamp):0});\n }\n return Response.json(out, {headers:{'Cache-Control':'no-store'}});\n}catch(e){return Response.json({step,kind:e.name})}}".replace('DIGEST',digest);
+           const code=live.replace(target,()=>target+"\nif(request.method==='GET'&&url.pathname==='"+path+"'&&Date.now()<"+(Date.now()+120000)+")return await checkTwo(env);")+"\n"+"async function checkTwo(env){\n let step=1;try{const db=env.POSTBOT_DB;\n const rows=(await db.prepare(\"SELECT value FROM kv_store WHERE key GLOB 'draft:*' AND (expires_at IS NULL OR expires_at>?) \").bind(Date.now()).all()).results;\n const clean=s=>String(s).toLowerCase().replace(/[^a-z0-9]/g,'');\n const out=[];\n for(const pair of [1969719810,1277250678]){\n  step=2;const matches=rows.map(r=>{try{return JSON.parse(r.value)}catch{return null}}).filter(Boolean).filter(d=>[...clean(magnetItemLabel(d))].reduce((a,c)=>(Math.imul(a,31)+c.charCodeAt(0))>>>0,7)===pair);\n  if(matches.length!==1){out.push({matches:matches.length});continue}\n  const d=matches[0];\n  step=3;const rec=await db.prepare('SELECT state,stamp,hash FROM rss5_jobs WHERE film=?').bind(d.filmKey).first();\n  step=4;let status=0,busy={};let mode=0,first=0;const init={method:'POST',redirect:'manual',headers:{'content-type':'application/json','x-auto-key':env.AUTO_KEY},body:JSON.stringify({film_key:d.filmKey,nb_url:d.nbUrl,hash:rec?.hash})};\n for(const channel of [1,2]){\n try{\n if(channel===1&&!env.DOWNLOADER){status=-1;continue}\n const link='https://tg-dl-bot.r-danger7.workers.dev';\n if(channel===2&&env.DOWNLOADER_URL&&env.DOWNLOADER_URL!==link)continue;\n mode=channel;\n const res=channel===1?await env.DOWNLOADER.fetch('https://internal/internal/rss-busy',init):await fetch(link+'/internal/rss-busy',init);\n status=res.status;if(channel===1)first=status;busy=await res.json();if(busy.ok)break;\n }catch(e){if(!first&&channel===1)first=-5;status=status>0?status:e.name==='TypeError'?-2:e.name==='SyntaxError'?-3:-4}\n }step=5;\n  const report=await rssReport10(env,d,{total:1,failed:1},Date.now());\n  step=6;out.push({matches:1,first,mode,status,waiting:!!isWaitingMagnet(d),eligible:!!rssEligible9(d),given:!!d.magnetGivenAt,video:!!d.links?.video,receipt:rec?.state||'absent',busy:status===200&&busy.ok?busy.busy:null,report:report.split(' ')[0],date:rec?Number(rec.stamp):0});\n }\n return Response.json(out, {headers:{'Cache-Control':'no-store'}});\n}catch(e){return Response.json({step,kind:e.name})}}";
            const verified=spawnSync('node',['--input-type=module','--check'],{input:code,env:{PATH:process.env.PATH}});check(verified.status===0,'syntax line '+Number(verified.stderr.toString().match(/stdin\]:(\d+)/)?.[1]));
            const form=new FormData();
            const runtime=r=>[r.script_runtime,r.script,r].find(x=>x?.compatibility_date);
@@ -78,16 +76,20 @@ jobs:
            form.set('metadata',JSON.stringify({main_module:name,keep_bindings:types,compatibility_date:opts.compatibility_date,compatibility_flags:opts.compatibility_flags||[],annotations:{'workers/message':'Clean source mirror of c1ddade8 after read-only receipt test'}}));
            await api('/versions',form);check((await source())[1]===live,'clean copy');note('Clean source readback OK');
            const host=new URL(b.find(x=>x.name==='WORKER_URL')?.text||'https://janfada-post-bot.r-danger7.workers.dev').host;
-           check(host==='janfada-post-bot.r-danger7.workers.dev','host');
-           const url='https://'+id.slice(0,8)+'-'+host+'/__check/queue28';await sleep(5000);
-           for(const i of [0,1]){
-           const res=await fetch(url,{method:'POST',headers:{'x-once':nonce,'x-index':String(i)},redirect:'error',signal:AbortSignal.timeout(108000)});check(res.ok,'preview '+res.status);const data=await res.json();check(Array.isArray(data),'step '+Number(data.step));const o=data[i];note('Stats '+JSON.stringify(o.counts||[])+' errors '+JSON.stringify(o.tags||[]));
+           const url='https://'+id.slice(0,8)+'-'+host+path;
+           stage='preview';let data;
+           for(let i=0;i<2;i++){
+           await sleep(4000);const r=await fetch(url,{redirect:'manual',signal:AbortSignal.timeout(9000)});note('Preview HTTP '+r.status);if(r.ok&&r.headers.get('content-type')?.includes('application/json')){data=await r.json();break}if([401,403].includes(r.status))break;
+           }
+           if(data?.step)note('Stage '+Number(data.step)+' type '+(['TypeError','ReferenceError','SyntaxError','Error'].includes(data.kind)?data.kind:'other'));
+           check(Array.isArray(data)&&data.length===2,'preview response');
+           for(const [i,o] of data.entries()){
            const fields=['waiting','eligible','given','video','busy'].map(k=>k+'='+ (typeof o[k]==='boolean'?o[k]:'unknown'));
            const state=['accepted','review','absent','sending'].includes(o.receipt)?o.receipt:'unknown';
            const status=['⚠️','📦','✅','⏳'].includes(o.report)?o.report:'other';
            note('Item '+(i+1)+' matches '+Number(o.matches)+' '+fields.join(' ')+' service '+Number(o.first)+' mode '+Number(o.mode)+' HTTP '+Number(o.status)+' receipt='+state+' report='+status );
            }
-           check(await active()===old&&await health(),'unchanged');note('Health OK; production code unchanged.');
+           check(await active()===old&&await health(),'unchanged');note('Production unchanged, health OK. No intake call.');
           }
           run().catch(()=>{note('Stopped: '+stage);process.exitCode=1});
           JS
