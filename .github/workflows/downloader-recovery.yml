@@ -12,7 +12,7 @@ jobs:
   check:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 5
     steps:
       - name: Check and repair downloader
         env:
@@ -57,10 +57,23 @@ jobs:
            note('Base health '+await health());
            for(const a of ['function progressButtons','async handleOutputTap','async handleInternalIntake','async startFixOutput','async failFixOutput','async retryAllInternal','async handleUpdate'])note(a+' offset '+live.indexOf(a));
            note('Module count check '+(live.includes('export default')?'source':'bundled'));
-          check(old==='60ef94bb-56fd-47db-8640-d5d93d52ed93'&&live.includes('stopLink(cq,')&&live.includes('/internal/rss-busy'),'baseline');
-           const token=crypto.randomUUID()+crypto.randomUUID();const digest=crypto.createHash?crypto.createHash('sha256').update(token).digest('hex'):Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(token))).toString('hex');
-           const authCheck="if(url.pathname==='/internal/link-check'&&request.method==='POST'&&Date.now()<EXPIRY){\n const token=request.headers.get('x-check')||'';\n const sum=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(token))),v=>v.toString(16).padStart(2,'0')).join('');\n if(sum!=='DIGEST')return new Response('',{status:403});\n const candidates=this.recoveryItems().filter(r=>['2c0a7fff41e9','fd48bd83ca03'].includes(r.jobId)&&String(r.chatId)===String(this.env.ADMIN_ID)&&r.film_key&&r.outputs?.video_file_id&&r.outputs?.screenshot_msg_id&&r.outputs?.teaser_msg_id);\n const pending=candidates.filter(r=>this.getJSON('repair27:'+r.jobId,null)&&this.linkPending(r)&&r.status==='error');\n if(request.headers.get('x-action')==='repair'&&pending.length===1){const r=pending[0];\n if(!this.getJSON('repair27b:'+r.jobId,null)&&!r.fix&&!r.retry_job_id&&!r.fix_queue?.length&&![...this.jobs.values()].some(j=>j.id===r.jobId||j.fix_for===r.jobId||j.retry_for===r.jobId||j.film_key===r.film_key)){\n this.setJSON('repair27b:'+r.jobId,{attempted:true});const attempt=await this.startFixOutput(r,'direct');return Response.json([{started:!!attempt.ok,already:!!attempt.already}]);}}\n return Response.json(candidates.map(r=>({pending:!!this.getJSON('repair27:'+r.jobId,null)&&this.linkPending(r),pct:Number(r.prog?.direct?.pct),active:!!(r.fix&&this.jobs.has(r.fix.job_id)),link:!!r.outputs.direct_url,message:!!r.outputs.direct_msg_id,done:r.status==='done',error:r.status==='error',attempted:!!this.getJSON('repair27b:'+r.jobId,null)})));}\n".replace('EXPIRY',String(Date.now()+3500000)).replace('DIGEST',digest);
-           const clean=live;const target="if(url.pathname==='/internal/rss-busy'";check(clean.split(target).length===2,'anchor');const code=live.replace(target,()=>authCheck+target);check(spawnSync('node',['--input-type=module','--check'],{input:code,env:{PATH:process.env.PATH}}).status===0,'syntax');
+          check(old==='0112670d-a27d-4c91-8d1e-8534795d5984','target');
+           check(!live.includes('stopLink(cq,')&&!live.includes('/internal/rss-busy'),'baseline');
+           let code=live;
+           let seq=0;function edit(a,t){check(code.split(a).length===2,'anchor '+(++seq));code=code.replace(a,()=>t)}
+           function insert(a,t){edit(a,t+'\n'+a)}
+           insert('async handleInternalIntake(request) {',"  recoveryItems(){return Object.keys(this.kv).filter(k=>k.startsWith('auto:')).map(k=>this.getJSON(k,null)).filter(Boolean)}\n  linkPending(r){return !!(r&&r.outputs?.video_msg_id&&r.outputs.screenshot_msg_id&&r.outputs.teaser_msg_id&&!r.outputs.direct_url&&['error','awaiting_outputs','retrying'].includes(r.status))}\n  recoveryRows(){return this.recoveryItems().filter(r=>this.linkPending(r)&&String(r.chatId)===String(this.env.ADMIN_ID)).sort((a,b)=>b.updated-a.updated).slice(0,8).map(r=>[{text:'🔗 '+String(r.title||r.jobId).slice(0,34),callback_data:'out:'+r.jobId+':direct'},{text:'❌ لغو',callback_data:'stoplink:'+r.jobId}])}\n  rssBusy(k,n,h){\n    const same=j=>j&&(j.film_key===k||(n&&n===j.nb_url)||(h&&String(j.url||j.job_spec?.url||'').toLowerCase().includes('btih:'+h)));\n    for(const j of this.jobs.values())if(same(j)||j.fix_for&&same(this.loadAuto(j.fix_for))||j.retry_for&&same(this.loadAuto(j.retry_for)))return true;\n    return this.recoveryItems().some(r=>same(r)&&r.status!=='cancelled'&&(this.linkPending(r)||r.fix||['pending','running','done','awaiting_outputs','retrying'].includes(r.status)))\n  }\n  async stopLink(cq,id){\n    const answer=text=>tg(this.env,'answerCallbackQuery',{callback_query_id:cq.id,text,show_alert:true});\n    if(!this.isAdmin(String(cq.from.id)))return answer('فقط مدیر');\n    const r=this.loadAuto(id);\n    if(!this.linkPending(r)||String(r.chatId)!==String(cq.message.chat.id))return answer('این کار دیگر در انتظار لینک نیست.');\n    if([...this.jobs.values()].some(j=>j.id===id||j.retry_for===id||j.fix_for===id)||this.linkLocks?.has(id))return answer('پردازش فعال است. ابتدا لغو روی پیام پیشرفت را بزن و بعد لغو لینک را بزن.');\n    r.status='cancelled';r.fix=null;r.fix_queue=[];r.retry_job_id='';r.error='لغو توسط مدیر';this.saveAuto(r);\n    return answer('لغو شد. سه خروجی حفظ شد. دریافت مگنت فوری را در جانفدا پست بزن.');\n  }\n");
+           insert('if (url.pathname === "/internal/intake"',"if(url.pathname==='/internal/rss-busy'&&request.method==='POST'){if(!this.env.AUTO_KEY||request.headers.get('x-auto-key')!==this.env.AUTO_KEY)return json({ok:false},403);const q=await request.json();if(!/^[a-zA-Z0-9_-]{1,64}$/.test(q.film_key||''))return json({ok:false},400);return json({ok:true,busy:this.rssBusy(q.film_key,q.nb_url,q.hash)})}");
+           insert('if (data.startsWith("auto_retry:")) {',"if(data.startsWith('stoplink:'))return this.stopLink(cq,data.split(':')[1]);");
+           insert('const rows = outputButtons(rec);',"if(rec.status==='cancelled')return [];");
+           insert('const needsRetry = missingOutputKeys(rec)',"if(rec.outputs?.video_msg_id&&rec.outputs.screenshot_msg_id&&rec.outputs.teaser_msg_id&&!rec.outputs.direct_url)rows.push([{text:'❌ لغو ساخت لینک و آزادسازی فیلم',callback_data:'stoplink:'+rec.jobId,style:'danger'}]);");
+           const q=/text: this\.queueStatusText\(\),\s*reply_markup: \{ inline_keyboard: \[/g;check((code.match(q)||[]).length===2,'queue');code=code.replace(q,m=>m+'...this.recoveryRows(),');
+           edit('async retryAllInternal(rec) {',"async retryAllInternal(rec) {if(rec.status==='cancelled')return 'این کار لغو شده.';");
+           edit('async handleOutputTap(cq, uid, jobId, key) {',"async handleOutputTap(cq, uid, jobId, key) {if(this.loadAuto(jobId)?.status==='cancelled')return tg(this.env,'answerCallbackQuery',{callback_query_id:cq.id,text:'این کار لغو شده.'});");
+           edit('async startFixOutput(rec, key) {',"async startFixOutput(rec,key){this.linkLocks??=new Set();if(this.linkLocks.has(rec.jobId))return {already:true,key};if(this.loadAuto(rec.jobId)?.status==='cancelled')return {error:'لغو شده'};this.linkLocks.add(rec.jobId);try{return await this.startFixLocked(rec,key)}finally{this.linkLocks.delete(rec.jobId)}} async startFixLocked(rec,key){");
+           insert('const direct = String(body.direct_url || "");',"if(body.rss_guard&&this.rssBusy(body.film_key,nbUrl,body.rss_guard))return json({ok:false,error:'rss_busy'},409);");
+           for(const a of ['async finishFixOutput(job, outputs, prog = null) {','async failFixOutput(job, error, prog = null) {']) edit(a,a+"if(job.fix_for&&this.loadAuto(job.fix_for)?.status==='cancelled')return;");
+           check(spawnSync('node',['--input-type=module','--check'],{input:code,env:{PATH:process.env.PATH}}).status===0,'syntax');
            stage='mock tests';
            const messages=[];const tg=(_,m,p)=>messages.push(p.text);
            class Test {  recoveryItems(){return Object.keys(this.kv).filter(k=>k.startsWith('auto:')).map(k=>this.getJSON(k,null)).filter(Boolean)}
@@ -102,23 +115,6 @@ jobs:
            try{
             await sleep(5000);check(await active()===id,'activation');check((await source())[1]===code,'readback');check(await schedules()===cron,'cron');const settings=await api('/settings');check(settings.compatibility_date===opts.compatibility_date&&bindings(settings.bindings)===bindings(b),'settings readback');check(await health(),'health');note('Verified active '+id+' / source, bindings, schedules and health OK');
            }catch(e){note('Postcheck failed: '+stage);if(await active()===id){await deploy(old);note('Rollback requested: '+old)}throw e}
-           const query=async action=>{const rr=await fetch('https://tg-dl-bot.r-danger7.workers.dev/internal/link-check',{method:'POST',headers:{'x-check':token,'x-action':action},redirect:'error',signal:AbortSignal.timeout(30000)});check(rr.ok,'receipt '+rr.status);const rows=await rr.json();check(Array.isArray(rows),'receipts');return rows};
-           try{
-           const initial=await query('status');note('Before '+JSON.stringify(initial));
-           if(initial.filter(r=>r.pending&&r.error&&!r.active).length===1&&!initial.some(r=>r.active)){
-           const triggered=await query('repair');note('Repair '+JSON.stringify(triggered));
-           if(triggered.some(r=>r.started)){
-           for(let i=0;i<100;i++){await sleep(25000);const rows=await query('status');const rec=rows.find(r=>r.attempted);if(!rec||rec.done||(!rec.active&&rec.error&&!rec.link)||i===99){note('Final '+JSON.stringify(rows));break}if(i%2===0)console.log('Archive only: active='+rec.active+' pct='+rec.pct+' direct='+rec.link)}
-           }
-           }
-           }finally{
-           check(await active()===id&&(await source())[1]===code,'cleanup lock');
-           form.set(name,new Blob([clean],{type:'application/javascript+module'}),name);
-           const cleanId=(await api('/versions',form)).id;
-           check(bindings(b)===bindings((await api('/versions/'+cleanId)).resources.bindings)&&await active()===id,'clean bindings');
-           await deploy(cleanId);await sleep(5000);check(await active()===cleanId&&(await source())[1]===clean&&await health()&&await schedules()===cron,'final health');note('Clean production verified '+cleanId);
-           }
-          
           }
           run().catch(()=>{note('Stopped: '+stage);process.exitCode=1});
           JS
