@@ -46,7 +46,7 @@ jobs:
            const schedules=async()=>JSON.stringify((await api('/schedules')).schedules.map(s=>s.cron).sort());
            const cron=await schedules();note('Schedules '+cron);
            const health=async()=>{const u=b.find(x=>x.name==='WORKER_URL')?.text||'https://janfada-post-bot.r-danger7.workers.dev';check(/^https:\/\/janfada-post-bot\.[a-z0-9-]+\.workers\.dev\/?$/.test(u),'health host');return (await (await fetch(new URL('/health',u),{redirect:'error',signal:AbortSignal.timeout(6000)})).text()).trim()==='ok'};
-           check(old==='be5f21b2-7ecd-47d8-ad3d-ecf0843ffd8b'&&live.includes('async function rssReport10('),'expected release');
+           check(old==='c1ddade8-39c3-46f0-94c0-8b85023bdc43'&&live.includes('async function rssReport10('),'expected release');
            check(await health(),'baseline health');
            note('Service present '+b.some(x=>x.name==='DOWNLOADER'&&x.service==='tg-dl-bot'));
            const dURL=base.replace(/janfada-post-bot$/,'tg-dl-bot');
@@ -73,7 +73,7 @@ jobs:
            check(await active()===old&&await schedules()===cron,'preflight');
            check(await active()===old&&(await source())[1]===code,'preview lock');
            form.set(name,new Blob([live],{type:'application/javascript+module'}),name);
-           form.set('metadata',JSON.stringify({main_module:name,keep_bindings:types,compatibility_date:opts.compatibility_date,compatibility_flags:opts.compatibility_flags||[],annotations:{'workers/message':'Clean source mirror of be5f21b2 after read-only receipt test'}}));
+           form.set('metadata',JSON.stringify({main_module:name,keep_bindings:types,compatibility_date:opts.compatibility_date,compatibility_flags:opts.compatibility_flags||[],annotations:{'workers/message':'Clean source mirror of c1ddade8 after read-only receipt test'}}));
            await api('/versions',form);check((await source())[1]===live,'clean copy');note('Clean source readback OK');
            const host=new URL(b.find(x=>x.name==='WORKER_URL')?.text||'https://janfada-post-bot.r-danger7.workers.dev').host;
            const url='https://'+id.slice(0,8)+'-'+host+path;
