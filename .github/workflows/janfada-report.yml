@@ -56,42 +56,14 @@ jobs:
            check(await health(),'baseline health');note('Health OK');
            let code=live;
            function edit(from,to){const n=code.split(from).length-1;check(n===1,'anchor '+(++counter)+' count '+n);code=code.replace(from,()=>to)}let counter=0;
-           async function rssReport10(env,d,x,ts){
-             const one=x?.total===1;
-             if(one&&x.accepted===1)return '✅ مگنت به دانلودر تحویل شد.';
-             let row;
-             try{row=await env.POSTBOT_DB.prepare('SELECT state,stamp FROM rss5_jobs WHERE film=?').bind(d.filmKey).first()}
-             catch{return '⚠️ وضعیت رسید قابل خواندن نیست.'}
-             if(row?.state==='accepted')return row.stamp>=ts?'✅ رسید تحویل به دانلودر ثبت شد.':'📦 قبلاً تحویل شده.';
-             if(row?.state==='sending')return '⏳ ارسال در جریان است. هنوز رسید نداریم.';
-             if(row?.state==='review')return '⚠️ ارسال نیاز به بررسی دارد. برای جلوگیری از تکرار مجدد ارسال نشد.';
-             if(one&&x.previous===1)return '🟡 سابقهٔ مشابه پیدا شد. ارسال جدید انجام نشد.';
-             if(one&&x.ambiguous===1)return '🟡 چند تطبیق پیدا شد. انتخاب خودکار انجام نشد.';
-             const errors=Array.isArray(x?.errors)?x.errors:[];
-             const tag=errors.find(v=>/^(search|submit|plan|feed)_(\d{3}|timeout|network|quota|bad_json|bad_xml|wrong_category|worker_rejected)$/.test(v));
-             if(tag){const [stage,reason]=tag.split('_');return '⚠️ خطای '+({search:'جست‌وجوی تکمیلی',feed:'دریافت فید',submit:'تبادل نتیجه با جانفدا',plan:'خواندن صف'})[stage]+' ('+reason+'). رسید جدیدی ثبت نشده.'}
-             if(x?.failed||x?.partial||x?.feedError)return '⚠️ بررسی ناقص ماند. رسید تحویل ثبت نشده.';
-             if(x?.total===0)return '➖ این پست در صف استعلام نیست.';
-             if(one&&x.missing===1&&!x.matched)return '❌ مگنت مطمئن پیدا نشد. در نوبت ساعتی بعد بررسی می‌شود.';
-             if(one&&x.matched)return '🟡 تطبیق پیدا شد ولی تحویل ثبت نشد.';
-             return '⚠️ پاسخ معتبر گوگل و رسید تحویل در دسترس نیست.';
-           }
-           const anchor='async function rssOne9(';
-           edit(anchor,rssReport10.toString()+'\n'+anchor);
-           const start=code.indexOf('if(res.ok&&Number.isInteger(x.total))msg=',code.indexOf(anchor));
-           const end=code.indexOf('return msg;',start);
-           check(start>0&&end>start&&end-start<800&&code.slice(start,end).includes('تحویل تأیید نشد'),'report boundary');
-           edit(code.slice(start,end),'msg=await rssReport10(env,d,res.ok?x:null,ts);\n    }catch{msg=await rssReport10(env,d,null,ts);}\n  ');
-           edit("const ok=j.results.filter(m=>m.startsWith('✅')).length,miss=","const prev=j.results.filter(m=>m.startsWith('📦')).length,ok=j.results.filter(m=>m.startsWith('✅')).length,miss=");
-           edit("+' • سایر '+(j.items.length-ok-miss)","+' • قبلی '+prev+' • سایر '+(j.items.length-ok-miss-prev)");
-           edit("if(old.state!=='accepted')return '⚠️ تحویل قبلی هنوز قطعی نیست. وضعیت دانلودر را بررسی کن.';","if(old.state!=='accepted')return rssReport10(env,d,null,Date.now());");
-           edit("if(x.busy)return '⏳ مگنت موجود است. تسک در دانلودر فعال یا تکمیل شده و دوباره ارسال نشد.';","if(x.busy)return '📦 قبلاً تحویل شده و تسک فعال یا تکمیل شده است.';");
-           stage='offline tests';let passed=0;
-           for(const [state,x,prefix] of [['accepted',{failed:1},'✅'],['accepted',null,'✅'],['sending',{},'⏳'],['review',{},'⚠'],['',{accepted:1},'✅'],['',{failed:1,errors:['search_403']},'⚠️ خطای جست'],['',{missing:1},'❌'],['',{ambiguous:1},'🟡'],['',{partial:true},'⚠'],['',{total:0},'➖'],['',{previous:1},'🟡'],['',{feedError:true,missing:1},'⚠'],['accepted',{old:true},'📦'],['',{errors:['submit_timeout']},'⚠️ خطای تبادل']]){
-            const db={prepare:()=>({bind:id=>{assert.equal(id,'test');return {first:async()=>({state,stamp:x?.old?1:11})}}})};
-            assert((await rssReport10({POSTBOT_DB:db},{filmKey:'test'},x&&{total:1,...x},10)).startsWith(prefix));passed++
-           }
-           note('Offline report cases passed: '+passed);
+           check(old==='c1ddade8-39c3-46f0-94c0-8b85023bdc43','release lock');
+           const helper="function rssCast28(d,f){\n const current=f.stars||[];\n if(current.length!==1||String(current[0]).toLowerCase().replace(/[^a-z]/g,'')!=='familystrokes')return current;\n const actor=String(d.title||'').split(/\\s+[-–—]\\s+/)[0].trim();\n const slug=String(d.nbUrl||'').split(/[?#]/)[0].split('/').filter(Boolean).pop()||'';\n const norm=s=>s.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');\n if(!/^[a-zA-Z]{3,24}(?: [a-zA-Z]{2,24}){0,2}$/.test(actor)||!('-'+norm(slug)+'-').includes('-'+norm(actor)+'-')||norm(actor)===norm(f.site))return current;\n return [actor];\n}";
+           edit('function rssMatches5(',helper+'\nfunction rssMatches5(');
+           edit('stars=f.stars.map(norm)','stars=rssCast28(d,f).map(norm)');
+           edit('if(res.ok&&x.missing===1&&!x.failed)',"if(res.ok&&x.missing===1&&!x.failed&&!x.accepted&&!x.previous&&!x.ambiguous)");
+           edit("if(x?.failed||x?.partial||x?.feedError)return", "if(errors.includes('worker_failed'))return '⚠️ ثبت نتیجه توسط جانفدا ناقص بود. برای جلوگیری از تکرار، رسید دوباره بررسی شود.';if(errors.includes('item_unexpected'))return '⚠️ پردازش نتیجه در گوگل ناموفق بود.';if(x?.failed||x?.partial||x?.feedError)return");
+           const cast=Function('return ('+helper+')')();const f={site:'Studio',stars:['Family Strokes']},d={title:'Jane - Example',nbUrl:'https://example.org/studio-jane-example/'};
+           assert.deepEqual(cast(d,f),['Jane']);assert.deepEqual(cast({...d,nbUrl:'https://example.org/janet/'},f),f.stars);assert.deepEqual(cast(d,{stars:['Other']}),['Other']);assert.deepEqual(cast({...d,title:'Studio - Example'},f),f.stars);note('4 cast checks passed');
            check(spawnSync('node',['--input-type=module','--check'],{input:code,env:{PATH:process.env.PATH}}).status===0,'syntax');note('Syntax OK');
            if(!TARGET){note('Audit only. No write.');return}
            check(TARGET===old&&await active()===old&&(await source())[1]===live,'version lock');
