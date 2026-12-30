@@ -57,8 +57,8 @@ jobs:
            note('Base health '+await health());
            for(const a of ['function progressButtons','async handleOutputTap','async handleInternalIntake','async startFixOutput','async failFixOutput','async retryAllInternal','async handleUpdate'])note(a+' offset '+live.indexOf(a));
            note('Module count check '+(live.includes('export default')?'source':'bundled'));
-          check(old==='0112670d-a27d-4c91-8d1e-8534795d5984','target');
-           check(!live.includes('stopLink(cq,')&&!live.includes('/internal/rss-busy'),'baseline');
+          check(old==='889d3744-d915-4594-a6be-2c9df6364980','target');
+           check(live.includes('handleRestartCallback')&&!live.includes('stopLink(cq,')&&!live.includes('/internal/rss-busy'),'baseline');
            let code=live;
            let seq=0;function edit(a,t){check(code.split(a).length===2,'anchor '+(++seq));code=code.replace(a,()=>t)}
            function insert(a,t){edit(a,t+'\n'+a)}
