@@ -56,14 +56,23 @@ jobs:
            check(await health(),'baseline health');note('Health OK');
            let code=live;
            function edit(from,to){const n=code.split(from).length-1;check(n===1,'anchor '+(++counter)+' count '+n);code=code.replace(from,()=>to)}let counter=0;
-           check(old==='c1ddade8-39c3-46f0-94c0-8b85023bdc43','release lock');
-           const helper="function rssCast28(d,f){\n const current=f.stars||[];\n if(current.length!==1||String(current[0]).toLowerCase().replace(/[^a-z]/g,'')!=='familystrokes')return current;\n const actor=String(d.title||'').split(/\\s+[-–—]\\s+/)[0].trim();\n const slug=String(d.nbUrl||'').split(/[?#]/)[0].split('/').filter(Boolean).pop()||'';\n const norm=s=>s.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');\n if(!/^[a-zA-Z]{3,24}(?: [a-zA-Z]{2,24}){0,2}$/.test(actor)||!('-'+norm(slug)+'-').includes('-'+norm(actor)+'-')||norm(actor)===norm(f.site))return current;\n return [actor];\n}";
-           edit('function rssMatches5(',helper+'\nfunction rssMatches5(');
-           edit('stars=f.stars.map(norm)','stars=rssCast28(d,f).map(norm)');
-           edit('if(res.ok&&x.missing===1&&!x.failed)',"if(res.ok&&x.missing===1&&!x.failed&&!x.accepted&&!x.previous&&!x.ambiguous)");
-           edit("if(x?.failed||x?.partial||x?.feedError)return", "if(errors.includes('worker_failed'))return '⚠️ ثبت نتیجه توسط جانفدا ناقص بود. برای جلوگیری از تکرار، رسید دوباره بررسی شود.';if(errors.includes('item_unexpected'))return '⚠️ پردازش نتیجه در گوگل ناموفق بود.';if(x?.failed||x?.partial||x?.feedError)return");
-           const cast=Function('return ('+helper+')')();const f={site:'Studio',stars:['Family Strokes']},d={title:'Jane - Example',nbUrl:'https://example.org/studio-jane-example/'};
-           assert.deepEqual(cast(d,f),['Jane']);assert.deepEqual(cast({...d,nbUrl:'https://example.org/janet/'},f),f.stars);assert.deepEqual(cast(d,{stars:['Other']}),['Other']);assert.deepEqual(cast({...d,title:'Studio - Example'},f),f.stars);note('4 cast checks passed');
+           check(old==='d2f88cc0-f288-49e9-9817-22e7c66fa086','release lock');
+           const start=live.indexOf('function rssMatches5('),end=live.indexOf('async function rssSign6(',start);
+           check(start>0&&end>start,'matcher boundaries');
+           const part=live.slice(start,end);
+           const anchor=' XXX 480p MP4-(?:XXX|P2P)';
+           check(part.split(anchor).length===2,'strict suffix');
+           const revised=part.replace(anchor,' XXX(?: INTERNAL)? 480p MP4-(?:XXX|P2P)');
+           edit(part,revised);
+           const parse=s=>{const m=s.match(/\.title\.match\(\/(.+)\/i\)/);check(!!m,'parser literal');return new RegExp(m[1],'i')};
+           const beforeRx=parse(part),rx=parse(revised);
+           let count=0;
+           for(const type of ['XXX','P2P'])for(const tail of ['',' [XC]'])for(const flag of ['',' INTERNAL',' internal']){
+            const title='Studio 26 12 31 First Last XXX'+flag+' 480p MP4-'+type+tail;
+            const hit=rx.exec(title);assert.deepEqual(hit?.slice(1),['Studio','26 12 31','First Last']);assert.equal(beforeRx.test(title),!flag);count++;
+           }
+           for(const suffix of ['INTERNAL 720p MP4-XXX','1080p MP4-XXX','480p MKV-XXX','UNKNOWN 480p MP4-XXX','INTERNAL 480p MP4-XXX extra','INTERNAL 480p MP4-UNSUPPORTED']){assert(!rx.test('Studio 26 12 31 First Last XXX '+suffix));count++}
+           assert.equal(code.replace(revised,()=>part),live);note(count+' parser cases passed; only the release suffix changed');
            check(spawnSync('node',['--input-type=module','--check'],{input:code,env:{PATH:process.env.PATH}}).status===0,'syntax');note('Syntax OK');
            if(!TARGET){note('Audit only. No write.');return}
            check(TARGET===old&&await active()===old&&(await source())[1]===live,'version lock');
@@ -71,7 +80,7 @@ jobs:
            const runtime=r=>[r.script_runtime,r.script,r].find(x=>x?.compatibility_date);
            const opts=runtime(meta)||await api('/settings');note('Compatibility date '+opts.compatibility_date);
            check(opts.compatibility_date&&b.length&&types.includes('secret_text')&&types.includes('d1'),'settings');
-           form.set('metadata',JSON.stringify({main_module:name,keep_bindings:types,compatibility_date:opts.compatibility_date,compatibility_flags:opts.compatibility_flags||[],annotations:{'workers/message':'Verify per-film receipts for instant RSS reports'}}));
+           form.set('metadata',JSON.stringify({main_module:name,keep_bindings:types,compatibility_date:opts.compatibility_date,compatibility_flags:opts.compatibility_flags||[],annotations:{'workers/message':'Accept optional INTERNAL marker on strict 480p releases'}}));
            form.set(name,new Blob([code],{type:'application/javascript+module'}),name);
            const id=(await api('/versions',form)).id;note('Candidate: '+id);
            const after=(await api('/versions/'+id)).resources;
